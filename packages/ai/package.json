@@ -1,0 +1,13 @@
+{
+  "name": "@seavoice/ai",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./providers": "./src/providers/registry.ts"
+  },
+  "dependencies": {
+    "@seavoice/protocol": "workspace:*"
+  }
+}

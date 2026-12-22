@@ -1,0 +1,18 @@
+[package]
+name = "seavoice-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "seavoice"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+engine-daemon.workspace = true
+engine-local-models.workspace = true
+engine-storage.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true

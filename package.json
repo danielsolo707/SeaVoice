@@ -1,0 +1,23 @@
+{
+  "name": "seavoice",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "apps/desktop"
+  ],
+  "scripts": {
+    "dev:ui": "bun run --cwd apps/desktop dev",
+    "build:ui": "bun run --cwd apps/desktop build",
+    "test:ts": "bun test packages/",
+    "typecheck": "bunx tsc --noEmit",
+    "test:rust": "cargo test --workspace --exclude seavoice-desktop",
+    "check:rust": "cargo check --workspace"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.8.0"
+  }
+}

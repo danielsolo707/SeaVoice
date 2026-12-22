@@ -1,0 +1,16 @@
+node_modules/
+target/
+dist/
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.db-shm
+*.db-wal
+*.part
+.DS_Store
+Thumbs.db
+models/
+logs/
+transcripts/
+.instance.lock

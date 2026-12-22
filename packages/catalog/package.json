@@ -1,0 +1,12 @@
+{
+  "name": "@seavoice/catalog",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@seavoice/protocol": "workspace:*"
+  }
+}

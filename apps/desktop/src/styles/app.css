@@ -1,0 +1,268 @@
+/* SeaVoice application layout on top of authentic Sea Glass UI tokens.
+ * Strict rule from sea-glass-ui SKILL.md: zero hardcoded hex colors — tokens only! */
+
+.sv-shell {
+  min-height: 100vh;
+  background: radial-gradient(circle at 12% 8%, var(--sg-warm), transparent 48%), var(--sg-page);
+  color: var(--ink, var(--sg-gray-i));
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 18px 22px 28px;
+  box-sizing: border-box;
+}
+
+[data-sg-mode="dusk"] .sv-shell {
+  color: var(--ink, #e9e4db);
+}
+
+.sv-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sv-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sv-brand__mark {
+  width: 38px;
+  height: 38px;
+  border-radius: 14px 12px 16px 11px;
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+  font-size: 15px;
+  letter-spacing: -0.02em;
+}
+
+.sv-brand__title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.sv-brand__sub {
+  margin: 0;
+  font-size: 12px;
+  opacity: 0.72;
+}
+
+.sv-controls-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sv-nav-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.sv-nav-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+  border-radius: 22px 19px 23px 18px;
+  flex-wrap: wrap;
+}
+
+.sv-nav-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 14px;
+  border-radius: 16px;
+  cursor: pointer;
+  transition: transform 0.22s var(--sg-spring-pop);
+}
+
+.sv-nav-btn:hover {
+  transform: translateY(-1px);
+}
+
+.sv-nav-btn.is-active {
+  font-weight: 700;
+}
+
+.sv-main {
+  display: grid;
+  gap: 16px;
+  flex: 1;
+  align-content: start;
+}
+
+.sv-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 16px;
+}
+
+.sv-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+}
+
+.sv-panel,
+.sv-panel.sg {
+  padding: 18px 20px;
+  border-radius: 24px 20px 26px 21px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  text-align: start;
+  gap: 12px;
+  box-sizing: border-box;
+}
+
+.sv-panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sv-panel__title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.sv-muted {
+  font-size: 12.5px;
+  opacity: 0.78;
+  margin: 0;
+  line-height: 1.5;
+}
+
+.sv-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sv-space {
+  justify-content: space-between;
+}
+
+.sv-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  flex: 1;
+  min-width: 170px;
+}
+
+.sv-field label {
+  font-size: 12px;
+  font-weight: 700;
+  opacity: 0.85;
+}
+
+.sv-input,
+.sv-select {
+  font: inherit;
+  font-size: 13px;
+  padding: 9px 12px;
+  border-radius: 13px;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  background: color-mix(in srgb, var(--sg-white-a) 72%, transparent);
+  color: var(--sg-gray-i);
+  min-height: 38px;
+  box-sizing: border-box;
+}
+
+.sv-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.sv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.sv-item-card,
+.sv-item-card.sg {
+  padding: 12px 14px;
+  border-radius: 18px 15px 19px 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  text-align: start;
+  gap: 6px;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.sv-mono {
+  font-family: var(--sv-font-mono);
+  font-size: 12px;
+}
+
+.sv-meter {
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  width: 100%;
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+
+.sv-meter__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--sg-handle);
+  transition: width 0.3s var(--sg-spring-soft);
+}
+
+.sv-toast-region {
+  position: fixed;
+  inset-block-end: 18px;
+  inset-inline-end: 18px;
+  z-index: 999;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Floating transparent overlay body */
+.sv-overlay-body {
+  background: transparent;
+  margin: 0;
+  padding: 10px;
+  overflow: hidden;
+}
+
+.sv-overlay-card {
+  padding: 14px 16px;
+  border-radius: 22px 18px 24px 19px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
