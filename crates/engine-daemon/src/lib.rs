@@ -1,22 +1,35 @@
-//! SeaVoice Engine Daemon:
-//! - Local Axum HTTP + SSE server (OBS Browser Source with RTL dir="auto", LAN Companion, REST API)
-//! - DNS-rebinding host guard
-//! - Read-only MCP (Model Context Protocol) JSON-RPC stdio server (`seavoice mcp`)
+//! SeaVoice Live Engine Daemon:
+//! - Axum HTTP + SSE server (OBS Browser Source RTL, LAN QR Companion, REST API)
+//! - Real WASAPI dual-channel audio capture + live RMS/VAD telemetry SSE
+//! - Real Windows DPAPI Credential Vault + OpenCode-compatible multi-provider translator
+//! - Real SQLite WAL + FTS5 BM25 history & SRT/Markdown export
+//! - Real AnkiConnect v6 client + Win32 Paste-at-Cursor + Local Model downloader
+//! - Real read-only MCP (Model Context Protocol) JSON-RPC stdio server
 
 use axum::{
-    extract::{Query, State},
-    http::{header, HeaderMap, StatusCode},
+    extract::{Path as AxumPath, Query, State},
+    http::{header, HeaderMap, Method, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         Html, IntoResponse, Json,
     },
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
-use engine_native_win::{default_app_rules, AppAwareRule};
-use engine_storage::{render_markdown, SeaVoiceStore};
+use engine_audio::{
+    list_audio_devices, AudioTelemetry, CaptureSession, CapturedSegment,
+};
+use engine_core::{redact_secrets, MaxSpeechMode, SpeakerChannel};
+use engine_local_models::LocalModelStore;
+use engine_native_win::{
+    default_app_rules, get_foreground_window_info, paste_text_at_cursor, probe_local_hardware,
+    AppAwareRule, ProviderCredential, SecureVault,
+};
+use engine_storage::{render_markdown, render_srt, SeaVoiceStore};
 use futures_util::stream::Stream;
 use parking_lot::Mutex;
+use qrcode::render::svg;
+use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -25,10 +38,11 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::broadcast;
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
+use tower_http::cors::{Any, CorsLayer};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSubtitleLine {
@@ -40,27 +54,68 @@ pub struct LiveSubtitleLine {
     pub partial: bool,
 }
 
+pub struct LiveCaptureHandles {
+    pub loopback: Option<CaptureSession>,
+    pub mic: Option<CaptureSession>,
+    pub active_session_id: Option<i64>,
+}
+
 pub struct DaemonState {
+    pub data_dir: PathBuf,
     pub store: Mutex<SeaVoiceStore>,
+    pub vault: SecureVault,
+    pub models: LocalModelStore,
+    pub http: reqwest::Client,
     pub tx: broadcast::Sender<LiveSubtitleLine>,
+    pub telemetry_tx: broadcast::Sender<AudioTelemetry>,
+    pub segment_tx: broadcast::Sender<CapturedSegment>,
     pub recent: Mutex<Vec<LiveSubtitleLine>>,
     pub app_rules: Mutex<Vec<AppAwareRule>>,
+    pub capture: Mutex<LiveCaptureHandles>,
     pub allow_lan: bool,
+    pub port: Mutex<u16>,
 }
 
 impl DaemonState {
-    pub fn new(db_path: Option<PathBuf>, allow_lan: bool) -> Result<Arc<Self>, engine_storage::StorageError> {
+    pub fn new(
+        db_path: Option<PathBuf>,
+        allow_lan: bool,
+    ) -> Result<Arc<Self>, engine_storage::StorageError> {
+        let data_dir = db_path
+            .as_ref()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .unwrap_or_else(|| std::env::temp_dir().join("seavoice-mem"));
         let store = match db_path {
             Some(p) => SeaVoiceStore::open(p)?,
             None => SeaVoiceStore::open_in_memory()?,
         };
         let (tx, _) = broadcast::channel(64);
+        let (telemetry_tx, _) = broadcast::channel(64);
+        let (segment_tx, _) = broadcast::channel(32);
+        let http = reqwest::Client::builder()
+            .user_agent("SeaVoice/0.1")
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Ok(Arc::new(Self {
+            vault: SecureVault::new(data_dir.join("vault.json")),
+            models: LocalModelStore::new(data_dir.join("models")),
+            data_dir,
             store: Mutex::new(store),
+            http,
             tx,
+            telemetry_tx,
+            segment_tx,
             recent: Mutex::new(Vec::new()),
             app_rules: Mutex::new(default_app_rules()),
+            capture: Mutex::new(LiveCaptureHandles {
+                loopback: None,
+                mic: None,
+                active_session_id: None,
+            }),
             allow_lan,
+            port: Mutex::new(8787),
         }))
     }
 }
@@ -82,19 +137,26 @@ pub fn host_allowed(host: Option<&str>, allow_lan: bool) -> bool {
     false
 }
 
+fn unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
 const OBS_HTML: &str = r#"<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>SeaVoice OBS Subtitles</title>
+<title>SeaVoice OBS Subtitles & Companion</title>
 <style>
   html, body { margin: 0; padding: 0; background: transparent; overflow: hidden;
     font-family: "Vazirmatn", "Segoe UI", system-ui, sans-serif; }
   #subs { position: fixed; inset: auto 24px 24px 24px; display: flex; flex-direction: column; gap: 8px; }
-  .line { padding: 10px 16px; border-radius: 14px; background: rgba(23,21,18,0.72);
-    border: 1px solid rgba(174,233,224,0.35); color: #f8fafc; text-shadow: 0 2px 6px rgba(0,0,0,0.65); }
-  .orig { font-size: 16px; opacity: 0.85; unicode-bidi: plaintext; }
+  .line { padding: 10px 16px; border-radius: 14px; background: rgba(23,21,18,0.74);
+    border: 1px solid rgba(174,233,224,0.38); color: #f8fafc; text-shadow: 0 2px 6px rgba(0,0,0,0.65); }
+  .orig { font-size: 16px; opacity: 0.86; unicode-bidi: plaintext; }
   .trans { font-size: 24px; font-weight: 700; color: #d7f8f2; unicode-bidi: plaintext; margin-top: 3px; }
 </style>
 </head>
@@ -103,9 +165,10 @@ const OBS_HTML: &str = r#"<!doctype html>
 <script>
 const root = document.getElementById("subs");
 const items = [];
+function esc(s){ return String(s||"").replace(/[&<>]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
 function render() {
   root.innerHTML = items.slice(-3).map(it =>
-    `<div class="line"><div class="orig" dir="auto">${it.original || ""}</div><div class="trans" dir="auto">${it.translation || ""}</div></div>`
+    `<div class="line"><div class="orig" dir="auto">${esc(it.original)}</div><div class="trans" dir="auto">${esc(it.translation)}</div></div>`
   ).join("");
 }
 fetch("/api/state").then(r => r.json()).then(d => { items.push(...(d.lines || [])); render(); });
@@ -140,8 +203,180 @@ async fn api_health(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> i
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    Json(json!({ "ok": true, "service": "seavoice-daemon", "version": env!("CARGO_PKG_VERSION") })).into_response()
+    Json(json!({ "ok": true, "service": "seavoice-daemon", "version": env!("CARGO_PKG_VERSION") }))
+        .into_response()
 }
+
+async fn api_hardware(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(probe_local_hardware()).into_response()
+}
+
+async fn api_devices(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(json!({ "devices": list_audio_devices() })).into_response()
+}
+
+async fn api_active_app(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let rules = st.app_rules.lock().clone();
+    Json(get_foreground_window_info(&rules)).into_response()
+}
+
+async fn api_qr(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let hw = probe_local_hardware();
+    let port = *st.port.lock();
+    let url = format!("http://{}:{port}/", hw.lan_ip);
+    let svg_markup = QrCode::new(url.as_bytes())
+        .map(|code| {
+            code.render::<svg::Color>()
+                .min_dimensions(164, 164)
+                .dark_color(svg::Color("#0d5957"))
+                .light_color(svg::Color("transparent"))
+                .build()
+        })
+        .unwrap_or_default();
+    Json(json!({ "url": url, "svg": svg_markup })).into_response()
+}
+
+// ── Live WASAPI Audio Start / Stop / Telemetry ──
+
+#[derive(Deserialize)]
+struct LiveStartReq {
+    loopback_device: Option<String>,
+    mic_device: Option<String>,
+    include_mic: Option<bool>,
+    energy_threshold: Option<f32>,
+    vad_mode: Option<String>,
+    mode: Option<String>,
+}
+
+async fn api_live_start(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<LiveStartReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let mut cap = st.capture.lock();
+    if let Some(mut old) = cap.loopback.take() {
+        old.stop();
+    }
+    if let Some(mut old) = cap.mic.take() {
+        old.stop();
+    }
+
+    let thresh = req.energy_threshold.unwrap_or(0.015);
+    let vad_mode = if req.vad_mode.as_deref() == Some("fixed") {
+        MaxSpeechMode::Fixed
+    } else {
+        MaxSpeechMode::Auto
+    };
+
+    let loopback_res = CaptureSession::start(
+        req.loopback_device,
+        SpeakerChannel::Them,
+        thresh,
+        vad_mode,
+        st.telemetry_tx.clone(),
+        st.segment_tx.clone(),
+    );
+    let mut warnings = Vec::new();
+    match loopback_res {
+        Ok(sess) => cap.loopback = Some(sess),
+        Err(e) => warnings.push(format!("loopback: {e}")),
+    }
+
+    if req.include_mic.unwrap_or(false) {
+        match CaptureSession::start(
+            req.mic_device,
+            SpeakerChannel::You,
+            thresh,
+            vad_mode,
+            st.telemetry_tx.clone(),
+            st.segment_tx.clone(),
+        ) {
+            Ok(sess) => cap.mic = Some(sess),
+            Err(e) => warnings.push(format!("mic: {e}")),
+        }
+    }
+
+    let mode = req.mode.unwrap_or_else(|| "live".into());
+    if let Ok(sid) = st.store.lock().new_session("Live Session", &mode, unix_now()) {
+        cap.active_session_id = Some(sid);
+    }
+
+    let running = cap.loopback.is_some() || cap.mic.is_some();
+    Json(json!({
+        "running": running,
+        "loopback_active": cap.loopback.is_some(),
+        "mic_active": cap.mic.is_some(),
+        "session_id": cap.active_session_id,
+        "warnings": warnings,
+    }))
+    .into_response()
+}
+
+async fn api_live_stop(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let mut cap = st.capture.lock();
+    if let Some(mut old) = cap.loopback.take() {
+        old.stop();
+    }
+    if let Some(mut old) = cap.mic.take() {
+        old.stop();
+    }
+    if let Some(sid) = cap.active_session_id.take() {
+        let _ = st.store.lock().end_session(sid, unix_now());
+    }
+    Json(json!({ "running": false })).into_response()
+}
+
+async fn api_live_status(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let cap = st.capture.lock();
+    Json(json!({
+        "running": cap.loopback.is_some() || cap.mic.is_some(),
+        "loopback_active": cap.loopback.is_some(),
+        "mic_active": cap.mic.is_some(),
+        "session_id": cap.active_session_id,
+    }))
+    .into_response()
+}
+
+async fn api_telemetry(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    check_host(&headers, st.allow_lan)?;
+    let rx = st.telemetry_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(tel) => serde_json::to_string(&tel)
+            .ok()
+            .map(|data| Ok(Event::default().data(data))),
+        Err(_) => None,
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10))))
+}
+
+// ── Live Subtitles & SQLite Persistence ──
 
 async fn api_state(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
@@ -159,14 +394,38 @@ async fn api_publish(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
+    if !line.partial {
+        let sid = {
+            let mut cap = st.capture.lock();
+            match cap.active_session_id {
+                Some(id) => Some(id),
+                None => {
+                    let created = st.store.lock().new_session("Live Session", "live", unix_now()).ok();
+                    cap.active_session_id = created;
+                    created
+                }
+            }
+        };
+        if let Some(session_id) = sid {
+            let _ = st.store.lock().add_entry(
+                session_id,
+                unix_now(),
+                2.5,
+                &line.speaker,
+                &line.lang,
+                &line.original,
+                &line.translation,
+            );
+        }
+    }
     {
         let mut recent = st.recent.lock();
         if let Some(slot) = recent.iter_mut().find(|l| l.id == line.id) {
             *slot = line.clone();
         } else {
             recent.push(line.clone());
-            if recent.len() > 25 {
-                let overflow = recent.len() - 25;
+            if recent.len() > 40 {
+                let overflow = recent.len() - 40;
                 recent.drain(0..overflow);
             }
         }
@@ -190,10 +449,17 @@ async fn api_events(
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
+// ── SQLite FTS5 BM25 Sessions & Export ──
+
 #[derive(Deserialize)]
 struct SearchParams {
     q: String,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct ExportParams {
+    format: Option<String>,
 }
 
 async fn api_sessions(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
@@ -202,6 +468,27 @@ async fn api_sessions(State(st): State<Arc<DaemonState>>, headers: HeaderMap) ->
     }
     let sessions = st.store.lock().list_sessions(50).unwrap_or_default();
     Json(json!({ "sessions": sessions })).into_response()
+}
+
+async fn api_session_export(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    Query(p): Query<ExportParams>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let store = st.store.lock();
+    let entries = store.get_entries(id).unwrap_or_default();
+    let chapters = store.get_chapters(id).unwrap_or_default();
+    let fmt = p.format.unwrap_or_else(|| "md".into());
+    let content = if fmt.eq_ignore_ascii_case("srt") {
+        render_srt(&entries)
+    } else {
+        render_markdown(&format!("Session #{id}"), &entries, &chapters)
+    };
+    Json(json!({ "session_id": id, "format": fmt, "content": content })).into_response()
 }
 
 async fn api_search(
@@ -227,20 +514,436 @@ async fn api_app_rules(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -
     Json(json!({ "rules": st.app_rules.lock().clone() })).into_response()
 }
 
+// ── Windows DPAPI Credential Vault (OpenCode Multi-Provider) ──
+
+async fn api_vault_list(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let ids = st.vault.list_connected_ids().unwrap_or_default();
+    Json(json!({ "connected": ids })).into_response()
+}
+
+async fn api_vault_connect(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(cred): Json<ProviderCredential>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    match st.vault.set_provider(&cred) {
+        Ok(()) => Json(json!({ "ok": true, "provider_id": cred.provider_id })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": redact_secrets(&e.to_string()) })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_vault_delete(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let removed = st.vault.remove_provider(&id).unwrap_or(false);
+    Json(json!({ "ok": true, "removed": removed })).into_response()
+}
+
+// ── Live Multi-Provider Translator & Dictate Paste-at-Cursor ──
+
+#[derive(Deserialize)]
+struct TranslateApiReq {
+    provider_id: String,
+    model: Option<String>,
+    base_url: Option<String>,
+    api_key: Option<String>,
+    text: String,
+    source_lang: Option<String>,
+    target_lang: String,
+    glossary: Option<String>,
+    publish: Option<bool>,
+}
+
+fn default_base_url(provider_id: &str) -> &'static str {
+    match provider_id {
+        "openai" => "https://api.openai.com/v1",
+        "anthropic" | "anthropic-compatible" => "https://api.anthropic.com/v1",
+        "google" => "https://generativelanguage.googleapis.com/v1beta/openai",
+        "deepseek" => "https://api.deepseek.com/v1",
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "groq" => "https://api.groq.com/openai/v1",
+        "xai" => "https://api.x.ai/v1",
+        "mistral" => "https://api.mistral.ai/v1",
+        "alibaba" => "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "moonshot" => "https://api.moonshot.ai/v1",
+        "cerebras" => "https://api.cerebras.ai/v1",
+        "fireworks" => "https://api.fireworks.ai/inference/v1",
+        "togetherai" => "https://api.together.xyz/v1",
+        "deepinfra" => "https://api.deepinfra.com/v1/openai",
+        _ => "http://127.0.0.1:11434/v1",
+    }
+}
+
+async fn execute_translation(st: &DaemonState, req: &TranslateApiReq) -> Result<String, String> {
+    let stored = st.vault.get_provider(&req.provider_id).ok().flatten();
+    let api_key = req
+        .api_key
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| stored.as_ref().map(|c| c.api_key.clone()))
+        .unwrap_or_default();
+    let base_url = req
+        .base_url
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()))
+        .unwrap_or_else(|| default_base_url(&req.provider_id).to_string());
+    let model = req
+        .model
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| stored.as_ref().and_then(|c| c.default_model.clone()))
+        .unwrap_or_else(|| "deepseek-flash".into());
+
+    let src = req.source_lang.as_deref().unwrap_or("auto");
+    let mut sys = format!(
+        "You are SeaVoice real-time translator. Translate naturally from {src} into {}. Output ONLY the translation.",
+        req.target_lang
+    );
+    if let Some(g) = req.glossary.as_deref().filter(|s| !s.trim().is_empty()) {
+        sys.push_str(&format!("\nVocabulary / Glossary: {g}"));
+    }
+
+    let base = base_url.trim_end_matches('/');
+    if matches!(req.provider_id.as_str(), "anthropic" | "anthropic-compatible") {
+        let resp = st
+            .http
+            .post(format!("{base}/messages"))
+            .header("x-api-key", &api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&json!({
+                "model": model,
+                "max_tokens": 512,
+                "system": sys,
+                "messages": [{ "role": "user", "content": req.text }]
+            }))
+            .send()
+            .await
+            .map_err(|e| redact_secrets(&e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("HTTP {status}: {}", redact_secrets(&body)));
+        }
+        let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+        return Ok(v["content"][0]["text"].as_str().unwrap_or("").trim().to_string());
+    }
+
+    let m_low = model.to_lowercase();
+    let is_gpt5 = m_low.starts_with("gpt-5") || m_low.starts_with("o1") || m_low.starts_with("o3") || m_low.starts_with("o4");
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": sys },
+            { "role": "user", "content": req.text }
+        ]
+    });
+    if is_gpt5 {
+        body["max_completion_tokens"] = json!(512);
+        if m_low.contains("mini") || m_low.contains("nano") {
+            body["reasoning_effort"] = json!("minimal");
+        } else if !m_low.starts_with('o') {
+            body["reasoning_effort"] = json!("none");
+        }
+    } else {
+        body["max_tokens"] = json!(512);
+        body["temperature"] = json!(0.25);
+    }
+
+    let mut builder = st.http.post(format!("{base}/chat/completions")).json(&body);
+    if !api_key.is_empty() {
+        builder = builder.bearer_auth(&api_key);
+    }
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| redact_secrets(&e.to_string()))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("HTTP {status}: {}", redact_secrets(&body)));
+    }
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_string())
+}
+
+async fn api_translate(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<TranslateApiReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    match execute_translation(&st, &req).await {
+        Ok(translated) => {
+            if req.publish.unwrap_or(false) {
+                let line = LiveSubtitleLine {
+                    id: (unix_now() * 1000.0) as u64,
+                    speaker: "them".into(),
+                    original: req.text.clone(),
+                    translation: translated.clone(),
+                    lang: req.source_lang.clone().unwrap_or_else(|| "auto".into()),
+                    partial: false,
+                };
+                let _ = st.tx.send(line);
+            }
+            Json(json!({ "ok": true, "translation": translated })).into_response()
+        }
+        Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": err }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DictatePasteReq {
+    text: String,
+    translate: Option<bool>,
+    provider_id: Option<String>,
+    target_lang: Option<String>,
+}
+
+async fn api_dictate_paste(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<DictatePasteReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let mut final_text = req.text.clone();
+    if req.translate.unwrap_or(false) {
+        let tr_req = TranslateApiReq {
+            provider_id: req.provider_id.unwrap_or_else(|| "deepseek".into()),
+            model: None,
+            base_url: None,
+            api_key: None,
+            text: req.text,
+            source_lang: Some("auto".into()),
+            target_lang: req.target_lang.unwrap_or_else(|| "en".into()),
+            glossary: None,
+            publish: Some(false),
+        };
+        if let Ok(tr) = execute_translation(&st, &tr_req).await {
+            if !tr.is_empty() {
+                final_text = tr;
+            }
+        }
+    }
+    match paste_text_at_cursor(&final_text) {
+        Ok(()) => Json(json!({ "ok": true, "pasted": final_text })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ── Real AnkiConnect v6 Endpoints ──
+
+#[derive(Deserialize)]
+struct AnkiReq {
+    url: Option<String>,
+    deck: Option<String>,
+    model: Option<String>,
+    original: Option<String>,
+    translation: Option<String>,
+}
+
+async fn api_anki_test(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<AnkiReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let url = req.url.unwrap_or_else(|| "http://127.0.0.1:8765".into());
+    match st
+        .http
+        .post(&url)
+        .json(&json!({ "action": "version", "version": 6 }))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => {
+            let v: Value = r.json().await.unwrap_or_default();
+            Json(json!({ "ok": true, "version": v["result"] })).into_response()
+        }
+        Ok(r) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": format!("HTTP {}", r.status()) })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_anki_add(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<AnkiReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let url = req.url.unwrap_or_else(|| "http://127.0.0.1:8765".into());
+    let deck = req.deck.unwrap_or_else(|| "Default".into());
+    let model = req.model.unwrap_or_else(|| "Basic".into());
+    let front = req.original.unwrap_or_default();
+    let back = req.translation.unwrap_or_default();
+    let payload = json!({
+        "action": "addNote",
+        "version": 6,
+        "params": {
+            "note": {
+                "deckName": deck,
+                "modelName": model,
+                "fields": { "Front": front, "Back": back },
+                "tags": ["seavoice"]
+            }
+        }
+    });
+    match st.http.post(&url).json(&payload).send().await {
+        Ok(r) => {
+            let v: Value = r.json().await.unwrap_or_default();
+            if v["error"].is_null() {
+                Json(json!({ "ok": true, "note_id": v["result"] })).into_response()
+            } else {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": v["error"] })),
+                )
+                    .into_response()
+            }
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ── Local Models Manifest & GPU Worker Proxy ──
+
+async fn api_models_installed(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let manifest = st.models.load_manifest().unwrap_or_default();
+    Json(manifest).into_response()
+}
+
+#[derive(Deserialize)]
+struct WorkerProxyReq {
+    worker_url: Option<String>,
+    token: Option<String>,
+    kind: String,
+    model_id: String,
+    params: Value,
+}
+
+async fn api_worker_proxy(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<WorkerProxyReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let base = req
+        .worker_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:8890".into());
+    let url = format!("{}/jobs", base.trim_end_matches('/'));
+    let mut builder = st.http.post(&url).json(&json!({
+        "kind": req.kind,
+        "modelId": req.model_id,
+        "params": req.params,
+    }));
+    if let Some(tok) = req.token.filter(|s| !s.is_empty()) {
+        builder = builder.bearer_auth(tok);
+    }
+    match builder.send().await {
+        Ok(r) => {
+            let status = StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::OK);
+            let body: Value = r.json().await.unwrap_or_else(|_| json!({ "error": "invalid json" }));
+            (status, Json(body)).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("GPU worker unreachable at {base}: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 pub fn build_router(state: Arc<DaemonState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_headers(Any);
+
     Router::new()
         .route("/", get(obs_page))
         .route("/api/health", get(api_health))
+        .route("/api/hardware", get(api_hardware))
+        .route("/api/devices", get(api_devices))
+        .route("/api/active-app", get(api_active_app))
+        .route("/api/qr", get(api_qr))
+        .route("/api/live/start", post(api_live_start))
+        .route("/api/live/stop", post(api_live_stop))
+        .route("/api/live/status", get(api_live_status))
+        .route("/api/telemetry", get(api_telemetry))
         .route("/api/state", get(api_state))
         .route("/api/publish", post(api_publish))
         .route("/api/events", get(api_events))
         .route("/api/sessions", get(api_sessions))
+        .route("/api/sessions/{id}/export", get(api_session_export))
         .route("/api/search", get(api_search))
         .route("/api/app-rules", get(api_app_rules))
+        .route("/api/vault/providers", get(api_vault_list))
+        .route("/api/vault/connect", post(api_vault_connect))
+        .route("/api/vault/providers/{id}", delete(api_vault_delete))
+        .route("/api/translate", post(api_translate))
+        .route("/api/dictate/paste", post(api_dictate_paste))
+        .route("/api/anki/test", post(api_anki_test))
+        .route("/api/anki/add", post(api_anki_add))
+        .route("/api/models/installed", get(api_models_installed))
+        .route("/api/worker/proxy", post(api_worker_proxy))
+        .layer(cors)
         .with_state(state)
 }
 
 pub async fn serve(addr: SocketAddr, state: Arc<DaemonState>) -> std::io::Result<()> {
+    *state.port.lock() = addr.port();
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, build_router(state)).await
 }
@@ -278,12 +981,14 @@ pub fn handle_mcp_request(store: &SeaVoiceStore, req: &Value) -> Value {
             let text = match name {
                 "list_sessions" => {
                     let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-                    serde_json::to_string_pretty(&store.list_sessions(lim).unwrap_or_default()).unwrap_or_default()
+                    serde_json::to_string_pretty(&store.list_sessions(lim).unwrap_or_default())
+                        .unwrap_or_default()
                 }
                 "search_transcripts" => {
                     let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
                     let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-                    serde_json::to_string_pretty(&store.search_bm25(q, lim).unwrap_or_default()).unwrap_or_default()
+                    serde_json::to_string_pretty(&store.search_bm25(q, lim).unwrap_or_default())
+                        .unwrap_or_default()
                 }
                 "get_transcript" => {
                     let sid = args.get("session_id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -317,7 +1022,7 @@ pub fn run_mcp_stdio(store: &SeaVoiceStore) -> std::io::Result<()> {
         }
         if let Ok(val) = serde_json::from_str::<Value>(&line) {
             if val.get("id").is_none() {
-                continue; // notification
+                continue;
             }
             let resp = handle_mcp_request(store, &val);
             writeln!(stdout, "{resp}")?;
@@ -348,7 +1053,8 @@ mod tests {
             .add_entry(sid, 501.0, 2.0, "you", "fa", "تست سیستم MCP", "Testing MCP server")
             .unwrap();
 
-        let list = handle_mcp_request(&store, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        let list =
+            handle_mcp_request(&store, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
         assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
 
         let search = handle_mcp_request(
@@ -357,5 +1063,13 @@ mod tests {
         );
         let body = search["result"]["content"][0]["text"].as_str().unwrap();
         assert!(body.contains("تست سیستم MCP"));
+    }
+
+    #[test]
+    fn qr_svg_generator_renders_valid_svg() {
+        let code = QrCode::new(b"http://192.168.1.10:8787/").unwrap();
+        let svg_str = code.render::<svg::Color>().min_dimensions(120, 120).build();
+        assert!(svg_str.contains("<svg"));
+        assert!(svg_str.contains("</svg>"));
     }
 }

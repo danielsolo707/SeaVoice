@@ -1,6 +1,7 @@
-import { createSignal, For } from "solid-js"
+import { createSignal, For, Show } from "solid-js"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import type { LipSyncEngine } from "@seavoice/protocol"
+import { daemon } from "../lib/daemon.js"
 
 interface Props {
   t: (k: string) => string
@@ -8,7 +9,7 @@ interface Props {
 }
 
 export function DubbingWorkspace(props: Props) {
-  const [sourceInput, setSourceInput] = createSignal("")
+  const [sourceInput, setSourceInput] = createSignal("clip_sample.mp4")
   const [keepAmbience, setKeepAmbience] = createSignal(true)
   const [passMode, setPassMode] = createSignal<"fast" | "autofit" | "cinematic-3pass">("cinematic-3pass")
   const [ttsEngine, setTtsEngine] = createSignal("omnivoice-gguf")
@@ -16,13 +17,15 @@ export function DubbingWorkspace(props: Props) {
   const [bboxShift, setBboxShift] = createSignal(0)
   const [shotByShot, setShotByShot] = createSignal(true)
   const [faceRestore, setFaceRestore] = createSignal("none")
+  const [workerPlanPreview, setWorkerPlanPreview] = createSignal("")
 
   const [cues, setCues] = createSignal([
     {
       index: 1,
+      start_sec: 0.4,
+      end_sec: 4.2,
       time: "00:00.4 -> 00:04.2",
       speaker: "Speaker A",
-      cloneRef: "Per-line (3.8s)",
       orig: "به ویدیوی امروز خوش اومدین، قراره یه تکنولوژی عجیب رو تست کنیم.",
       trans: "Welcome to today's video — we're testing an astonishing new technology.",
       speed: 1.08,
@@ -30,9 +33,10 @@ export function DubbingWorkspace(props: Props) {
     },
     {
       index: 2,
+      start_sec: 4.5,
+      end_sec: 8.1,
       time: "00:04.5 -> 00:08.1",
       speaker: "Speaker B",
-      cloneRef: "Per-line (3.6s)",
       orig: "مطمئنی روی کارت گرافیک هشت گیگابایتی لپ‌تاپ اجرا می‌شه؟",
       trans: "Are you sure this runs smoothly on an 8GB laptop GPU?",
       speed: 1.12,
@@ -45,9 +49,62 @@ export function DubbingWorkspace(props: Props) {
     props.onToast(`Regenerated Cue #${idx} (saved as new take, other cues untouched)`)
   }
 
+  const dispatchDubbing = async (preview60s: boolean) => {
+    const res = await daemon.workerJob({
+      kind: "dub",
+      model_id: ttsEngine(),
+      params: {
+        project_dir: "./dub_work",
+        keep_music_and_ambience: keepAmbience(),
+        preview_60s: preview60s,
+        cues: cues().map((c) => ({
+          index: c.index,
+          start_sec: c.start_sec,
+          end_sec: c.end_sec,
+          speaker_id: c.speaker,
+          original_text: c.orig,
+          translated_text: c.trans,
+          tts_model_id: ttsEngine(),
+        })),
+      },
+    })
+    if (res.ok && res.data?.outputs) {
+      setWorkerPlanPreview(JSON.stringify(res.data.outputs, null, 2))
+      props.onToast(preview60s ? "60s golden A/B plan ready from GPU Worker" : "Dubbing plan queued on GPU Worker")
+    } else {
+      props.onToast(res.data?.error ?? "Start `workers/gpu-worker` (port 8890) or connect Cloud GPU")
+    }
+  }
+
+  const dispatchLipSync = async () => {
+    const res = await daemon.workerJob({
+      kind: "lipsync",
+      model_id: lipsyncEngine(),
+      params: {
+        source_video: sourceInput() || "clip_sample.mp4",
+        clean_vocal_wav: "./dub_work/stems/dubbed_vocals_clean.wav",
+        ambience_wav: keepAmbience() ? "./dub_work/stems/demucs_no_vocals.wav" : null,
+        output_video: "./dub_work/output/final_lipsync.mp4",
+        engine: lipsyncEngine(),
+        target_fps: 25,
+        bbox_shift: bboxShift(),
+        local_vram_gb: 8.0,
+        shots: [
+          { shot_id: 1, start_sec: 0.0, end_sec: 4.2, speaker_id: "Speaker A", frontal_face_score: 0.94 },
+          { shot_id: 2, start_sec: 4.2, end_sec: 8.1, speaker_id: "Speaker B", frontal_face_score: 0.89 },
+        ],
+      },
+    })
+    if (res.ok && res.data?.outputs) {
+      setWorkerPlanPreview(JSON.stringify(res.data.outputs, null, 2))
+      props.onToast(`Stage-3 Lip-Sync routed & planned (${lipsyncEngine()})`)
+    } else {
+      props.onToast(res.data?.error ?? "Start `workers/gpu-worker` (port 8890) or connect Cloud GPU")
+    }
+  }
+
   return (
     <div class="sv-main">
-      {/* Stage 1 & 2: Video Ingest + Demucs + Translation + Voice Cloning */}
       <section class={`${glassClass("card")} sv-panel`}>
         <div class="sv-panel__head">
           <div>
@@ -58,14 +115,14 @@ export function DubbingWorkspace(props: Props) {
             <button
               type="button"
               class={`${glassClass("amber", { button: true, ripple: true })} g-btn`}
-              onClick={() => props.onToast("Queued 60s golden A/B test clip (names, numbers & emotion check)")}
+              onClick={() => dispatchDubbing(true)}
             >
               {props.t("run_60s_test")}
             </button>
             <button
               type="button"
               class={`${glassClass("mint", { button: true, ripple: true })} g-btn`}
-              onClick={() => props.onToast("Dubbing pipeline started — exporting MP4 + Clean Vocal WAV stem")}
+              onClick={() => dispatchDubbing(false)}
             >
               {props.t("start_dub")}
             </button>
@@ -128,7 +185,6 @@ export function DubbingWorkspace(props: Props) {
       </section>
 
       <div class="sv-grid-2">
-        {/* Editable Per-Line Cue & Multi-Take Editor */}
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
             <h3 class="sv-panel__title">Editable Cue Timeline & Multi-Take Regeneration</h3>
@@ -156,9 +212,7 @@ export function DubbingWorkspace(props: Props) {
                       </button>
                     </div>
                   </div>
-                  <div class="sv-muted sv-bidi" dir="auto">
-                    {cue.orig}
-                  </div>
+                  <div class="sv-muted sv-bidi" dir="auto">{cue.orig}</div>
                   <input
                     class="sv-input sv-bidi"
                     dir="auto"
@@ -174,7 +228,6 @@ export function DubbingWorkspace(props: Props) {
           </div>
         </section>
 
-        {/* Stage 3: Visual Lip-Sync Studio */}
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
             <h3 class="sv-panel__title">Stage 3: Visual Lip-Sync & FFmpeg Ambience Remux</h3>
@@ -241,17 +294,17 @@ export function DubbingWorkspace(props: Props) {
             <button
               type="button"
               class={`${glassClass("magenta", { button: true, ripple: true })} g-btn`}
-              onClick={() =>
-                props.onToast(
-                  lipsyncEngine() === "latentsync-1.6-512"
-                    ? "Routing LatentSync 1.6 (512×512) job to Tier 3 Cloud GPU..."
-                    : `Running ${lipsyncEngine()} on Clean Vocal WAV + FFmpeg BGM remux...`,
-                )
-              }
+              onClick={dispatchLipSync}
             >
               {props.t("start_lipsync")}
             </button>
           </div>
+
+          <Show when={workerPlanPreview()}>
+            <pre class={`${glassClass("gray", { still: true })} sv-item-card sv-mono sv-selectable`} style={{ "max-height": "180px", overflow: "auto", margin: 0 }}>
+              {workerPlanPreview()}
+            </pre>
+          </Show>
         </section>
       </div>
     </div>

@@ -1,5 +1,6 @@
-import { createSignal, For } from "solid-js"
+import { createSignal, For, onMount, Show } from "solid-js"
 import { glassClass } from "@seavoice/sea-glass-kit"
+import { daemon, type SearchHit, type SessionSummary } from "../lib/daemon.js"
 
 interface Props {
   t: (k: string) => string
@@ -9,17 +10,56 @@ interface Props {
 export function MeetingsWorkspace(props: Props) {
   const [recording, setRecording] = createSignal(false)
   const [query, setQuery] = createSignal("")
+  const [sessions, setSessions] = createSignal<SessionSummary[]>([])
+  const [hits, setHits] = createSignal<SearchHit[]>([])
+  const [exported, setExported] = createSignal("")
 
-  const turns = [
-    { who: "Them", ts: "00:08", orig: "Let's finalize the v2 architecture and Cloud GPU budget cap.", trans: "بیایید معماری نسخه ۲ و سقف بودجه GPU ابری را نهایی کنیم." },
-    { who: "You", ts: "00:19", orig: "عالیه، کل پروژه با Sea Glass واقعی و OpenCode Providers آماده است.", trans: "Great, the whole project is ready with authentic Sea Glass and OpenCode Providers." },
-  ]
+  const refreshSessions = async () => {
+    const res = await daemon.sessions()
+    if (res?.sessions) setSessions(res.sessions)
+  }
 
-  const mcpSnippet = JSON.stringify(
-    { mcpServers: { seavoice: { command: "seavoice", args: ["mcp"] } } },
-    null,
-    2,
-  )
+  onMount(() => {
+    void refreshSessions()
+  })
+
+  const runSearch = async (q: string) => {
+    setQuery(q)
+    if (!q.trim()) {
+      setHits([])
+      return
+    }
+    const res = await daemon.searchBm25(q)
+    if (res?.hits) setHits(res.hits)
+  }
+
+  const toggleCallRecord = async () => {
+    if (recording()) {
+      await daemon.liveStop()
+      setRecording(false)
+      await refreshSessions()
+      props.onToast("Dual-channel meeting saved to SQLite FTS5")
+    } else {
+      const res = await daemon.liveStart({ include_mic: true, mode: "meetings" })
+      setRecording(Boolean(res.data?.running))
+      props.onToast(res.data?.running ? "Recording dual-channel call (You + Them)" : "Start daemon to record WASAPI audio")
+    }
+  }
+
+  const exportOne = async (sid: number, fmt: "srt" | "md") => {
+    const res = await daemon.exportSession(sid, fmt)
+    if (res?.content) {
+      setExported(res.content)
+      try {
+        await navigator.clipboard.writeText(res.content)
+      } catch {
+        /* ignore */
+      }
+      props.onToast(`Exported session #${sid} as ${fmt.toUpperCase()} & copied to clipboard`)
+    }
+  }
+
+  const mcpSnippet = JSON.stringify({ mcpServers: { seavoice: { command: "seavoice", args: ["mcp"] } } }, null, 2)
 
   return (
     <div class="sv-main">
@@ -33,25 +73,22 @@ export function MeetingsWorkspace(props: Props) {
             <button
               type="button"
               class={`${glassClass(recording() ? "coral" : "mint", { button: true, ripple: true })} g-btn`}
-              onClick={() => {
-                setRecording(!recording())
-                props.onToast(recording() ? "Meeting saved to SQLite FTS5" : "Dual-channel recording started (You + Them)")
-              }}
+              onClick={toggleCallRecord}
             >
-              {recording() ? "Stop & Summarize" : "Record Dual-Channel Call"}
+              {recording() ? "Stop & Save Meeting" : "Record Dual-Channel Call (You + Them)"}
             </button>
           </div>
         </div>
         <div class="sv-row">
           <div class="sv-field">
-            <label for="bm25-q">BM25 Full-Text Search (SQLite FTS5)</label>
+            <label for="bm25-q">Live SQLite FTS5 BM25 Full-Text Search</label>
             <input
               id="bm25-q"
               type="search"
               class="sv-input"
-              placeholder="Search Persian or English transcripts across all meetings..."
+              placeholder="Search Persian or English transcripts across all saved sessions..."
               value={query()}
-              onInput={(e) => setQuery(e.currentTarget.value)}
+              onInput={(e) => void runSearch(e.currentTarget.value)}
             />
           </div>
         </div>
@@ -60,36 +97,76 @@ export function MeetingsWorkspace(props: Props) {
       <div class="sv-grid-2">
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
-            <h3 class="sv-panel__title">You / Them Turn Stream (Echo Guard Active)</h3>
-            <span class={`${glassClass("teal", { still: true })} sv-badge`}>Auto-Chapters Ready</span>
-          </div>
-          <div class="sv-list sv-selectable">
-            <For
-              each={turns.filter(
-                (t) =>
-                  !query().trim() ||
-                  t.orig.toLowerCase().includes(query().toLowerCase()) ||
-                  t.trans.toLowerCase().includes(query().toLowerCase()),
-              )}
+            <h3 class="sv-panel__title">
+              {hits().length > 0 ? `BM25 Search Results (${hits().length})` : `Recorded Sessions (${sessions().length})`}
+            </h3>
+            <button
+              type="button"
+              class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={refreshSessions}
             >
-              {(turn) => (
-                <article class={`${glassClass(turn.who === "You" ? "mint-track" : "gray", { still: true })} sv-item-card`}>
-                  <div class="sv-row sv-space">
-                    <span class={`${glassClass(turn.who === "You" ? "mint" : "blue", { still: true })} sv-badge`}>
-                      {turn.who}
-                    </span>
-                    <span class="sv-muted sv-mono">{turn.ts}</span>
-                  </div>
-                  <div class="sv-bidi" dir="auto">
-                    {turn.orig}
-                  </div>
-                  <div class="sv-bidi sv-muted" dir="auto">
-                    {turn.trans}
-                  </div>
-                </article>
-              )}
-            </For>
+              Refresh
+            </button>
           </div>
+
+          <Show when={hits().length > 0}>
+            <div class="sv-list sv-selectable">
+              <For each={hits()}>
+                {(h) => (
+                  <article class={`${glassClass("mint-track", { still: true })} sv-item-card`}>
+                    <div class="sv-row sv-space">
+                      <span class={`${glassClass("mint", { still: true })} sv-badge`}>
+                        Session #{h.entry.session_id} · {h.entry.speaker}
+                      </span>
+                      <span class="sv-muted sv-mono">BM25 {h.rank.toFixed(2)}</span>
+                    </div>
+                    <div class="sv-bidi" dir="auto">{h.entry.original}</div>
+                    <div class="sv-bidi sv-muted" dir="auto">{h.entry.translation}</div>
+                  </article>
+                )}
+              </For>
+            </div>
+          </Show>
+
+          <Show when={hits().length === 0}>
+            <div class="sv-list">
+              <For
+                each={sessions()}
+                fallback={<p class="sv-muted">No recorded SQLite sessions yet — push a test cue in Live or start recording!</p>}
+              >
+                {(s) => (
+                  <article class={`${glassClass("gray", { still: true })} sv-item-card`}>
+                    <div class="sv-row sv-space">
+                      <strong>#{s.id} · {s.title || s.mode}</strong>
+                      <span class={`${glassClass("teal", { still: true })} sv-badge`}>{s.entry_count} lines</span>
+                    </div>
+                    <div class="sv-row">
+                      <button
+                        type="button"
+                        class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={() => exportOne(s.id, "srt")}
+                      >
+                        Export SRT
+                      </button>
+                      <button
+                        type="button"
+                        class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={() => exportOne(s.id, "md")}
+                      >
+                        Export Markdown
+                      </button>
+                    </div>
+                  </article>
+                )}
+              </For>
+            </div>
+          </Show>
+
+          <Show when={exported()}>
+            <pre class={`${glassClass("gray", { still: true })} sv-item-card sv-mono sv-selectable`} style={{ "max-height": "180px", overflow: "auto", margin: 0 }}>
+              {exported()}
+            </pre>
+          </Show>
         </section>
 
         <section class={`${glassClass("white")} sv-panel`}>

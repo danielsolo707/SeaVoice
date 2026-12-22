@@ -1,9 +1,10 @@
-import { createSignal, For, Show } from "solid-js"
+import { createSignal, For, onMount, Show } from "solid-js"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import { PROVIDER_REGISTRY } from "@seavoice/ai"
-import { LOCAL_MODEL_CATALOG, recommendModelsForHardware } from "@seavoice/catalog"
+import { fetchModelsDevCatalog, LOCAL_MODEL_CATALOG, recommendModelsForHardware } from "@seavoice/catalog"
 import { buildColabOneClickUrl } from "@seavoice/cloud-bridge"
 import type { CloudGpuBackend, ComputeTier, ModelCategory } from "@seavoice/protocol"
+import { daemon, type HardwareInfo } from "../lib/daemon.js"
 
 interface Props {
   t: (k: string) => string
@@ -15,17 +16,44 @@ interface Props {
 export function ComputeHubWorkspace(props: Props) {
   const [catFilter, setCatFilter] = createSignal<ModelCategory | "all">("all")
   const [providerQuery, setProviderQuery] = createSignal("")
-  const [connectedProviders, setConnectedProviders] = createSignal<Record<string, boolean>>({
-    deepseek: true,
-    openai: true,
+  const [connectedProviders, setConnectedProviders] = createSignal<Record<string, boolean>>({})
+  const [editingProvider, setEditingProvider] = createSignal<string | null>(null)
+  const [apiKeyInput, setApiKeyInput] = createSignal("")
+  const [baseUrlInput, setBaseUrlInput] = createSignal("")
+  const [modelInput, setModelInput] = createSignal("")
+  const [modelsDevCount, setModelsDevCount] = createSignal<number | null>(null)
+  const [hw, setHw] = createSignal<HardwareInfo>({
+    gpu_name: "Detecting GPU...",
+    vram_total_mb: 8192,
+    vram_free_mb: 7400,
+    has_cuda: true,
+    has_vulkan: true,
+    recommended_quant: "Q8_0",
+    lan_ip: "127.0.0.1",
   })
+
   const [gpuBackend, setGpuBackend] = createSignal<CloudGpuBackend>("colab-bridge")
   const [gpuConnected, setGpuConnected] = createSignal(false)
   const [gpuEndpoint, setGpuEndpoint] = createSignal("")
   const [budgetCap, setBudgetCap] = createSignal(5.0)
   const [idleMin, setIdleMin] = createSignal(10)
 
-  const hwRec = recommendModelsForHardware({ vramGb: 8, hasCuda: true, hasVulkan: true })
+  onMount(async () => {
+    const [hwInfo, vaultRes] = await Promise.all([daemon.hardware(), daemon.vaultList()])
+    if (hwInfo) setHw(hwInfo)
+    if (vaultRes?.connected) {
+      const map: Record<string, boolean> = {}
+      for (const id of vaultRes.connected) map[id] = true
+      setConnectedProviders(map)
+    }
+  })
+
+  const hwRec = () =>
+    recommendModelsForHardware({
+      vramGb: Math.max(2, hw().vram_total_mb / 1024),
+      hasCuda: hw().has_cuda,
+      hasVulkan: hw().has_vulkan,
+    })
 
   const filteredLocal = () =>
     LOCAL_MODEL_CATALOG.filter((m) => catFilter() === "all" || m.category === catFilter())
@@ -41,6 +69,58 @@ export function ComputeHubWorkspace(props: Props) {
     )
   }
 
+  const openConnectEditor = (providerId: string) => {
+    const def = PROVIDER_REGISTRY.find((p) => p.id === providerId)
+    setEditingProvider(providerId)
+    setApiKeyInput("")
+    setBaseUrlInput(def?.baseUrl ?? "")
+    setModelInput(def?.defaultModels.text ?? "")
+  }
+
+  const saveProviderToVault = async () => {
+    const pid = editingProvider()
+    if (!pid) return
+    const res = await daemon.vaultConnect({
+      provider_id: pid,
+      api_key: apiKeyInput().trim(),
+      base_url: baseUrlInput().trim() || undefined,
+      default_model: modelInput().trim() || undefined,
+    })
+    if (res.ok) {
+      setConnectedProviders((prev) => ({ ...prev, [pid]: true }))
+      setEditingProvider(null)
+      setApiKeyInput("")
+      props.onToast(`Saved ${pid} encrypted in Windows DPAPI Vault`)
+    } else {
+      props.onToast(res.data?.error ?? "Start SeaVoice daemon to store keys in DPAPI Vault")
+    }
+  }
+
+  const testProvider = async (pid: string) => {
+    const res = await daemon.translate({
+      provider_id: pid,
+      model: modelInput().trim() || undefined,
+      text: "Hello SeaVoice!",
+      source_lang: "en",
+      target_lang: "fa",
+    })
+    if (res.ok && res.data?.translation) {
+      props.onToast(`${pid} OK → ${res.data.translation}`)
+    } else {
+      props.onToast(`${pid} test failed: ${res.data?.error ?? "daemon offline"}`)
+    }
+  }
+
+  const syncModelsDev = async () => {
+    try {
+      const models = await fetchModelsDevCatalog()
+      setModelsDevCount(models.length)
+      props.onToast(`Synced ${models.length} live cloud models from models.dev`)
+    } catch (e) {
+      props.onToast(`models.dev sync failed: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+
   return (
     <div class="sv-main">
       <section class={`${glassClass("card")} sv-panel`}>
@@ -48,7 +128,7 @@ export function ComputeHubWorkspace(props: Props) {
           <div>
             <h2 class="sv-panel__title">{props.t("hub_title")}</h2>
             <p class="sv-muted">
-              Switch globally or mix per-stage: e.g., Local Vulkan ASR + OpenCode DeepSeek Translation + Tier-3 Cloud GPU LatentSync 1.6.
+              Mix per-stage freely: Local Vulkan ASR + OpenCode DPAPI Cloud APIs + Tier-3 Cloud GPU for LatentSync 1.6.
             </p>
           </div>
           <div class="sv-row" role="radiogroup" aria-label="Compute Tier">
@@ -82,7 +162,7 @@ export function ComputeHubWorkspace(props: Props) {
               <p class="sv-muted">{props.t("hub_local_desc")}</p>
             </div>
             <span class={`${glassClass("teal", { still: true })} sv-badge`}>
-              Auto-Detected: RTX 4070 · 8GB VRAM · Vulkan + CUDA · Recommended Quant: Q8_0
+              {hw().gpu_name} · {(hw().vram_total_mb / 1024).toFixed(1)} GB VRAM · Quant: {hw().recommended_quant}
             </span>
           </div>
 
@@ -129,7 +209,7 @@ export function ComputeHubWorkspace(props: Props) {
                     <Show when={m.cloudGpuRecommended}>
                       <span class={`${glassClass("magenta", { still: true })} sv-badge`}>Cloud GPU (18GB+)</span>
                     </Show>
-                    <Show when={hwRec[m.category].model.id === m.id}>
+                    <Show when={hwRec()[m.category].model.id === m.id}>
                       <span class={`${glassClass("mint", { still: true })} sv-badge`}>Best Fit</span>
                     </Show>
                   </div>
@@ -149,7 +229,7 @@ export function ComputeHubWorkspace(props: Props) {
         </section>
       </Show>
 
-      {/* TIER 2: OPENCODE 35+ CLOUD PROVIDERS */}
+      {/* TIER 2: OPENCODE 35+ CLOUD PROVIDERS WITH REAL DPAPI VAULT */}
       <Show when={props.activeTier === "cloud-api"}>
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
@@ -158,15 +238,82 @@ export function ComputeHubWorkspace(props: Props) {
               <p class="sv-muted">{props.t("hub_api_desc")}</p>
             </div>
             <div class="sv-row">
+              <Show when={modelsDevCount() !== null}>
+                <span class={`${glassClass("green", { still: true })} sv-badge`}>{modelsDevCount()} models.dev synced</span>
+              </Show>
               <button
                 type="button"
                 class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
-                onClick={() => props.onToast("Synced live pricing & capabilities from models.dev")}
+                onClick={syncModelsDev}
               >
                 Sync models.dev
               </button>
             </div>
           </div>
+
+          <Show when={editingProvider()}>
+            {(pid) => (
+              <div class={`${glassClass("mint-track")} sv-panel`}>
+                <div class="sv-panel__head">
+                  <strong>Connect {pid()} (Encrypted via Windows DPAPI Vault)</strong>
+                  <button
+                    type="button"
+                    class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                    onClick={() => setEditingProvider(null)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+                <div class="sv-row">
+                  <div class="sv-field">
+                    <label for="v-key">API Key (Stored Encrypted at Rest)</label>
+                    <input
+                      id="v-key"
+                      type="password"
+                      class="sv-input sv-mono"
+                      placeholder="sk-..."
+                      value={apiKeyInput()}
+                      onInput={(e) => setApiKeyInput(e.currentTarget.value)}
+                    />
+                  </div>
+                  <div class="sv-field">
+                    <label for="v-url">Base URL</label>
+                    <input
+                      id="v-url"
+                      class="sv-input sv-mono"
+                      value={baseUrlInput()}
+                      onInput={(e) => setBaseUrlInput(e.currentTarget.value)}
+                    />
+                  </div>
+                  <div class="sv-field">
+                    <label for="v-model">Default Model</label>
+                    <input
+                      id="v-model"
+                      class="sv-input sv-mono"
+                      value={modelInput()}
+                      onInput={(e) => setModelInput(e.currentTarget.value)}
+                    />
+                  </div>
+                </div>
+                <div class="sv-row">
+                  <button
+                    type="button"
+                    class={`${glassClass("mint", { button: true, ripple: true })} g-btn`}
+                    onClick={saveProviderToVault}
+                  >
+                    Save to DPAPI Vault
+                  </button>
+                  <button
+                    type="button"
+                    class={`${glassClass("blue", { button: true, ripple: true })} g-btn`}
+                    onClick={() => testProvider(pid())}
+                  >
+                    Test Live Translation
+                  </button>
+                </div>
+              </div>
+            )}
+          </Show>
 
           <div class="sv-field">
             <label for="prov-search">Search providers or modality (text, transcription, speech, vision)</label>
@@ -189,7 +336,7 @@ export function ComputeHubWorkspace(props: Props) {
                     <div class="sv-row sv-space">
                       <strong>{p.name}</strong>
                       <span class={`${glassClass(isConn() ? "green" : "white", { still: true })} sv-badge`}>
-                        {isConn() ? "Connected" : p.authMode}
+                        {isConn() ? "Vault Connected" : p.authMode}
                       </span>
                     </div>
                     <div class="sv-row">
@@ -202,13 +349,23 @@ export function ComputeHubWorkspace(props: Props) {
                       <button
                         type="button"
                         class={`${glassClass(isConn() ? "white" : "mint", { button: true, ripple: true })} g-btn g-btn--sm`}
-                        onClick={() => {
-                          setConnectedProviders((prev) => ({ ...prev, [p.id]: !prev[p.id] }))
-                          props.onToast(isConn() ? `Disconnected ${p.name}` : `Connected ${p.name} via Secure Vault`)
-                        }}
+                        onClick={() => openConnectEditor(p.id)}
                       >
                         {isConn() ? "Configure" : "Connect"}
                       </button>
+                      <Show when={isConn()}>
+                        <button
+                          type="button"
+                          class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={async () => {
+                            await daemon.vaultRemove(p.id)
+                            setConnectedProviders((prev) => ({ ...prev, [p.id]: false }))
+                            props.onToast(`Removed ${p.name} from Vault`)
+                          }}
+                        >
+                          Disconnect
+                        </button>
+                      </Show>
                     </div>
                   </article>
                 )
@@ -227,7 +384,7 @@ export function ComputeHubWorkspace(props: Props) {
               <p class="sv-muted">{props.t("hub_gpu_desc")}</p>
             </div>
             <span class={`${glassClass(gpuConnected() ? "green" : "amber", { still: true })} sv-badge`}>
-              {gpuConnected() ? "Ready · L40S 48GB VRAM · 38ms" : "Disconnected"}
+              {gpuConnected() ? "Ready · Cloud GPU Connected" : "Disconnected"}
             </span>
           </div>
 
@@ -259,7 +416,7 @@ export function ComputeHubWorkspace(props: Props) {
                 <input
                   id="gpu-url"
                   class="sv-input sv-mono"
-                  placeholder="https://seavoice-worker.modal.run or https://192.168.1.50:8890"
+                  placeholder="http://127.0.0.1:8890 or https://seavoice-worker.modal.run"
                   value={gpuEndpoint()}
                   onInput={(e) => setGpuEndpoint(e.currentTarget.value)}
                 />
@@ -290,18 +447,6 @@ export function ComputeHubWorkspace(props: Props) {
               />
             </div>
           </div>
-
-          <Show when={gpuConnected()}>
-            <div>
-              <div class="sv-row sv-space">
-                <span class="sv-muted">Remote GPU VRAM Allocation</span>
-                <span class="sv-mono">6.4 GB / 48.0 GB</span>
-              </div>
-              <div class="sv-meter">
-                <div class="sv-meter__fill" style={{ width: "14%" }} />
-              </div>
-            </div>
-          </Show>
 
           <div class="sv-row">
             <button

@@ -1,0 +1,161 @@
+/**
+ * Typed live client for SeaVoice Engine Daemon (http://127.0.0.1:8787) + Tauri v2 IPC.
+ * Gracefully degrades when running standalone UI preview without daemon running.
+ */
+
+export const DAEMON_BASE = "http://127.0.0.1:8787"
+
+export interface HardwareInfo {
+  gpu_name: string
+  vram_total_mb: number
+  vram_free_mb: number
+  has_cuda: boolean
+  has_vulkan: boolean
+  recommended_quant: string
+  lan_ip: string
+}
+
+export interface AudioDevice {
+  id: string
+  name: string
+  kind: "loopback" | "mic"
+  is_default: boolean
+}
+
+export interface AudioTelemetry {
+  channel: "you" | "them"
+  rms: number
+  peak: number
+  speaking: boolean
+  buffer_sec: number
+  max_speech_sec: number
+}
+
+export interface ActiveWindowInfo {
+  title: string
+  process_name: string
+  matched_rule?: {
+    id: string
+    workspace: string
+    prompt_preset: string
+    target_lang: string
+    translate_on_paste: boolean
+  }
+}
+
+export interface LiveCue {
+  id: number
+  speaker: string
+  original: string
+  translation: string
+  lang: string
+  partial: boolean
+}
+
+export interface SessionSummary {
+  id: number
+  title: string
+  mode: string
+  started: number
+  ended?: number | null
+  entry_count: number
+}
+
+export interface SearchHit {
+  entry: {
+    id: number
+    session_id: number
+    ts: number
+    speaker: string
+    lang: string
+    original: string
+    translation: string
+  }
+  rank: number
+}
+
+async function getJson<T>(path: string): Promise<T | null> {
+  try {
+    const r = await fetch(`${DAEMON_BASE}${path}`)
+    if (!r.ok) return null
+    return (await r.json()) as T
+  } catch {
+    return null
+  }
+}
+
+async function postJson<T>(path: string, body: unknown): Promise<{ ok: boolean; status: number; data: T | null }> {
+  try {
+    const r = await fetch(`${DAEMON_BASE}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    })
+    const data = (await r.json().catch(() => null)) as T | null
+    return { ok: r.ok, status: r.status, data }
+  } catch {
+    return { ok: false, status: 0, data: null }
+  }
+}
+
+export const daemon = {
+  health: () => getJson<{ ok: boolean; version: string }>("/api/health"),
+  hardware: () => getJson<HardwareInfo>("/api/hardware"),
+  devices: () => getJson<{ devices: AudioDevice[] }>("/api/devices"),
+  activeApp: () => getJson<ActiveWindowInfo>("/api/active-app"),
+  qr: () => getJson<{ url: string; svg: string }>("/api/qr"),
+  liveStatus: () =>
+    getJson<{ running: boolean; loopback_active: boolean; mic_active: boolean; session_id?: number }>("/api/live/status"),
+  liveStart: (opts: {
+    loopback_device?: string
+    mic_device?: string
+    include_mic?: boolean
+    vad_mode?: string
+    mode?: string
+  }) => postJson<{ running: boolean; warnings?: string[]; session_id?: number }>("/api/live/start", opts),
+  liveStop: () => postJson<{ running: boolean }>("/api/live/stop", {}),
+  publishCue: (cue: LiveCue) => postJson<unknown>("/api/publish", cue),
+  state: () => getJson<{ lines: LiveCue[] }>("/api/state"),
+  sessions: () => getJson<{ sessions: SessionSummary[] }>("/api/sessions"),
+  exportSession: (id: number, format: "srt" | "md") =>
+    getJson<{ content: string }>(`/api/sessions/${id}/export?format=${format}`),
+  searchBm25: (q: string) => getJson<{ hits: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}`),
+  vaultList: () => getJson<{ connected: string[] }>("/api/vault/providers"),
+  vaultConnect: (cred: { provider_id: string; api_key: string; base_url?: string; default_model?: string }) =>
+    postJson<{ ok: boolean; error?: string }>("/api/vault/connect", cred),
+  vaultRemove: async (id: string) => {
+    try {
+      const r = await fetch(`${DAEMON_BASE}/api/vault/providers/${encodeURIComponent(id)}`, { method: "DELETE" })
+      return r.ok
+    } catch {
+      return false
+    }
+  },
+  translate: (req: {
+    provider_id: string
+    model?: string
+    text: string
+    source_lang?: string
+    target_lang: string
+    publish?: boolean
+  }) => postJson<{ ok: boolean; translation?: string; error?: string }>("/api/translate", req),
+  dictatePaste: (req: { text: string; translate?: boolean; provider_id?: string; target_lang?: string }) =>
+    postJson<{ ok: boolean; pasted?: string; error?: string }>("/api/dictate/paste", req),
+  ankiTest: (url = "http://127.0.0.1:8765") =>
+    postJson<{ ok: boolean; version?: number; error?: string }>("/api/anki/test", { url }),
+  ankiAdd: (req: { original: string; translation: string; deck?: string; model?: string; url?: string }) =>
+    postJson<{ ok: boolean; note_id?: number; error?: string }>("/api/anki/add", req),
+  workerJob: (req: { worker_url?: string; token?: string; kind: string; model_id: string; params: Record<string, unknown> }) =>
+    postJson<{ job_id?: string; outputs?: Record<string, unknown>; error?: string }>("/api/worker/proxy", req),
+}
+
+export async function toggleTauriOverlay(): Promise<boolean> {
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+  }
+  if (win.__TAURI_INTERNALS__?.invoke) {
+    return Boolean(await win.__TAURI_INTERNALS__.invoke("toggle_overlay"))
+  }
+  window.open("/overlay.html", "seavoice-overlay", "width=560,height=240")
+  return true
+}

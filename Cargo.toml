@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/engine-core",
+    "crates/engine-audio",
     "crates/engine-storage",
     "crates/engine-local-models",
     "crates/engine-native-win",
@@ -16,16 +17,21 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
+engine-core = { path = "crates/engine-core" }
+engine-audio = { path = "crates/engine-audio" }
 engine-storage = { path = "crates/engine-storage" }
 engine-local-models = { path = "crates/engine-local-models" }
 engine-native-win = { path = "crates/engine-native-win" }
 engine-daemon = { path = "crates/engine-daemon" }
 
 axum = { version = "0.8", features = ["ws", "macros"] }
+base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
+cpal = "0.15"
 futures-util = "0.3"
 hex = "0.4"
 parking_lot = "0.12"
+qrcode = "0.14"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
@@ -35,9 +41,19 @@ sha2 = "0.10"
 thiserror = "2.0"
 tokio = { version = "1.43", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
+tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [profile.release]
 lto = "thin"

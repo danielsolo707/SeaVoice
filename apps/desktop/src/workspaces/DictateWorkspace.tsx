@@ -1,5 +1,6 @@
-import { createSignal, For } from "solid-js"
+import { createSignal, For, onCleanup, onMount } from "solid-js"
 import { glassClass } from "@seavoice/sea-glass-kit"
+import { daemon, type ActiveWindowInfo } from "../lib/daemon.js"
 
 interface Props {
   t: (k: string) => string
@@ -11,6 +12,18 @@ export function DictateWorkspace(props: Props) {
   const [translateOnPaste, setTranslateOnPaste] = createSignal(true)
   const [targetLang, setTargetLang] = createSignal("en")
   const [vocabText, setVocabText] = createSignal("SeaVoice, Sea Glass, MuseTalk, LatentSync, OmniVoice, OpenCode")
+  const [testPhrase, setTestPhrase] = createSignal("سلام، این متن قراره مستقیم در کرسر برنامه فعال پیست بشه.")
+  const [activeWin, setActiveWin] = createSignal<ActiveWindowInfo | null>(null)
+
+  onMount(() => {
+    const poll = async () => {
+      const info = await daemon.activeApp()
+      if (info) setActiveWin(info)
+    }
+    void poll()
+    const id = setInterval(poll, 2500)
+    onCleanup(() => clearInterval(id))
+  })
 
   const appRules = [
     { app: "VS Code / Cursor / Terminal", preset: "Technical", action: "FA -> EN Code-Aware Paste" },
@@ -18,6 +31,19 @@ export function DictateWorkspace(props: Props) {
     { app: "Zoom / Teams / Google Meet", preset: "Meeting", action: "Switch to Dual-Channel Meetings" },
     { app: "VLC / YouTube / Crunchyroll", preset: "Anime / Cinema", action: "Switch to Live Subtitles" },
   ]
+
+  const runTranslatePaste = async () => {
+    const res = await daemon.dictatePaste({
+      text: testPhrase(),
+      translate: translateOnPaste(),
+      target_lang: targetLang(),
+    })
+    if (res.ok) {
+      props.onToast(`Pasted at cursor: ${res.data?.pasted?.slice(0, 48) ?? ""}`)
+    } else {
+      props.onToast(res.data?.error ?? "Start SeaVoice daemon to use Win32 SendInput paste")
+    }
+  }
 
   return (
     <div class="sv-main">
@@ -27,7 +53,12 @@ export function DictateWorkspace(props: Props) {
             <h2 class="sv-panel__title">{props.t("dictate_title")}</h2>
             <p class="sv-muted">{props.t("dictate_desc")}</p>
           </div>
-          <span class={`${glassClass("mint", { still: true })} sv-badge`}>Shortcut: Ctrl + Space / Middle Mouse</span>
+          <div class="sv-row">
+            <span class={`${glassClass("blue", { still: true })} sv-badge`}>
+              Active App: {activeWin()?.process_name || "Watcher ready"}
+            </span>
+            <span class={`${glassClass("mint", { still: true })} sv-badge`}>Shortcut: Ctrl + Space</span>
+          </div>
         </div>
 
         <div class="sv-row">
@@ -67,13 +98,33 @@ export function DictateWorkspace(props: Props) {
             Auto-Translate Before Paste: {translateOnPaste() ? "ON" : "OFF"}
           </button>
         </div>
+
+        <div class="sv-row">
+          <div class="sv-field">
+            <label for="dict-test">Live Translate & Win32 Paste Sandbox</label>
+            <input
+              id="dict-test"
+              class="sv-input sv-bidi"
+              dir="auto"
+              value={testPhrase()}
+              onInput={(e) => setTestPhrase(e.currentTarget.value)}
+            />
+          </div>
+          <button
+            type="button"
+            class={`${glassClass("teal", { button: true, ripple: true })} g-btn`}
+            onClick={runTranslatePaste}
+          >
+            Translate & Paste Now
+          </button>
+        </div>
       </section>
 
       <div class="sv-grid-2">
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
             <h3 class="sv-panel__title">{props.t("app_rules_title")}</h3>
-            <span class={`${glassClass("blue", { still: true })} sv-badge`}>Hex-Inspired App Watcher</span>
+            <span class={`${glassClass("blue", { still: true })} sv-badge`}>Win32 Foreground Watcher</span>
           </div>
           <div class="sv-list">
             <For each={appRules}>
@@ -93,7 +144,7 @@ export function DictateWorkspace(props: Props) {
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
             <h3 class="sv-panel__title">ASR Vocabulary Injection</h3>
-            <span class={`${glassClass("green", { still: true })} sv-badge`}>Fed Directly into Whisper / Qwen3-ASR</span>
+            <span class={`${glassClass("green", { still: true })} sv-badge`}>Whisper / Qwen3-ASR Prompt</span>
           </div>
           <p class="sv-muted">
             Names, brand terms, and technical jargon listed here are injected into both the ASR decoder prompt AND the translator glossary.
