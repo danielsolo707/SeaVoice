@@ -4,8 +4,18 @@ use super::*;
 
 pub fn host_allowed(host: Option<&str>, allow_lan: bool) -> bool {
     let Some(raw) = host else { return false };
-    let name = raw.split(':').next().unwrap_or("").trim().to_ascii_lowercase();
-    if matches!(name.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let name = if let Some(v6) = trimmed.strip_prefix('[') {
+        match v6.split_once(']') {
+            Some((addr, rest)) if rest.is_empty() || rest.starts_with(':') => addr,
+            _ => return false,
+        }
+    } else if trimmed == "::1" {
+        "::1"
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    if matches!(name, "127.0.0.1" | "localhost" | "::1") {
         return true;
     }
     if allow_lan {
@@ -206,6 +216,7 @@ pub(crate) async fn daemon_guard(
 
 /// True when `candidate` is the configured worker endpoint, i.e. the one
 /// address the stored worker token was issued for.
+#[cfg(test)]
 pub(crate) fn same_worker_endpoint(candidate: &str, configured: &str) -> bool {
     candidate.trim().trim_end_matches('/').eq_ignore_ascii_case(
         configured.trim().trim_end_matches('/'),
@@ -214,6 +225,7 @@ pub(crate) fn same_worker_endpoint(candidate: &str, configured: &str) -> bool {
 
 /// Reject proxy targets that are never a legitimate worker: non-http(s)
 /// schemes, cloud metadata endpoints, and link-local addresses (SSRF).
+#[cfg(test)]
 pub(crate) fn worker_target_blocked(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();
     let Some(rest) = lower

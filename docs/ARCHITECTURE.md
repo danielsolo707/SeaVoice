@@ -30,7 +30,6 @@ SeaVoice/
 │   ├── protocol/                   # Shared Zod & TypeScript schemas
 │   ├── ai/                         # Ported MIT OpenCode 35+ cloud provider engine
 │   ├── catalog/                    # Offline translator catalog + live models.dev sync
-│   ├── cloud-bridge/               # Optional cloud worker helpers
 │   └── sea-glass-kit/              # Official sea-glass.css, sea-glass-components.css, Dusk & RTL kit
 └── scripts/
     ├── audit-seaglass.mjs          # Automated Sea Glass compliance contract audit

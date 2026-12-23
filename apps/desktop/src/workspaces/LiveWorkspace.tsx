@@ -140,9 +140,41 @@ export function LiveWorkspace(props: Props) {
     props.onToast(props.t(next ? "live_tts_on" : "live_tts_off"))
   }
 
-  onMount(async () => {
-    const h = await daemon.health()
-    if (h?.ok) {
+  onMount(() => {
+    let disposed = false
+    let diagTimer: ReturnType<typeof setInterval> | undefined
+    let silenceTimer: ReturnType<typeof setInterval> | undefined
+    let telEs: EventSource | undefined
+    let evEs: EventSource | undefined
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (summaryOpen()) {
+          e.preventDefault()
+          e.stopPropagation()
+          setSummaryOpen(false)
+        } else if (historyOpen()) {
+          e.preventDefault()
+          e.stopPropagation()
+          setHistoryOpen(false)
+        }
+      }
+    }
+    window.addEventListener("keydown", onKey)
+
+    onCleanup(() => {
+      disposed = true
+      if (diagTimer) clearInterval(diagTimer)
+      if (silenceTimer) clearInterval(silenceTimer)
+      telEs?.close()
+      evEs?.close()
+      stopTts()
+      window.removeEventListener("keydown", onKey)
+    })
+
+    void (async () => {
+      const h = await daemon.health()
+      if (disposed || !h?.ok) return
       setDaemonOnline(true)
       const [stRes, stateRes, cfgRes, appsRes] = await Promise.all([
         daemon.liveStatus(),
@@ -150,12 +182,13 @@ export function LiveWorkspace(props: Props) {
         daemon.pipelineGet(),
         daemon.audioApps(),
       ])
+      if (disposed) return
       await refreshDiagnostics()
-      const diagTimer = setInterval(() => void refreshDiagnostics(), 5000)
-      onCleanup(() => clearInterval(diagTimer))
+      if (disposed) return
+      diagTimer = setInterval(() => void refreshDiagnostics(), 5000)
       // A partial cue abandoned by long silence closes itself instead of
       // streaming forever; history stays in the feed.
-      const silenceTimer = setInterval(() => {
+      silenceTimer = setInterval(() => {
         setFeed((prev) =>
           closeStalePartials(
             prev.map((l) => ({ ...l, updated_at: l.updated_at ?? 0 })),
@@ -163,7 +196,6 @@ export function LiveWorkspace(props: Props) {
           ),
         )
       }, 1000)
-      onCleanup(() => clearInterval(silenceTimer))
 
       if (stRes) {
         setListening(stRes.running)
@@ -179,7 +211,7 @@ export function LiveWorkspace(props: Props) {
       }
       if (appsRes?.apps) setAudioApps(appsRes.apps)
 
-      const telEs = new EventSource(`${DAEMON_BASE}/api/telemetry`)
+      telEs = new EventSource(`${DAEMON_BASE}/api/telemetry`)
       telEs.onmessage = (ev) => {
         const tel = JSON.parse(ev.data) as AudioTelemetry
         setRmsLevel(Math.min(100, Math.round(tel.rms * 350)))
@@ -191,7 +223,7 @@ export function LiveWorkspace(props: Props) {
         setSpeaking(tel.speaking)
       }
 
-      const evEs = new EventSource(`${DAEMON_BASE}/api/events`)
+      evEs = new EventSource(`${DAEMON_BASE}/api/events`)
       evEs.onmessage = (ev) => {
         const line = { ...(JSON.parse(ev.data) as LiveCue), updated_at: Date.now() }
         if (line.id === 0 && line.lang === "clear") {
@@ -211,29 +243,7 @@ export function LiveWorkspace(props: Props) {
           return [...prev, line].slice(-120)
         })
       }
-
-      onCleanup(() => {
-        telEs.close()
-        evEs.close()
-        stopTts()
-      })
-    }
-
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (summaryOpen()) {
-          e.preventDefault()
-          e.stopPropagation()
-          setSummaryOpen(false)
-        } else if (historyOpen()) {
-          e.preventDefault()
-          e.stopPropagation()
-          setHistoryOpen(false)
-        }
-      }
-    }
-    window.addEventListener("keydown", onKey)
-    onCleanup(() => window.removeEventListener("keydown", onKey))
+    })()
   })
 
   const toggleCapture = async () => {

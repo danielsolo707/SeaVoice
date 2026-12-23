@@ -46,10 +46,9 @@ use engine_local_models::{
     builtin_downloadable_catalog, DownloadProgress, InstalledModelRecord, LocalModelStore,
 };
 use engine_native_win::{
-    bmp_to_png_bytes, capture_screen_region_bmp, default_app_rules, get_autostart_enabled,
-    get_foreground_window_info, local_lan_ip, pick_media_file_interactive, probe_local_hardware,
-    set_autostart_enabled, set_system_audio_ducking, AppAwareRule, HardwareProfile,
-    ProviderCredential, SecureVault,
+    default_app_rules, get_autostart_enabled, get_foreground_window_info, local_lan_ip,
+    pick_media_file_interactive, probe_local_hardware, set_autostart_enabled,
+    set_system_audio_ducking, AppAwareRule, HardwareProfile, ProviderCredential, SecureVault,
 };
 use engine_storage::{render_markdown, render_srt, SeaVoiceStore};
 use futures_util::stream::Stream;
@@ -669,11 +668,17 @@ pub async fn serve(addr: SocketAddr, state: Arc<DaemonState>) -> std::io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    use engine_native_win::{bmp_to_png_bytes, capture_screen_region_bmp};
 
     #[test]
     fn host_guard_blocks_dns_rebinding() {
         assert!(host_allowed(Some("127.0.0.1:8787"), false));
         assert!(host_allowed(Some("localhost:8787"), false));
+        assert!(host_allowed(Some("[::1]:8787"), false));
+        assert!(host_allowed(Some("[::1]"), false));
+        assert!(host_allowed(Some("::1"), false));
+        assert!(!host_allowed(Some("[::1]evil.example.com"), false));
         assert!(!host_allowed(Some("evil.example.com"), false));
         assert!(!host_allowed(Some("192.168.1.25:8787"), false));
         assert!(host_allowed(Some("192.168.1.25:8787"), true));

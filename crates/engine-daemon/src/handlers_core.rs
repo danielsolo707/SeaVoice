@@ -21,8 +21,8 @@ pub(crate) const OBS_HTML: &str = r#"<!doctype html>
 <body>
 <div id="subs"></div>
 <script>
-pub(crate) const root = document.getElementById("subs");
-pub(crate) const items = [];
+const root = document.getElementById("subs");
+const items = [];
 function esc(s){ return String(s||"").replace(/[&<>]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
 function render() {
   root.innerHTML = items.slice(-3).map(it =>
@@ -30,7 +30,7 @@ function render() {
   ).join("");
 }
 fetch("/api/state").then(r => r.json()).then(d => { items.push(...(d.lines || [])); render(); });
-pub(crate) const es = new EventSource("/api/events");
+const es = new EventSource("/api/events");
 es.onmessage = (e) => {
   const it = JSON.parse(e.data);
   const idx = items.findIndex(x => x.id === it.id);

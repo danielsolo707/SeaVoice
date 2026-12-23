@@ -940,11 +940,15 @@ pub async fn download_vulkan_sdk_native(
     };
 
     let resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && existing > 0;
-    let total_expected = if resumed {
-        resp.content_length().map(|l| l + existing).unwrap_or(278_000_000)
+    let declared_len = if resumed {
+        resp.content_length().map(|l| l + existing)
     } else {
-        resp.content_length().unwrap_or(278_000_000)
+        resp.content_length()
     };
+    let total_expected = declared_len.unwrap_or(278_000_000);
+    // Enforce declared Content-Length strictly; when the server omits it,
+    // use a generous safety ceiling so larger future SDK releases still download.
+    let byte_cap = declared_len.unwrap_or(2 * 1024 * 1024 * 1024);
     let mut done = if resumed { existing } else { 0 };
 
     let mut out = if resumed {
@@ -987,7 +991,7 @@ pub async fn download_vulkan_sdk_native(
         }
         match chunk_res {
             Ok(chunk) => {
-                if chunk_exceeds_cap(done, chunk.len() as u64, total_expected) {
+                if chunk_exceeds_cap(done, chunk.len() as u64, byte_cap) {
                     drop(out);
                     let _ = std::fs::remove_file(&partial);
                     emit("error", done, total_expected, "Oversize stream: exceeds declared installer size.".into());
