@@ -320,6 +320,42 @@ pub async fn transcribe_wav_bytes(
     Ok(AsrTranscription { text, language: lang })
 }
 
+/// Sequence-ordered dialogue context buffer keyed by `utterance_id` so parallel
+/// translations completing out of order never scramble conversation history.
+#[derive(Debug, Default)]
+pub struct OrderedContextBuffer {
+    cap: usize,
+    entries: std::collections::BTreeMap<u64, (String, String)>,
+}
+
+impl OrderedContextBuffer {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn insert(&mut self, utterance_id: u64, original: String, translation: String) {
+        self.entries.insert(utterance_id, (original, translation));
+        while self.entries.len() > self.cap {
+            if let Some(first_key) = self.entries.keys().next().copied() {
+                self.entries.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<(String, String)> {
+        self.entries.values().cloned().collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Process one captured audio segment through Per-App Audio Gate -> Echo Guard -> Hallucination Filter ->
 /// Language Consensus -> Non-Blocking Parallel Async Translation Dispatcher + Fallback -> Overlay / SQLite.
 pub async fn process_captured_segment(
@@ -329,7 +365,7 @@ pub async fn process_captured_segment(
     hyp_them: &mut HypothesisBuffer,
     hyp_you: &mut HypothesisBuffer,
     lang_lock: &mut LanguageConsensusLock,
-    context_pairs: std::sync::Arc<parking_lot::Mutex<Vec<(String, String)>>>,
+    context_pairs: std::sync::Arc<parking_lot::Mutex<OrderedContextBuffer>>,
     translate_sem: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
     // Per-App Audio Gate: if user targeted a specific Windows app (e.g. chrome.exe / vlc.exe),
@@ -353,7 +389,15 @@ pub async fn process_captured_segment(
     let cfg = state.pipeline_cfg.lock().clone();
     let asr = if cfg.asr_tier == "local" {
         // Pure-Rust in-process transcribe.cpp + Silero VAD v6.2 (zero Python, zero WAV encode, zero HTTP!)
-        if seg.partial && !state.transcribe.status().is_gpu {
+        // Adaptive CPU partial gating: allow live partials on GPU or fast CPU models (<750ms last run),
+        // skipping only when a heavy CPU model is falling behind real time.
+        let status = state.transcribe.status();
+        let last_ms = state.last_asr_elapsed_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if seg.partial && !status.is_gpu && last_ms >= 750 {
+            return;
+        }
+        // Lightweight Silero VAD v6.2 pre-gate before spinning up blocking ASR work.
+        if !state.transcribe.contains_speech(&seg.samples) {
             return;
         }
         let eng = state.transcribe.clone();
@@ -368,6 +412,11 @@ pub async fn process_captured_segment(
         .unwrap_or_else(|e| Err(format!("ASR thread error: {e}")));
         match res {
             Ok(out) if !out.text.trim().is_empty() => {
+                if !seg.partial && out.elapsed_ms > 0 {
+                    state
+                        .last_asr_elapsed_ms
+                        .store(out.elapsed_ms, std::sync::atomic::Ordering::Relaxed);
+                }
                 *state.last_pipeline_error.lock() = None;
                 state.touch_last_speech();
                 AsrTranscription {
@@ -388,6 +437,64 @@ pub async fn process_captured_segment(
                 );
                 tracing::debug!("{msg}");
                 return;
+            }
+        }
+    } else if cfg.asr_tier == "cloud-api" && cfg.asr_provider_id == "deepgram" && cfg.streaming {
+        // Low-latency Deepgram Nova-3 WebSocket streaming with automatic REST fallback.
+        let stored = state.vault.get_provider("deepgram").ok().flatten();
+        let api_key = stored.as_ref().map(|c| c.api_key.clone()).unwrap_or_default();
+        let base = stored
+            .as_ref()
+            .and_then(|c| c.base_url.clone())
+            .unwrap_or_else(|| default_asr_base_url("deepgram").to_string());
+        let ws_url = crate::ws_asr::deepgram_ws_url(&base, &cfg.asr_model, &cfg.asr_language, &cfg.vocabulary);
+        let st_partial = state.clone();
+        let uid = seg.utterance_id;
+        let spk = match seg.channel {
+            SpeakerChannel::You => "you",
+            SpeakerChannel::Them => "them",
+        };
+        let ws_res = crate::ws_asr::stream_deepgram_segment(
+            &ws_url,
+            &api_key,
+            &seg.samples,
+            &cfg.asr_language,
+            move |text, lang| {
+                let _ = st_partial.tx.send(crate::LiveSubtitleLine {
+                    id: uid,
+                    speaker: spk.into(),
+                    original: text,
+                    translation: String::new(),
+                    lang,
+                    partial: true,
+                });
+            },
+        )
+        .await;
+        match ws_res {
+            Ok(res) if !res.text.is_empty() => {
+                *state.last_pipeline_error.lock() = None;
+                state.touch_last_speech();
+                res
+            }
+            Ok(_) => return,
+            Err(ws_err) => {
+                tracing::debug!("Deepgram WS failed ({ws_err}); falling back to REST");
+                let wav = encode_wav_16k_mono(&seg.samples, seg.sample_rate);
+                match transcribe_wav_bytes(&state.http, &state.vault, &cfg, wav, None, None).await {
+                    Ok(res) if !res.text.is_empty() => {
+                        *state.last_pipeline_error.lock() = None;
+                        state.touch_last_speech();
+                        res
+                    }
+                    Ok(_) => return,
+                    Err(e) => {
+                        let msg = format!("ASR (deepgram WS+REST) error: {e}");
+                        *state.last_pipeline_error.lock() = Some(msg.clone());
+                        state.log_event("error", "asr", msg, Some(ws_err), None);
+                        return;
+                    }
+                }
             }
         }
     } else {
@@ -572,7 +679,7 @@ pub async fn process_captured_segment(
     let seg_dur_sec = seg.duration_sec as f64;
     let start_gen = state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
     let speaker_owned = speaker.to_string();
-    let ctx_snapshot = context_pairs.lock().clone();
+    let ctx_snapshot = context_pairs.lock().snapshot();
 
     tokio::spawn(async move {
         let _permit = match translate_sem.acquire_owned().await {
@@ -679,12 +786,9 @@ pub async fn process_captured_segment(
             return;
         }
         if channel == SpeakerChannel::Them && !translated.is_empty() {
-            let mut ctx = context_pairs.lock();
-            ctx.push((finalized_text.clone(), translated.clone()));
-            if ctx.len() > 8 {
-                let drop_n = ctx.len() - 8;
-                ctx.drain(0..drop_n);
-            }
+            context_pairs
+                .lock()
+                .insert(utterance_id, finalized_text.clone(), translated.clone());
         }
 
         let line = crate::LiveSubtitleLine {
@@ -740,5 +844,25 @@ mod glossary_tests {
             })
             .collect();
         assert!(sanitize_glossary_pairs(&pairs).is_empty());
+    }
+
+    #[test]
+    fn ordered_context_buffer_preserves_utterance_order_and_bounds() {
+        let mut buf = OrderedContextBuffer::new(3);
+        // Simulate out-of-order parallel translation completions (#3 finishes before #1 and #2).
+        buf.insert(3, "third".into(), "سوم".into());
+        buf.insert(1, "first".into(), "اول".into());
+        buf.insert(2, "second".into(), "دوم".into());
+        assert_eq!(
+            buf.snapshot(),
+            vec![
+                ("first".into(), "اول".into()),
+                ("second".into(), "دوم".into()),
+                ("third".into(), "سوم".into()),
+            ]
+        );
+        buf.insert(4, "fourth".into(), "چهارم".into());
+        assert_eq!(buf.snapshot().len(), 3);
+        assert_eq!(buf.snapshot()[0].0, "second");
     }
 }

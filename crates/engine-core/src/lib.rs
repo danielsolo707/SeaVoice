@@ -259,6 +259,9 @@ pub struct MeetingTurn {
 }
 
 /// Drops microphone bleed that duplicates recent system audio ("Them") within `echo_window_sec`.
+/// Uses length-ratio guarding + token overlap / character-trigram similarity so:
+/// - A long user reply starting with a short acknowledgement ("yeah right, let's ship tomorrow") is KEPT
+/// - A 1-char ASR typo ("Welcom to the meeting everyon") is still caught as mic echo
 pub fn is_likely_mic_echo(
     mic_text: &str,
     mic_ts: f64,
@@ -269,13 +272,49 @@ pub fn is_likely_mic_echo(
     if norm_mic.len() < 4 {
         return false;
     }
+    let mic_trigrams = char_trigrams(&norm_mic);
+    let mic_word_count = tokenize(mic_text).len();
+
     recent_them_turns.iter().rev().any(|t| {
         if t.channel != SpeakerChannel::Them || (mic_ts - t.ts_sec).abs() > echo_window_sec {
             return false;
         }
         let norm_them = normalize_token(&t.text);
-        !norm_them.is_empty() && (norm_them.contains(&norm_mic) || norm_mic.contains(&norm_them))
+        if norm_them.is_empty() {
+            return false;
+        }
+        let them_word_count = tokenize(&t.text).len();
+        // If user spoke significantly more than the system turn, it's a real reply, not bleed.
+        if mic_word_count >= 5 && mic_word_count > them_word_count.saturating_mul(2) {
+            return false;
+        }
+        if norm_mic == norm_them {
+            return true;
+        }
+        let len_ratio = (norm_mic.chars().count().min(norm_them.chars().count()) as f32)
+            / (norm_mic.chars().count().max(norm_them.chars().count()) as f32);
+        if len_ratio >= 0.65 && (norm_them.contains(&norm_mic) || norm_mic.contains(&norm_them)) {
+            return true;
+        }
+        let them_trigrams = char_trigrams(&norm_them);
+        if mic_trigrams.is_empty() || them_trigrams.is_empty() {
+            return false;
+        }
+        let inter = mic_trigrams.iter().filter(|g| them_trigrams.contains(*g)).count();
+        let union = mic_trigrams.len() + them_trigrams.len() - inter;
+        union > 0 && (inter as f32 / union as f32) >= 0.58
     })
+}
+
+fn char_trigrams(s: &str) -> std::collections::HashSet<(char, char, char)> {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() < 3 {
+        return std::collections::HashSet::new();
+    }
+    chars
+        .windows(3)
+        .map(|w| (w[0], w[1], w[2]))
+        .collect()
 }
 
 // ── 4. Secret Redactor ──
@@ -340,7 +379,7 @@ pub fn redact_and_truncate(input: &str, max_chars: usize) -> String {
 // ── 5. Battle-Tested ASR Hallucination, Noise & Repetition Filter (ported from LiveTranslate) ──
 
 const HALLUCINATION_EXACT: &[&str] = &[
-    // English
+    // English YouTube / broadcast spam (normal "thank you" stays allowed on active speech)
     "thank you for watching",
     "thanks for watching",
     "please subscribe",
@@ -348,7 +387,6 @@ const HALLUCINATION_EXACT: &[&str] = &[
     "subscribe",
     "subtitles by",
     "thanks for listening",
-    "thank you",
     // Chinese
     "谢谢观看",
     "感谢观看",
@@ -361,12 +399,7 @@ const HALLUCINATION_EXACT: &[&str] = &[
     "点赞订阅",
     "欢迎关注",
     "请关注",
-    "谢谢",
-    "感谢",
-    "谢谢大家",
-    "感谢大家",
     // Japanese
-    "ありがとうございました",
     "ご視聴ありがとうございました",
     // Korean
     "구독과 좋아요",
@@ -504,13 +537,15 @@ pub fn is_hallucination(text: &str) -> bool {
     if HALLUCINATION_EXACT.iter().any(|&h| raw == h || bare == h) {
         return true;
     }
-    let bracket = RE_BRACKET.get_or_init(|| Regex::new(r"^\[.*\]\.?$").unwrap());
+    // Match a single pure sound/stage tag like `[Music]` without dropping `[Music] Let's go [now]`.
+    let bracket = RE_BRACKET.get_or_init(|| Regex::new(r"^\[[^\[\]]+\]\.?$").unwrap());
     let music = RE_MUSIC.get_or_init(|| Regex::new(r"^[♪♫\s]+$").unwrap());
     let url = RE_URL.get_or_init(|| Regex::new(r"(?i)^(www\.|https?:)").unwrap());
     if bracket.is_match(&raw) || music.is_match(&raw) || url.is_match(&raw) {
         return true;
     }
-    if has_repeated_chars(&raw, 5) || detect_repetition_loop(&raw) {
+    // Raise repeated-char threshold from 5 to 8 so expressive dialogue ("Noooooo!", "هههههه", "عاااااالی") survives.
+    if has_repeated_chars(&raw, 8) || detect_repetition_loop(&raw) {
         return true;
     }
     false
@@ -642,49 +677,129 @@ impl LanguageConsensusLock {
     }
 }
 
-/// Simple bounded LRU cache for instant 0ms translation of repeated subtitle phrases.
+/// True O(1) bounded LRU cache using an arena doubly-linked list + HashMap
+/// (zero `VecDeque::position` linear scans, zero extra crate dependencies).
+#[derive(Debug)]
+struct LruNode {
+    key: String,
+    value: String,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
 #[derive(Debug)]
 pub struct LruTranslationCache {
     cap: usize,
-    map: HashMap<String, String>,
-    order: VecDeque<String>,
+    map: HashMap<String, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free: Vec<usize>,
+    head: Option<usize>, // least recently used
+    tail: Option<usize>, // most recently used
 }
 
 impl LruTranslationCache {
     pub fn new(cap: usize) -> Self {
+        let cap = cap.max(16);
         Self {
-            cap: cap.max(16),
-            map: HashMap::new(),
-            order: VecDeque::new(),
+            cap,
+            map: HashMap::with_capacity(cap),
+            nodes: Vec::with_capacity(cap),
+            free: Vec::new(),
+            head: None,
+            tail: None,
         }
+    }
+
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = {
+            let n = self.nodes[idx].as_ref().expect("lru node exists");
+            (n.prev, n.next)
+        };
+        match prev {
+            Some(p) => self.nodes[p].as_mut().unwrap().next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(nx) => self.nodes[nx].as_mut().unwrap().prev = prev,
+            None => self.tail = prev,
+        }
+        let n = self.nodes[idx].as_mut().unwrap();
+        n.prev = None;
+        n.next = None;
+    }
+
+    fn push_tail(&mut self, idx: usize) {
+        let old_tail = self.tail;
+        if let Some(n) = self.nodes[idx].as_mut() {
+            n.prev = old_tail;
+            n.next = None;
+        }
+        match old_tail {
+            Some(t) => self.nodes[t].as_mut().unwrap().next = Some(idx),
+            None => self.head = Some(idx),
+        }
+        self.tail = Some(idx);
+    }
+
+    fn move_to_tail(&mut self, idx: usize) {
+        if self.tail == Some(idx) {
+            return;
+        }
+        self.unlink(idx);
+        self.push_tail(idx);
     }
 
     pub fn get(&mut self, key: &str) -> Option<String> {
-        let val = self.map.get(key)?.clone();
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
-        }
-        self.order.push_back(key.to_string());
-        Some(val)
+        let idx = *self.map.get(key)?;
+        self.move_to_tail(idx);
+        self.nodes[idx].as_ref().map(|n| n.value.clone())
     }
 
     pub fn put(&mut self, key: String, value: String) {
-        if self.map.contains_key(&key) {
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
+        if let Some(&idx) = self.map.get(&key) {
+            if let Some(n) = self.nodes[idx].as_mut() {
+                n.value = value;
             }
-        } else if self.map.len() >= self.cap {
-            if let Some(oldest) = self.order.pop_front() {
-                self.map.remove(&oldest);
+            self.move_to_tail(idx);
+            return;
+        }
+        if self.map.len() >= self.cap {
+            if let Some(oldest) = self.head {
+                self.unlink(oldest);
+                if let Some(node) = self.nodes[oldest].take() {
+                    self.map.remove(&node.key);
+                }
+                self.free.push(oldest);
             }
         }
-        self.order.push_back(key.clone());
-        self.map.insert(key, value);
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(LruNode {
+                key: key.clone(),
+                value,
+                prev: None,
+                next: None,
+            });
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(LruNode {
+                key: key.clone(),
+                value,
+                prev: None,
+                next: None,
+            }));
+            slot
+        };
+        self.map.insert(key, idx);
+        self.push_tail(idx);
     }
 
     pub fn clear(&mut self) {
         self.map.clear();
-        self.order.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = None;
+        self.tail = None;
     }
 }
 
@@ -734,7 +849,20 @@ mod tests {
             translation: None,
         }];
         assert!(is_likely_mic_echo("Welcome to the meeting", 10.8, &them, 2.0));
+        assert!(is_likely_mic_echo("Welcom to the meeting everyon", 10.8, &them, 2.0));
         assert!(!is_likely_mic_echo("Thanks for inviting me", 10.8, &them, 2.0));
+        let ack = vec![MeetingTurn {
+            channel: SpeakerChannel::Them,
+            ts_sec: 10.0,
+            text: "yeah right".into(),
+            translation: None,
+        }];
+        assert!(!is_likely_mic_echo(
+            "yeah right, actually we should ship the patch tomorrow",
+            10.8,
+            &ack,
+            2.5
+        ));
     }
 
     #[test]
@@ -808,6 +936,12 @@ mod tests {
         );
         assert!(detect_repetition_loop("hello world hello world hello world "));
         assert_eq!(classify_asr_segment("开放时间早上9点至下午5点。", 2.1), Ok(()));
+        // Real dialogue must survive context-aware filter
+        assert_eq!(classify_asr_segment("Thank you.", 1.5), Ok(()));
+        assert_eq!(classify_asr_segment("谢谢", 1.5), Ok(()));
+        assert_eq!(classify_asr_segment("Noooooo!", 1.2), Ok(()));
+        assert_eq!(classify_asr_segment("هههههه", 1.5), Ok(()));
+        assert_eq!(classify_asr_segment("[Music] Let's run outside [now]", 2.5), Ok(()));
 
         let mut lock = LanguageConsensusLock::new(2);
         assert_eq!(lock.observe("zh"), None);
@@ -842,5 +976,10 @@ mod tests {
         let mut cache = LruTranslationCache::new(16);
         cache.put("zh->en:你好".into(), "Hello".into());
         assert_eq!(cache.get("zh->en:你好").as_deref(), Some("Hello"));
+        for i in 0..20 {
+            cache.put(format!("k{i}"), format!("v{i}"));
+        }
+        assert!(cache.get("zh->en:你好").is_none());
+        assert_eq!(cache.get("k19").as_deref(), Some("v19"));
     }
 }

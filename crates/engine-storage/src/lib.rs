@@ -51,6 +51,46 @@ pub struct MeetingChapter {
     pub summary: String,
 }
 
+/// Normalize text for multilingual full-text search:
+/// - Unifies Arabic/Persian Yeh & Kaf variants (`ي/ى -> ی`, `ك -> ک`, `ۀ -> ه`)
+/// - Strips Arabic diacritics, tatweel, zero-width non-joiner (ZWNJ), ZWSP, BiDi marks & BOM
+///   so `"نمیخواهم"` matches `"نمی‌خواهم"` seamlessly
+/// - Lowercases Latin/Unicode letters
+pub fn normalize_search_text(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\u{064b}'..='\u{065f}'
+            | '\u{0670}'
+            | '\u{0640}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}' => None,
+            'ي' | 'ى' => Some('ی'),
+            'ك' => Some('ک'),
+            'ۀ' => Some('ه'),
+            _ => Some(c),
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|ch| {
+        let o = ch as u32;
+        matches!(
+            o,
+            0x2E80..=0x2FDF
+                | 0x3040..=0x30FF
+                | 0x31F0..=0x31FF
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xAC00..=0xD7AF
+                | 0xF900..=0xFAFF
+        )
+    })
+}
+
 pub struct SeaVoiceStore {
     conn: Connection,
 }
@@ -93,24 +133,11 @@ impl SeaVoiceStore {
                  speaker TEXT NOT NULL DEFAULT 'them',
                  lang TEXT NOT NULL DEFAULT '',
                  original TEXT NOT NULL,
-                 translation TEXT NOT NULL DEFAULT ''
+                 translation TEXT NOT NULL DEFAULT '',
+                 original_norm TEXT NOT NULL DEFAULT '',
+                 translation_norm TEXT NOT NULL DEFAULT ''
              );
              CREATE INDEX IF NOT EXISTS idx_entries_session ON entries(session_id, ts);
-             CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
-                 original,
-                 translation,
-                 content='entries',
-                 content_rowid='id',
-                 tokenize='unicode61'
-             );
-             CREATE TRIGGER IF NOT EXISTS entries_ai AFTER INSERT ON entries BEGIN
-                 INSERT INTO entries_fts(rowid, original, translation)
-                 VALUES (new.id, new.original, new.translation);
-             END;
-             CREATE TRIGGER IF NOT EXISTS entries_ad AFTER DELETE ON entries BEGIN
-                 INSERT INTO entries_fts(entries_fts, rowid, original, translation)
-                 VALUES ('delete', old.id, old.original, old.translation);
-             END;
              CREATE TABLE IF NOT EXISTS chapters (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -125,6 +152,96 @@ impl SeaVoiceStore {
                  payload_json TEXT NOT NULL
              );",
         )?;
+
+        // Upgrade legacy DBs that predate normalized columns.
+        let mut has_norm = false;
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(entries)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for c in cols.flatten() {
+                if c == "original_norm" {
+                    has_norm = true;
+                }
+            }
+        }
+        let mut upgraded_fts = false;
+        if !has_norm {
+            self.conn.execute_batch(
+                "ALTER TABLE entries ADD COLUMN original_norm TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE entries ADD COLUMN translation_norm TEXT NOT NULL DEFAULT '';",
+            )?;
+            upgraded_fts = true;
+        }
+        // Check whether existing FTS5 table still indexes un-normalized columns or lacks trigram table.
+        let has_trigram: bool = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='entries_fts_trigram'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+        let fts_sql: String = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='table' AND name='entries_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        let fts_needs_rebuild = upgraded_fts || !has_trigram || !fts_sql.contains("original_norm");
+
+        if fts_needs_rebuild {
+            // Backfill normalized columns for any existing rows.
+            let rows: Vec<(i64, String, String)> = {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id, original, translation FROM entries WHERE original_norm = '' AND (original != '' OR translation != '')")?;
+                let iter = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+                iter.collect::<Result<Vec<_>, _>>()?
+            };
+            for (id, orig, tr) in rows {
+                self.conn.execute(
+                    "UPDATE entries SET original_norm = ?1, translation_norm = ?2 WHERE id = ?3",
+                    params![normalize_search_text(&orig), normalize_search_text(&tr), id],
+                )?;
+            }
+            self.conn.execute_batch(
+                "DROP TRIGGER IF EXISTS entries_ai;
+                 DROP TRIGGER IF EXISTS entries_ad;
+                 DROP TABLE IF EXISTS entries_fts;
+                 DROP TABLE IF EXISTS entries_fts_trigram;
+                 CREATE VIRTUAL TABLE entries_fts USING fts5(
+                     original_norm,
+                     translation_norm,
+                     content='entries',
+                     content_rowid='id',
+                     tokenize='unicode61'
+                 );
+                 CREATE VIRTUAL TABLE entries_fts_trigram USING fts5(
+                     original_norm,
+                     translation_norm,
+                     content='entries',
+                     content_rowid='id',
+                     tokenize='trigram'
+                 );
+                 CREATE TRIGGER entries_ai AFTER INSERT ON entries BEGIN
+                     INSERT INTO entries_fts(rowid, original_norm, translation_norm)
+                     VALUES (new.id, new.original_norm, new.translation_norm);
+                     INSERT INTO entries_fts_trigram(rowid, original_norm, translation_norm)
+                     VALUES (new.id, new.original_norm, new.translation_norm);
+                 END;
+                 CREATE TRIGGER entries_ad AFTER DELETE ON entries BEGIN
+                     INSERT INTO entries_fts(entries_fts, rowid, original_norm, translation_norm)
+                     VALUES ('delete', old.id, old.original_norm, old.translation_norm);
+                     INSERT INTO entries_fts_trigram(entries_fts_trigram, rowid, original_norm, translation_norm)
+                     VALUES ('delete', old.id, old.original_norm, old.translation_norm);
+                 END;
+                 INSERT INTO entries_fts(entries_fts) VALUES('rebuild');
+                 INSERT INTO entries_fts_trigram(entries_fts_trigram) VALUES('rebuild');",
+            )?;
+        }
         Ok(())
     }
 
@@ -162,10 +279,12 @@ impl SeaVoiceStore {
         original: &str,
         translation: &str,
     ) -> Result<i64, StorageError> {
+        let orig_norm = normalize_search_text(original);
+        let tr_norm = normalize_search_text(translation);
         self.conn.execute(
-            "INSERT INTO entries(session_id, ts, dur, speaker, lang, original, translation)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![session_id, ts, dur, speaker, lang, original, translation],
+            "INSERT INTO entries(session_id, ts, dur, speaker, lang, original, translation, original_norm, translation_norm)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![session_id, ts, dur, speaker, lang, original, translation, orig_norm, tr_norm],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -243,44 +362,95 @@ impl SeaVoiceStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// BM25-ranked full-text search across original & translated transcripts (supports Persian & Latin).
+    /// BM25-ranked full-text search across original & translated transcripts:
+    /// - Persian/Arabic ZWNJ, Yeh/Kaf & diacritic normalization
+    /// - CJK substring search via FTS5 `trigram` (3+ chars) and `LIKE` fallback (1–2 chars)
+    /// - Safe phrase quoting so special punctuation never breaks FTS5 syntax
     pub fn search_bm25(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>, StorageError> {
-        let trimmed = query.trim();
+        let norm = normalize_search_text(query);
+        let trimmed = norm.trim();
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        // Quote tokens cleanly so special punctuation never breaks FTS5 syntax
         let safe_q = trimmed
             .split_whitespace()
             .map(|w| format!("\"{}\"", w.replace('"', "")))
             .collect::<Vec<_>>()
             .join(" ");
 
-        let mut stmt = self.conn.prepare(
-            "SELECT e.id, e.session_id, e.ts, e.dur, e.speaker, e.lang, e.original, e.translation,
-                    bm25(entries_fts) AS rank
-             FROM entries_fts
-             JOIN entries e ON e.id = entries_fts.rowid
-             WHERE entries_fts MATCH ?1
-             ORDER BY rank ASC, e.ts DESC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![safe_q, limit as i64], |r| {
-            Ok(SearchHit {
-                entry: TranscriptEntry {
-                    id: r.get(0)?,
-                    session_id: r.get(1)?,
-                    ts: r.get(2)?,
-                    dur: r.get(3)?,
-                    speaker: r.get(4)?,
-                    lang: r.get(5)?,
-                    original: r.get(6)?,
-                    translation: r.get(7)?,
-                },
-                rank: r.get(8)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        let run_fts = |table: &str| -> Result<Vec<SearchHit>, StorageError> {
+            let sql = format!(
+                "SELECT e.id, e.session_id, e.ts, e.dur, e.speaker, e.lang, e.original, e.translation,
+                        bm25({table}) AS rank
+                 FROM {table}
+                 JOIN entries e ON e.id = {table}.rowid
+                 WHERE {table} MATCH ?1
+                 ORDER BY rank ASC, e.ts DESC
+                 LIMIT ?2"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![safe_q, limit as i64], |r| {
+                Ok(SearchHit {
+                    entry: TranscriptEntry {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        ts: r.get(2)?,
+                        dur: r.get(3)?,
+                        speaker: r.get(4)?,
+                        lang: r.get(5)?,
+                        original: r.get(6)?,
+                        translation: r.get(7)?,
+                    },
+                    rank: r.get(8)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        };
+
+        let is_cjk = contains_cjk(trimmed);
+        let char_len = trimmed.chars().count();
+        if is_cjk {
+            if char_len >= 3 {
+                let hits = run_fts("entries_fts_trigram")?;
+                if !hits.is_empty() {
+                    return Ok(hits);
+                }
+            }
+            let escaped = trimmed
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped}%");
+            let mut stmt = self.conn.prepare(
+                "SELECT id, session_id, ts, dur, speaker, lang, original, translation
+                 FROM entries
+                 WHERE original_norm LIKE ?1 ESCAPE '\\' OR translation_norm LIKE ?1 ESCAPE '\\'
+                 ORDER BY ts DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pattern, limit as i64], |r| {
+                Ok(SearchHit {
+                    entry: TranscriptEntry {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        ts: r.get(2)?,
+                        dur: r.get(3)?,
+                        speaker: r.get(4)?,
+                        lang: r.get(5)?,
+                        original: r.get(6)?,
+                        translation: r.get(7)?,
+                    },
+                    rank: 0.0,
+                })
+            })?;
+            return rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
+        }
+
+        let hits = run_fts("entries_fts")?;
+        if !hits.is_empty() || char_len < 3 {
+            return Ok(hits);
+        }
+        run_fts("entries_fts_trigram")
     }
 
     pub fn save_dub_project(&self, project_id: &str, title: &str, updated_at: f64, payload_json: &str) -> Result<(), StorageError> {
@@ -407,5 +577,12 @@ mod tests {
         store.add_entry(sid2, 2001.0, 2.5, "them", "en", "Second line", "خط دوم").unwrap();
         let srt2 = render_srt(&store.get_entries(sid2).unwrap());
         assert!(srt2.contains("00:00:00,000 --> 00:00:00,950"), "expected clamped end timestamp, got:\n{srt2}");
+
+        // CJK 2-char and 4-char substring search + Persian ZWNJ / Arabic Yeh-Kaf normalization
+        store.add_entry(sid2, 2010.0, 2.0, "them", "zh", "你好世界我们正在测试中文字幕", "من نمی‌خواهم بروم").unwrap();
+        assert_eq!(store.search_bm25("测试", 10).unwrap().len(), 1);
+        assert_eq!(store.search_bm25("中文字幕", 10).unwrap().len(), 1);
+        assert_eq!(store.search_bm25("نمیخواهم", 10).unwrap().len(), 1);
+        assert_eq!(store.search_bm25("نميخواهم", 10).unwrap().len(), 1);
     }
 }

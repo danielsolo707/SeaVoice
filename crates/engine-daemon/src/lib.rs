@@ -10,6 +10,7 @@ pub mod features;
 pub mod live_pro;
 pub mod pipeline;
 pub mod worker_supervisor;
+pub mod ws_asr;
 
 mod auth;
 mod handlers_core;
@@ -209,6 +210,8 @@ pub struct DaemonState {
     pub translation_cache: Mutex<LruTranslationCache>,
     pub live_reset_gen: AtomicU64,
     pub last_speech_epoch: AtomicU64,
+    /// Last finalized local ASR inference time in ms (drives adaptive CPU partial gating).
+    pub last_asr_elapsed_ms: AtomicU64,
     pub worker_expected_running: AtomicBool,
     pub diagnostics_log: Mutex<VecDeque<DiagnosticEvent>>,
     pub diag_seq: AtomicU64,
@@ -233,10 +236,10 @@ impl DaemonState {
             Some(p) => SeaVoiceStore::open(p)?,
             None => SeaVoiceStore::open_in_memory()?,
         };
-    let (tx, _) = broadcast::channel(256);
-    let (telemetry_tx, _) = broadcast::channel(64);
-    let (segment_tx, _) = broadcast::channel(128);
-    let (download_tx, _) = broadcast::channel(64);
+        let (tx, _) = broadcast::channel(256);
+        let (telemetry_tx, _) = broadcast::channel(64);
+        let (segment_tx, _) = broadcast::channel(128);
+        let (download_tx, _) = broadcast::channel(64);
         let http = reqwest::Client::builder()
             .user_agent("SeaVoice/0.1")
             .timeout(Duration::from_secs(20))
@@ -298,6 +301,7 @@ impl DaemonState {
             translation_cache: Mutex::new(LruTranslationCache::new(256)),
             live_reset_gen: AtomicU64::new(0),
             last_speech_epoch: AtomicU64::new(0),
+            last_asr_elapsed_ms: AtomicU64::new(0),
             worker_expected_running: AtomicBool::new(false),
             diagnostics_log: Mutex::new(VecDeque::with_capacity(80)),
             diag_seq: AtomicU64::new(1),
@@ -446,7 +450,7 @@ pub fn spawn_live_pipeline(state: Arc<DaemonState>) {
         let mut hyp_them = HypothesisBuffer::new();
         let mut hyp_you = HypothesisBuffer::new();
         let mut lang_lock = LanguageConsensusLock::new(2);
-        let context_pairs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let context_pairs = Arc::new(Mutex::new(pipeline::OrderedContextBuffer::new(12)));
         let translate_sem = Arc::new(tokio::sync::Semaphore::new(3));
         let mut seen_gen = state.live_reset_gen.load(Ordering::Relaxed);
         let mut last_src = state.pipeline_cfg.lock().asr_language.clone();

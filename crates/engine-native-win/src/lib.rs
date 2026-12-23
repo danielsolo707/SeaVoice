@@ -377,11 +377,15 @@ pub struct ProviderCredential {
 
 pub struct SecureVault {
     path: PathBuf,
+    lock: std::sync::Mutex<()>,
 }
 
 impl SecureVault {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            lock: std::sync::Mutex::new(()),
+        }
     }
 
     fn load_raw(&self) -> Result<BTreeMap<String, StoredProviderSecret>, NativeError> {
@@ -393,16 +397,21 @@ impl SecureVault {
     }
 
     fn save_raw(&self, map: &BTreeMap<String, StoredProviderSecret>) -> Result<(), NativeError> {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = self.path.with_extension("tmp");
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_extension(format!("tmp.{}.{seq}", std::process::id()));
         std::fs::write(&tmp, serde_json::to_string_pretty(map)?)?;
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
 
     pub fn set_provider(&self, cred: &ProviderCredential) -> Result<(), NativeError> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.load_raw()?;
         let enc = dpapi_protect(cred.api_key.as_bytes())?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(enc);
@@ -419,6 +428,7 @@ impl SecureVault {
     }
 
     pub fn get_provider(&self, provider_id: &str) -> Result<Option<ProviderCredential>, NativeError> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let map = self.load_raw()?;
         let Some(rec) = map.get(provider_id) else {
             return Ok(None);
@@ -435,6 +445,7 @@ impl SecureVault {
     }
 
     pub fn remove_provider(&self, provider_id: &str) -> Result<bool, NativeError> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut map = self.load_raw()?;
         let existed = map.remove(provider_id).is_some();
         if existed {
@@ -444,6 +455,7 @@ impl SecureVault {
     }
 
     pub fn list_connected_ids(&self) -> Result<Vec<String>, NativeError> {
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         Ok(self.load_raw()?.keys().cloned().collect())
     }
 }

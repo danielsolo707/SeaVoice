@@ -217,6 +217,11 @@ impl TranscribeEngine {
         self.vad.ensure_loaded(data_dir)
     }
 
+    /// Lightweight Silero VAD v6.2 pre-gate (`true` when speech is present or VAD is unloaded).
+    pub fn contains_speech(&self, pcm: &[f32]) -> bool {
+        self.vad.contains_speech(pcm)
+    }
+
     pub fn unload(&self) -> Option<String> {
         let prev = self.loaded.lock().take().map(|m| m.id);
         prev
