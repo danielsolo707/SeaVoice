@@ -815,7 +815,7 @@ pub async fn process_captured_segment(
                             glossary: Some(eff_vocab.clone()),
                             publish: Some(false),
                         };
-                        match crate::execute_translation_with_context(&state, &fb_req, Some(&ctx_snapshot)).await {
+                        match crate::execute_translation_with_context(&state, &fb_req, Some(&ctx_snapshot), None).await {
                             Ok(tr) if !tr.is_empty() && !engine_core::detect_repetition_loop(&tr) => {
                                 translation_ok = true;
                                 tr

@@ -146,21 +146,12 @@ pub(crate) async fn api_live_retranslate(
         text: line.original.clone(),
         source_lang: Some(src_lang.clone()),
         target_lang: target_lang.clone(),
-        glossary: if eff_preset != cfg.prompt_preset {
-            let sys_hint = format!(
-                "{} | StylePreset: {}",
-                cfg.vocabulary,
-                eff_preset
-            );
-            Some(sys_hint)
-        } else {
-            Some(cfg.vocabulary.clone())
-        },
+        glossary: Some(cfg.vocabulary.clone()),
         publish: Some(false),
     };
 
     let t0 = Instant::now();
-    match execute_translation_with_context(&st, &tr_req, None).await {
+    match execute_translation_with_context(&st, &tr_req, None, preset_override).await {
         Ok(tr) if !tr.trim().is_empty() && !engine_core::detect_repetition_loop(&tr) => {
             let elapsed = t0.elapsed().as_millis() as u64;
             st.last_translate_ms.store(elapsed, Ordering::Relaxed);

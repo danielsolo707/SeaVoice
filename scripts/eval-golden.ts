@@ -231,6 +231,7 @@ async function runLiveSuite() {
   let lookupCalls = 0;
   let roomCalls = 0;
   let overrideHits = 0;
+  let lastSystemPrompt = "";
   let nonJsonMode = false;
   let hugeErrorMode = false;
   let mockSrv: http.Server | null = null;
@@ -262,6 +263,7 @@ async function runLiveSuite() {
         })();
         const sys = String(parsed?.messages?.[0]?.content ?? "");
         const usr = String(parsed?.messages?.[1]?.content ?? "");
+        lastSystemPrompt = sys;
         const combined = (sys + "\n" + usr).toLowerCase();
         let content = "translated";
         if (combined.includes("dictionary lookup") || combined.includes("glossary")) {
@@ -639,11 +641,12 @@ async function runLiveSuite() {
       retrRes.status === 200 &&
       Boolean(retrJson.ok) &&
       mockCalls === callsBeforeRetr + 1 &&
-      Boolean(retrJson.translation?.includes("[mock-tr]"));
+      Boolean(retrJson.translation?.includes("[mock-tr]")) &&
+      lastSystemPrompt.toLowerCase().includes("technical meetings");
     record(
       retrOk ? "PASS" : "FAIL",
       "retranslate",
-      "POST /api/live/retranslate bypasses cache and refreshes cue",
+      "POST /api/live/retranslate applies true preset override & bypasses cache",
       `status=${retrRes.status} callsDelta=${mockCalls - callsBeforeRetr} ms=${retrJson.elapsed_ms ?? -1}`
     );
     const ftsAfterRetr = await fetch(`${base}/api/search?q=${encodeURIComponent("mock-tr")}`, { headers: auth });

@@ -169,10 +169,13 @@ export function LiveWorkspace(props: Props) {
     return m.asrMs > 0 || m.ttftMs > 0 || m.mtMs > 0 || m.hits + m.misses > 0
   }
 
-  const retranslateCue = async (item: LiveCue) => {
+  const retranslateCue = async (
+    item: LiveCue,
+    preset?: "anime" | "daily" | "esports" | "technical",
+  ) => {
     if (!daemonOnline() || item.partial || retranslatingId() !== null) return
     setRetranslatingId(item.id)
-    const res = await daemon.retranslateLine({ id: item.id })
+    const res = await daemon.retranslateLine({ id: item.id, preset })
     setRetranslatingId(null)
     if (res.ok && res.data?.ok && res.data.translation) {
       const nextTr = res.data.translation
@@ -907,6 +910,25 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                         {isFav() ? "★" : "☆"}
                       </button>
                       <Show when={!item.partial && daemonOnline()}>
+                        <select
+                          aria-label={props.t("live_retranslate_hint")}
+                          class="sv-select sv-select--mini"
+                          value=""
+                          disabled={retranslatingId() === item.id}
+                          onChange={(e) => {
+                            const v = e.currentTarget.value as "anime" | "daily" | "esports" | "technical" | ""
+                            if (v) {
+                              e.currentTarget.value = ""
+                              void retranslateCue(item, v)
+                            }
+                          }}
+                        >
+                          <option value="">Tone</option>
+                          <option value="daily">Daily</option>
+                          <option value="anime">Anime</option>
+                          <option value="esports">Esports</option>
+                          <option value="technical">Technical</option>
+                        </select>
                         <button
                           type="button"
                           class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}

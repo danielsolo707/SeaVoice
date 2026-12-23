@@ -876,11 +876,13 @@ export function SettingsModal(props: Props) {
                           asr_model:
                             prov === "deepgram"
                               ? "nova-3"
-                              : prov === "openai"
-                                ? "gpt-4o-mini-transcribe"
-                                : prov === "transcribe-cpp" || prov === "local-worker"
-                                  ? pipeCfg().asr_model || "qwen3_asr06_b"
-                                  : "whisper-large-v3-turbo",
+                              : prov === "soniox"
+                                ? "stt-rt-v6"
+                                : prov === "openai"
+                                  ? "gpt-4o-mini-transcribe"
+                                  : prov === "transcribe-cpp" || prov === "local-worker"
+                                    ? pipeCfg().asr_model || "qwen3_asr06_b"
+                                    : "whisper-large-v3-turbo",
                         })
                       }}
                     >
@@ -888,6 +890,7 @@ export function SettingsModal(props: Props) {
                       <option value="cloud-api:groq">Groq Whisper Turbo (Cloud)</option>
                       <option value="cloud-api:openai">OpenAI gpt-4o-mini-transcribe</option>
                       <option value="cloud-api:deepgram">Deepgram Nova-3</option>
+                      <option value="cloud-api:soniox">Soniox Real-Time (stt-rt-v6)</option>
                     </select>
                   </div>
 

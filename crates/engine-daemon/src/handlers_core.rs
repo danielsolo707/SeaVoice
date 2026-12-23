@@ -720,13 +720,14 @@ pub(crate) fn human_lang_name(code: &str) -> &str {
 }
 
 pub(crate) async fn execute_translation(st: &DaemonState, req: &TranslateApiReq) -> Result<String, String> {
-    execute_translation_with_context(st, req, None).await
+    execute_translation_with_context(st, req, None, None).await
 }
 
 pub(crate) async fn execute_translation_with_context(
     st: &DaemonState,
     req: &TranslateApiReq,
     context_pairs: Option<&[(String, String)]>,
+    preset_override: Option<&str>,
 ) -> Result<String, String> {
     let stored = st.vault.get_provider(&req.provider_id).ok().flatten();
     let explicit_key = req.api_key.clone().filter(|s| !s.is_empty());
@@ -764,7 +765,10 @@ pub(crate) async fn execute_translation_with_context(
     let (preset, custom_p, glossary_pairs, ctx_limit) = {
         let c = st.pipeline_cfg.lock();
         (
-            c.prompt_preset.clone(),
+            preset_override
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| c.prompt_preset.clone()),
             c.custom_prompt.clone(),
             c.glossary_pairs.clone(),
             c.context_turns.min(12) as usize,

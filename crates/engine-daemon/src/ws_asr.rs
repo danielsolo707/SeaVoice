@@ -146,6 +146,19 @@ fn parse_host_port(url: &str) -> Result<(bool, String, u16), String> {
     }
 }
 
+/// Shared TLS connector for Deepgram & Soniox WebSocket streaming.
+fn build_tls_connector() -> Result<TlsConnector, String> {
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls_cfg = ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("TLS protocol config error: {e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(TlsConnector::from(Arc::new(tls_cfg)))
+}
+
 /// Stream a 16 kHz mono PCM segment over WebSocket (ws:// or wss://) to Deepgram Nova-3,
 /// emitting interim partial subtitles via `on_partial` and returning the merged final text.
 pub async fn stream_deepgram_segment<F>(
@@ -177,15 +190,7 @@ where
     }
 
     if use_tls {
-        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protocol config error: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let connector = build_tls_connector()?;
         let server_name = ServerName::try_from(host.clone())
             .map_err(|_| format!("Invalid TLS server name: {host}"))?;
         let tls = tokio::time::timeout(Duration::from_secs(6), connector.connect(server_name, tcp))
@@ -357,15 +362,7 @@ where
     let init_frame = build_soniox_init_frame(model, fallback_lang, vocabulary);
 
     if use_tls {
-        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_cfg = ClientConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protocol config error: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let connector = build_tls_connector()?;
         let server_name = ServerName::try_from(host.clone())
             .map_err(|_| format!("Invalid TLS server name: {host}"))?;
         let tls = tokio::time::timeout(Duration::from_secs(6), connector.connect(server_name, tcp))

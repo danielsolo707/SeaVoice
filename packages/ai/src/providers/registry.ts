@@ -10,6 +10,7 @@ export type ProviderProtocol =
   | "anthropic-messages"
   | "google-gemini"
   | "deepgram"
+  | "soniox"
   | "assemblyai"
   | "elevenlabs"
   | "cartesia"
@@ -152,6 +153,18 @@ export const PROVIDER_REGISTRY: readonly ProviderDefinition[] = [
     featured: true,
     docsUrl: "https://console.deepgram.com/",
     defaultModels: { transcription: "nova-3", speech: "aura-2-thalia-en" },
+  },
+  {
+    id: "soniox",
+    name: "Soniox (Real-Time)",
+    env: ["SONIOX_API_KEY"],
+    baseUrl: "https://stt-rt.soniox.com",
+    protocol: "soniox",
+    modalities: ["transcription"],
+    authMode: "api-key",
+    featured: true,
+    docsUrl: "https://soniox.com/docs/speech-to-text/get-started",
+    defaultModels: { transcription: "stt-rt-v6" },
   },
   {
     id: "assemblyai",

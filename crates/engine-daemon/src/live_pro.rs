@@ -457,7 +457,7 @@ pub async fn translate_with_streaming_and_context(
             glossary: Some(glossary.to_string()),
             publish: Some(false),
         };
-        let out = crate::execute_translation_with_context(st, &req, Some(context_pairs)).await?;
+        let out = crate::execute_translation_with_context(st, &req, Some(context_pairs), None).await?;
         if detect_repetition_loop(&out) {
             return Err("Model entered a repetition loop (RepetitionError)".into());
         }

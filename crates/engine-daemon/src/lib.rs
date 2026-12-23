@@ -1613,6 +1613,25 @@ mod tests {
         // system + 8*(user+assistant) + current user = 18 messages
         assert_eq!(captured_msgs.lock().len(), 18);
 
+        // True preset_override must switch the system prompt itself (not leak into glossary).
+        let tech_req = TranslateApiReq {
+            provider_id: "openai-compatible".into(),
+            model: Some("mock".into()),
+            base_url: None,
+            api_key: None,
+            text: "Deploy the patch".into(),
+            source_lang: Some("en".into()),
+            target_lang: "fa".into(),
+            glossary: Some("SeaVoice".into()),
+            publish: Some(false),
+        };
+        let _ = execute_translation_with_context(&st, &tech_req, None, Some("technical"))
+            .await
+            .unwrap();
+        let sys_after = captured_msgs.lock()[0]["content"].as_str().unwrap_or("").to_string();
+        assert!(sys_after.contains("technical meetings"), "expected technical system prompt, got: {sys_after}");
+        assert!(!sys_after.contains("StylePreset:"), "preset leaked into glossary: {sys_after}");
+
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

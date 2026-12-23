@@ -16,6 +16,7 @@ describe("@seavoice/ai (OpenCode-ported multi-provider engine)", () => {
     expect(PROVIDER_REGISTRY.length).toBeGreaterThanOrEqual(35)
     expect(providersForModality("text").length).toBeGreaterThanOrEqual(25)
     expect(providersForModality("transcription").map((p) => p.id)).toContain("deepgram")
+    expect(providersForModality("transcription").map((p) => p.id)).toContain("soniox")
     expect(providersForModality("speech").map((p) => p.id)).toContain("elevenlabs")
   })
 
