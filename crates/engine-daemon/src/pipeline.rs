@@ -455,6 +455,8 @@ pub async fn process_captured_segment(
         let ws_url = crate::ws_asr::deepgram_ws_url(&base, &cfg.asr_model, &cfg.asr_language, &cfg.vocabulary);
         let st_partial = state.clone();
         let uid = seg.utterance_id;
+        let seg_dur = seg.duration_sec;
+        let ws_start_gen = state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
         let spk = match seg.channel {
             SpeakerChannel::You => "you",
             SpeakerChannel::Them => "them",
@@ -465,6 +467,12 @@ pub async fn process_captured_segment(
             &seg.samples,
             &cfg.asr_language,
             move |text, lang| {
+                if st_partial.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != ws_start_gen {
+                    return;
+                }
+                if classify_asr_segment(&text, seg_dur).is_err() {
+                    return;
+                }
                 let _ = st_partial.tx.send(crate::LiveSubtitleLine {
                     id: uid,
                     speaker: spk.into(),
@@ -694,6 +702,7 @@ pub async fn process_captured_segment(
         if state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != start_gen {
             return;
         }
+        let mut translation_ok = false;
         let translated = match crate::live_pro::translate_with_streaming_and_context(
             &state,
             utterance_id,
@@ -706,8 +715,14 @@ pub async fn process_captured_segment(
         )
         .await
         {
-            Ok((tr, _ms, _cached)) if !tr.is_empty() => tr,
+            Ok((tr, _ms, _cached)) if !tr.is_empty() => {
+                translation_ok = true;
+                tr
+            }
             Err(primary_err) => {
+                if state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != start_gen {
+                    return;
+                }
                 // Automatic Fallback Chain (only if fallback provider is configured & distinct)
                 let fb_opt = cfg
                     .fallback_provider_id
@@ -735,8 +750,11 @@ pub async fn process_captured_segment(
                             glossary: Some(eff_vocab.clone()),
                             publish: Some(false),
                         };
-                        match crate::execute_translation(&state, &fb_req).await {
-                            Ok(tr) if !tr.is_empty() => tr,
+                        match crate::execute_translation_with_context(&state, &fb_req, Some(&ctx_snapshot)).await {
+                            Ok(tr) if !tr.is_empty() && !engine_core::detect_repetition_loop(&tr) => {
+                                translation_ok = true;
+                                tr
+                            }
                             _ => {
                                 let msg = format!(
                                     "Translation ({} + fallback {}) failed: {primary_err}",
@@ -790,7 +808,9 @@ pub async fn process_captured_segment(
         if state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != start_gen {
             return;
         }
-        if channel == SpeakerChannel::Them && !translated.is_empty() {
+        // Keep chronological dialogue context from both Them and You (when translation succeeded)
+        // so replies in two-way calls/meetings resolve pronouns and topic references accurately.
+        if translation_ok && !translated.is_empty() {
             context_pairs
                 .lock()
                 .insert(utterance_id, finalized_text.clone(), translated.clone());

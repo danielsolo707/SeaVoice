@@ -616,6 +616,17 @@ async function runLiveSuite() {
     const njJson = (await njRes.json()) as { ok?: boolean; entry?: { meaning?: string } };
     record(njJson.ok && njJson.entry?.meaning === "پایدار" ? "PASS" : "FAIL", "lookup", "non-JSON dict recovery", `meaning=${njJson.entry?.meaning}`);
 
+    // Verify live translation observability metrics exist on /api/pipeline/diagnostics
+    const diagRes = await fetch(`${base}/api/pipeline/diagnostics`, { headers: auth });
+    const diagJson = (await diagRes.json()) as Record<string, unknown>;
+    const diagFieldsOk =
+      typeof diagJson.last_asr_elapsed_ms === "number" &&
+      typeof diagJson.last_translate_ms === "number" &&
+      typeof diagJson.last_translate_ttft_ms === "number" &&
+      typeof diagJson.translate_cache_hits === "number" &&
+      typeof diagJson.translate_cache_misses === "number";
+    record(diagRes.status === 200 && diagFieldsOk ? "PASS" : "FAIL", "live-metrics", "pipeline diagnostics exposes latency/TTFT/cache counters");
+
     // 6. Room Lang Allowlist + 100-viewer Cold Stampede Single-Flight Coalescing
     const badLang = await fetch(`${base}/api/room/translate?id=1&lang=xx-evil&token=${roomToken}`);
     record(badLang.status === 400 ? "PASS" : "FAIL", "room", "invalid lang -> 400", `status=${badLang.status}`);
@@ -645,22 +656,47 @@ async function runLiveSuite() {
       record("PASS", "audio", "WASAPI live start check", "skipped (pass --with-audio on desktop host)");
     }
 
-    // 8. 250 Mixed Concurrent HTTP Storm
+    // 8. 250 Mixed Concurrent HTTP Storm (64-wide worker pool stays below Windows SOMAXCONN while hammering the daemon)
     const tStorm = Date.now();
-    const mixed = await Promise.all(
-      Array.from({ length: 250 }, (_, i) => {
+    const stormErrs: Record<string, number> = {};
+    const statuses: number[] = new Array(250).fill(0);
+    let nextIdx = 0;
+    const workers = Array.from({ length: 64 }, async () => {
+      while (true) {
+        const i = nextIdx++;
+        if (i >= 250) break;
         const mod = i % 5;
-        if (mod === 0) return fetch(`${base}/api/health`).then((r) => r.status);
-        if (mod === 1) return fetch(`${base}/api/state?token=${roomToken}`).then((r) => r.status);
-        if (mod === 2) return fetch(`${base}/api/search?q=resilient`, { headers: auth }).then((r) => r.status);
-        if (mod === 3) return fetch(`${base}/api/room/translate?id=1&lang=de&token=${roomToken}`).then((r) => r.status);
-        return fetch(`${base}/api/overlay/prefs`, { headers: auth }).then((r) => r.status);
-      })
-    );
+        const p =
+          mod === 0
+            ? fetch(`${base}/api/health`)
+            : mod === 1
+              ? fetch(`${base}/api/state?token=${roomToken}`)
+              : mod === 2
+                ? fetch(`${base}/api/search?q=resilient`, { headers: auth })
+                : mod === 3
+                  ? fetch(`${base}/api/room/translate?id=1&lang=de&token=${roomToken}`)
+                  : fetch(`${base}/api/overlay/prefs`, { headers: auth });
+        statuses[i] = await p
+          .then((r) => r.status)
+          .catch((e: { code?: string }) => {
+            const k = e?.code || String(e);
+            stormErrs[k] = (stormErrs[k] ?? 0) + 1;
+            return -1;
+          });
+      }
+    });
+    await Promise.all(workers);
     const stormMs = Date.now() - tStorm;
-    const failed = mixed.filter((s) => s !== 200).length;
+    const failed = statuses.filter((s) => s !== 200).length;
     metrics.storm_250_ms = stormMs;
-    record(failed === 0 ? "PASS" : "FAIL", "storm", "250 mixed concurrent HTTP requests", `failed=${failed}/250 ms=${stormMs}`);
+    const aliveAfter = await fetch(`${base}/api/health`).then((r) => r.status).catch(() => -1);
+    const errDetail = Object.keys(stormErrs).length ? ` errs=${JSON.stringify(stormErrs)}` : "";
+    record(
+      failed === 0 && aliveAfter === 200 ? "PASS" : "FAIL",
+      "storm",
+      "250 mixed concurrent HTTP requests",
+      `failed=${failed}/250 aliveAfter=${aliveAfter} ms=${stormMs}${errDetail}`
+    );
     metrics.mock_total_calls = mockCalls;
     void stderr;
   } finally {

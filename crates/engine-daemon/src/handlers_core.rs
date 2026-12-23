@@ -720,6 +720,14 @@ pub(crate) fn human_lang_name(code: &str) -> &str {
 }
 
 pub(crate) async fn execute_translation(st: &DaemonState, req: &TranslateApiReq) -> Result<String, String> {
+    execute_translation_with_context(st, req, None).await
+}
+
+pub(crate) async fn execute_translation_with_context(
+    st: &DaemonState,
+    req: &TranslateApiReq,
+    context_pairs: Option<&[(String, String)]>,
+) -> Result<String, String> {
     let stored = st.vault.get_provider(&req.provider_id).ok().flatten();
     let explicit_key = req.api_key.clone().filter(|s| !s.is_empty());
     let local_llm_url = if req.provider_id == "local-gguf" {
@@ -753,12 +761,13 @@ pub(crate) async fn execute_translation(st: &DaemonState, req: &TranslateApiReq)
 
     let src_name = human_lang_name(req.source_lang.as_deref().unwrap_or("auto"));
     let tgt_name = human_lang_name(&req.target_lang);
-    let (preset, custom_p, glossary_pairs) = {
+    let (preset, custom_p, glossary_pairs, ctx_limit) = {
         let c = st.pipeline_cfg.lock();
         (
             c.prompt_preset.clone(),
             c.custom_prompt.clone(),
             c.glossary_pairs.clone(),
+            c.context_turns.min(12) as usize,
         )
     };
     let sys = live_pro::build_translation_system_prompt(
@@ -769,6 +778,16 @@ pub(crate) async fn execute_translation(st: &DaemonState, req: &TranslateApiReq)
         Some(&custom_p),
         &glossary_pairs,
     );
+
+    let mut messages = Vec::new();
+    if let Some(ctx) = context_pairs.filter(|_| ctx_limit > 0) {
+        let start = ctx.len().saturating_sub(ctx_limit);
+        for (orig_c, tr_c) in &ctx[start..] {
+            messages.push(json!({ "role": "user", "content": orig_c }));
+            messages.push(json!({ "role": "assistant", "content": tr_c }));
+        }
+    }
+    messages.push(json!({ "role": "user", "content": req.text }));
 
     let base = base_url.trim_end_matches('/');
     if matches!(req.provider_id.as_str(), "anthropic" | "anthropic-compatible") {
@@ -781,7 +800,7 @@ pub(crate) async fn execute_translation(st: &DaemonState, req: &TranslateApiReq)
                 "model": model,
                 "max_tokens": 512,
                 "system": sys,
-                "messages": [{ "role": "user", "content": req.text }]
+                "messages": messages,
             }))
             .send()
             .await
@@ -795,17 +814,19 @@ pub(crate) async fn execute_translation(st: &DaemonState, req: &TranslateApiReq)
             ));
         }
         let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-        return Ok(v["content"][0]["text"].as_str().unwrap_or("").trim().to_string());
+        let raw = v["content"][0]["text"].as_str().unwrap_or("");
+        return Ok(live_pro::clean_subtitle_translation(&req.text, raw, &req.target_lang));
     }
+
+    let mut oai_messages = Vec::with_capacity(messages.len() + 1);
+    oai_messages.push(json!({ "role": "system", "content": sys }));
+    oai_messages.extend(messages);
 
     let m_low = model.to_lowercase();
     let is_gpt5 = m_low.starts_with("gpt-5") || m_low.starts_with("o1") || m_low.starts_with("o3") || m_low.starts_with("o4");
     let mut body = json!({
         "model": model,
-        "messages": [
-            { "role": "system", "content": sys },
-            { "role": "user", "content": req.text }
-        ]
+        "messages": oai_messages,
     });
     if is_gpt5 {
         body["max_completion_tokens"] = json!(512);
@@ -860,7 +881,7 @@ pub(crate) async fn execute_translation(st: &DaemonState, req: &TranslateApiReq)
     let raw = v["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("");
-    Ok(strip_thinking_tags(raw))
+    Ok(live_pro::clean_subtitle_translation(&req.text, raw, &req.target_lang))
 }
 
 pub(crate) async fn api_translate(

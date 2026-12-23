@@ -301,6 +301,11 @@ pub struct DaemonState {
     pub last_speech_epoch: AtomicU64,
     /// Last finalized local ASR inference time in ms (drives adaptive CPU partial gating).
     pub last_asr_elapsed_ms: AtomicU64,
+    /// Live translation latency, TTFT, and cache counters for real-time observability.
+    pub last_translate_ms: AtomicU64,
+    pub last_translate_ttft_ms: AtomicU64,
+    pub translate_cache_hits: AtomicU64,
+    pub translate_cache_misses: AtomicU64,
     pub worker_expected_running: AtomicBool,
     pub diagnostics_log: Mutex<VecDeque<DiagnosticEvent>>,
     pub diag_seq: AtomicU64,
@@ -401,6 +406,10 @@ impl DaemonState {
             live_reset_gen: AtomicU64::new(0),
             last_speech_epoch: AtomicU64::new(0),
             last_asr_elapsed_ms: AtomicU64::new(0),
+            last_translate_ms: AtomicU64::new(0),
+            last_translate_ttft_ms: AtomicU64::new(0),
+            translate_cache_hits: AtomicU64::new(0),
+            translate_cache_misses: AtomicU64::new(0),
             worker_expected_running: AtomicBool::new(false),
             diagnostics_log: Mutex::new(VecDeque::with_capacity(80)),
             diag_seq: AtomicU64::new(1),
@@ -554,20 +563,49 @@ pub fn spawn_live_pipeline(state: Arc<DaemonState>) {
         let context_pairs = Arc::new(Mutex::new(pipeline::OrderedContextBuffer::new(12)));
         let translate_sem = Arc::new(tokio::sync::Semaphore::new(3));
         let mut seen_gen = state.live_reset_gen.load(Ordering::Relaxed);
-        let mut last_src = state.pipeline_cfg.lock().asr_language.clone();
+        let (mut last_src, mut last_tgt, mut last_preset, mut last_custom) = {
+            let c = state.pipeline_cfg.lock();
+            (
+                c.asr_language.clone(),
+                c.target_language.clone(),
+                c.prompt_preset.clone(),
+                c.custom_prompt.clone(),
+            )
+        };
         loop {
             match rx.recv().await {
                 Ok(seg) => {
                     let cur_gen = state.live_reset_gen.load(Ordering::Relaxed);
-                    let cur_src = state.pipeline_cfg.lock().asr_language.clone();
+                    let (cur_src, cur_tgt, cur_preset, cur_custom) = {
+                        let c = state.pipeline_cfg.lock();
+                        (
+                            c.asr_language.clone(),
+                            c.target_language.clone(),
+                            c.prompt_preset.clone(),
+                            c.custom_prompt.clone(),
+                        )
+                    };
                     if cur_gen != seen_gen || cur_src != last_src {
                         seen_gen = cur_gen;
                         last_src = cur_src;
+                        last_tgt = cur_tgt;
+                        last_preset = cur_preset;
+                        last_custom = cur_custom;
                         lang_lock.reset();
                         context_pairs.lock().clear();
                         recent_them.clear();
                         hyp_them = HypothesisBuffer::new();
                         hyp_you = HypothesisBuffer::new();
+                    } else if cur_tgt != last_tgt
+                        || cur_preset != last_preset
+                        || cur_custom != last_custom
+                    {
+                        // Switching target language or style invalidates few-shot translation context
+                        // without discarding ASR consensus lock or echo-guard state.
+                        last_tgt = cur_tgt;
+                        last_preset = cur_preset;
+                        last_custom = cur_custom;
+                        context_pairs.lock().clear();
                     }
                     process_captured_segment(
                         state.clone(),
@@ -1425,6 +1463,156 @@ mod tests {
             StatusCode::UNAUTHORIZED
         );
         lan_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn translation_cache_key_and_subtitle_cleaner_handle_edge_cases() {
+        let g = vec![pipeline::GlossaryPair {
+            source: "SeaVoice".into(),
+            target: "سی‌ویس".into(),
+        }];
+        let k_base = live_pro::translation_cache_key(
+            "lmstudio", "qwen2.5-7b", "en", "fa", "anime", "casual", "Rust", &g, "Hello",
+        );
+        let k_model = live_pro::translation_cache_key(
+            "lmstudio", "qwen3-14b", "en", "fa", "anime", "casual", "Rust", &g, "Hello",
+        );
+        let k_prompt = live_pro::translation_cache_key(
+            "lmstudio", "qwen2.5-7b", "en", "fa", "anime", "formal", "Rust", &g, "Hello",
+        );
+        let k_vocab = live_pro::translation_cache_key(
+            "lmstudio", "qwen2.5-7b", "en", "fa", "anime", "casual", "Go", &g, "Hello",
+        );
+        assert_ne!(k_base, k_model);
+        assert_ne!(k_base, k_prompt);
+        assert_ne!(k_base, k_vocab);
+
+        assert_eq!(
+            live_pro::clean_subtitle_translation("Hello", "<think>hmm</think>Translation: \"سلام دنيا و كتاب\"", "fa"),
+            "سلام دنیا و کتاب"
+        );
+        assert_eq!(
+            live_pro::clean_subtitle_translation("She said \"run\"", "\"او گفت بدو\"", "fa"),
+            "او گفت بدو"
+        );
+        assert_eq!(
+            live_pro::clean_subtitle_translation("\"Run!\"", "\"بدو!\"", "fa"),
+            "\"بدو!\""
+        );
+
+        let fa_sys = live_pro::build_translation_system_prompt("daily", "English", "Persian (Farsi)", None, None, &[]);
+        assert!(fa_sys.contains("ZWNJ") && fa_sys.contains("ی, ک"));
+        let zh_sys = live_pro::build_translation_system_prompt("daily", "English", "Chinese", None, None, &[]);
+        assert!(zh_sys.contains("CJK formatting"));
+        let en_sys = live_pro::build_translation_system_prompt("daily", "Persian (Farsi)", "English", None, None, &[]);
+        assert!(!en_sys.contains("ZWNJ") && !en_sys.contains("CJK formatting"));
+    }
+
+    #[tokio::test]
+    async fn sse_eof_without_newline_and_non_streaming_context_and_metrics_work() {
+        use axum::body::{Body, Bytes};
+
+        let captured_msgs = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let cap_c = captured_msgs.clone();
+        let mock = Router::new()
+            .route(
+                "/eof/chat/completions",
+                post(|| async {
+                    // Intentionally omit trailing `\n` after the final SSE data frame.
+                    let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"ترجمه: «سلام دنيا»\"}}]}";
+                    let parts: Vec<Result<Bytes, std::io::Error>> = vec![Ok(Bytes::from_static(payload.as_bytes()))];
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(futures_util::stream::iter(parts)))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/ctx/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let cap = cap_c.clone();
+                    async move {
+                        if let Some(arr) = body["messages"].as_array() {
+                            *cap.lock() = arr.clone();
+                        }
+                        Json(json!({
+                            "choices": [{ "message": { "content": "Translation: \"بله، موافقم\"" } }]
+                        }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("seavoice_live_p4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = DaemonState::new(Some(dir.join("p4.db")), false).unwrap();
+
+        let cred_eof: ProviderCredential = serde_json::from_value(json!({
+            "provider_id": "openai-compatible",
+            "api_key": "dummy",
+            "base_url": format!("http://{addr}/eof"),
+            "default_model": "mock"
+        }))
+        .unwrap();
+        st.vault.set_provider(&cred_eof).unwrap();
+        {
+            let mut c = st.pipeline_cfg.lock();
+            c.translation_provider_id = "openai-compatible".into();
+            c.translation_model = "mock".into();
+            c.streaming = true;
+        }
+        let (tr1, _, cached1) = live_pro::translate_with_streaming_and_context(
+            &st, 1, "them", "Hello world", "en", "fa", &[], "",
+        )
+        .await
+        .unwrap();
+        assert!(!cached1);
+        assert_eq!(tr1, "سلام دنیا");
+        assert_eq!(st.translate_cache_misses.load(Ordering::Relaxed), 1);
+
+        let (tr2, _, cached2) = live_pro::translate_with_streaming_and_context(
+            &st, 2, "them", "Hello world", "en", "fa", &[], "",
+        )
+        .await
+        .unwrap();
+        assert!(cached2);
+        assert_eq!(tr2, "سلام دنیا");
+        assert_eq!(st.translate_cache_hits.load(Ordering::Relaxed), 1);
+
+        // Non-streaming path must preserve full dialogue context (up to 12 turns, not capped at 6).
+        let cred_ctx: ProviderCredential = serde_json::from_value(json!({
+            "provider_id": "openai-compatible",
+            "api_key": "dummy",
+            "base_url": format!("http://{addr}/ctx"),
+            "default_model": "mock"
+        }))
+        .unwrap();
+        st.vault.set_provider(&cred_ctx).unwrap();
+        {
+            let mut c = st.pipeline_cfg.lock();
+            c.streaming = false;
+            c.context_turns = 8;
+        }
+        let ctx_turns: Vec<(String, String)> = (1..=8)
+            .map(|i| (format!("Turn {i}"), format!("نوبت {i}")))
+            .collect();
+        let (tr3, _, cached3) = live_pro::translate_with_streaming_and_context(
+            &st, 3, "them", "Yes, I agree", "en", "fa", &ctx_turns, "",
+        )
+        .await
+        .unwrap();
+        assert!(!cached3);
+        assert_eq!(tr3, "بله، موافقم");
+        // system + 8*(user+assistant) + current user = 18 messages
+        assert_eq!(captured_msgs.lock().len(), 18);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

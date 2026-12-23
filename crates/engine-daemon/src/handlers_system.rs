@@ -342,6 +342,11 @@ pub(crate) async fn api_pipeline_diagnostics(
         "connected_providers": connected,
         "last_error": last_err,
         "hint": hint,
+        "last_asr_elapsed_ms": st.last_asr_elapsed_ms.load(Ordering::Relaxed),
+        "last_translate_ms": st.last_translate_ms.load(Ordering::Relaxed),
+        "last_translate_ttft_ms": st.last_translate_ttft_ms.load(Ordering::Relaxed),
+        "translate_cache_hits": st.translate_cache_hits.load(Ordering::Relaxed),
+        "translate_cache_misses": st.translate_cache_misses.load(Ordering::Relaxed),
     }))
     .into_response()
 }

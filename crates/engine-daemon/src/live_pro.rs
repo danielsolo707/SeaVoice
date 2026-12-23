@@ -244,6 +244,12 @@ pub fn build_translation_system_prompt(
     };
 
     let mut out = base;
+    let tgt_low = tgt_name.to_ascii_lowercase();
+    if tgt_low.contains("persian") || tgt_low.contains("farsi") {
+        out.push_str("\nPersian orthography: use standard Persian letters (ی, ک instead of Arabic ي, ك), proper half-space (ZWNJ, e.g. نمی‌خواهم، می‌رود), and natural spoken Persian subtitle phrasing.");
+    } else if tgt_low.contains("chinese") || tgt_low.contains("japanese") {
+        out.push_str("\nCJK formatting: use natural CJK punctuation with no unnecessary Latin spaces between CJK characters.");
+    }
     if !preset.eq_ignore_ascii_case("custom") {
         if let Some(cp) = custom_clean {
             out.push_str("\nAdditional User Style Instructions: ");
@@ -270,6 +276,140 @@ pub fn build_translation_system_prompt(
     out
 }
 
+/// Normalize small-model translation quirks: strip `<think>` blocks, stray label prefixes
+/// (`Translation:`, `ترجمه:`), unnecessary outer quotes, and Arabic presentation glyphs in Persian.
+pub fn clean_subtitle_translation(original: &str, raw: &str, target_lang: &str) -> String {
+    let mut s = crate::strip_thinking_tags(raw);
+    let orig_trim = original.trim();
+    let orig_low = orig_trim.to_ascii_lowercase();
+    for prefix in ["translation:", "subtitle:", "output:", "ترجمه:", "译文：", "译文:", "訳：", "訳:"] {
+        if s.to_ascii_lowercase().starts_with(prefix) && !orig_low.starts_with(prefix) {
+            s = s[prefix.len()..].trim().to_string();
+            break;
+        }
+    }
+    let quote_pairs = [('"', '"'), ('«', '»'), ('“', '”')];
+    for (open_q, close_q) in quote_pairs {
+        if s.starts_with(open_q)
+            && s.ends_with(close_q)
+            && !(orig_trim.starts_with(open_q) && orig_trim.ends_with(close_q))
+        {
+            let inner = &s[open_q.len_utf8()..s.len() - close_q.len_utf8()];
+            if !inner.is_empty() {
+                s = inner.trim().to_string();
+                break;
+            }
+        }
+    }
+    let tgt_low = target_lang.trim().to_ascii_lowercase();
+    if tgt_low == "fa" || tgt_low.starts_with("fa-") || tgt_low == "persian" || tgt_low == "farsi" {
+        s = s
+            .chars()
+            .map(|c| match c {
+                'ي' | 'ى' => 'ی',
+                'ك' => 'ک',
+                'ۀ' => 'ه',
+                _ => c,
+            })
+            .collect();
+    }
+    s.trim().to_string()
+}
+
+/// Build a collision-resistant cache key incorporating provider, model, languages, preset,
+/// custom prompt, vocabulary, and sanitized glossary so config edits never serve stale translations.
+#[allow(clippy::too_many_arguments)]
+pub fn translation_cache_key(
+    provider_id: &str,
+    model: &str,
+    source_lang: &str,
+    target_lang: &str,
+    preset: &str,
+    custom_prompt: &str,
+    vocabulary: &str,
+    glossary_pairs: &[crate::pipeline::GlossaryPair],
+    original: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let glossary_json = serde_json::to_string(&crate::pipeline::sanitize_glossary_pairs(glossary_pairs))
+        .unwrap_or_default();
+    let mut hasher = Sha256::new();
+    for field in [
+        provider_id.trim(),
+        model.trim(),
+        source_lang.trim(),
+        target_lang.trim(),
+        preset.trim(),
+        custom_prompt.trim(),
+        vocabulary.trim(),
+        glossary_json.as_str(),
+    ] {
+        hasher.update(field.as_bytes());
+        hasher.update([0u8]);
+    }
+    let digest = hex::encode(&hasher.finalize()[..10]);
+    format!("{digest}|{}", original.trim())
+}
+
+fn process_sse_line_bytes(
+    line_bytes: &[u8],
+    raw_acc: &mut String,
+    st: &DaemonState,
+    utterance_id: u64,
+    speaker: &str,
+    original: &str,
+    source_lang: &str,
+    target_lang: &str,
+    t0: Instant,
+    ttft_recorded: &mut bool,
+    last_emit: &mut Instant,
+) -> bool {
+    let line = String::from_utf8_lossy(line_bytes).trim().to_string();
+    let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+        return false;
+    };
+    if data == "[DONE]" || data.is_empty() {
+        return false;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(data) {
+        if let Some(delta) = val["choices"][0]["delta"]["content"].as_str() {
+            raw_acc.push_str(delta);
+            let cleaned = clean_subtitle_translation(original, raw_acc, target_lang);
+            if detect_repetition_loop(&cleaned) {
+                st.log_event(
+                    "warn",
+                    "translate",
+                    "Stopped streaming translation due to model repetition loop",
+                    Some(cleaned.chars().take(120).collect()),
+                    Some("Try lowering temperature or switching translation model.".into()),
+                );
+                return true;
+            }
+            if !cleaned.is_empty() {
+                if !*ttft_recorded {
+                    *ttft_recorded = true;
+                    st.last_translate_ttft_ms.store(
+                        t0.elapsed().as_millis() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
+                if last_emit.elapsed() >= Duration::from_millis(65) {
+                    *last_emit = Instant::now();
+                    let _ = st.tx.send(LiveSubtitleLine {
+                        id: utterance_id,
+                        speaker: speaker.into(),
+                        original: original.to_string(),
+                        translation: cleaned,
+                        lang: source_lang.to_string(),
+                        partial: true,
+                    });
+                }
+            }
+        }
+    }
+    false
+}
+
 // ── 3. Real SSE Streaming Translation with Multi-Turn Context, LRU Cache & Repetition Guard ──
 
 pub async fn translate_with_streaming_and_context(
@@ -284,24 +424,26 @@ pub async fn translate_with_streaming_and_context(
 ) -> Result<(String, u64, bool), String> {
     let cfg = st.pipeline_cfg.lock().clone();
     let preset = cfg.prompt_preset.clone();
-    let glossary_key = serde_json::to_string(&crate::pipeline::sanitize_glossary_pairs(
+    let cache_key = translation_cache_key(
+        &cfg.translation_provider_id,
+        &cfg.translation_model,
+        &source_lang.to_lowercase(),
+        &target_lang.to_lowercase(),
+        &preset,
+        &cfg.custom_prompt,
+        glossary,
         &cfg.glossary_pairs,
-    ))
-    .unwrap_or_default();
-    let cache_key = format!(
-        "{}|{}|{}|{}|{}|{}",
-        cfg.translation_provider_id,
-        source_lang.to_lowercase(),
-        target_lang.to_lowercase(),
-        preset,
-        glossary_key,
-        original.trim()
+        original,
     );
     if let Some(hit) = st.translation_cache.lock().get(&cache_key) {
+        st.translate_cache_hits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return Ok((hit, 0, true));
     }
+    st.translate_cache_misses
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    // If streaming disabled or Anthropic protocol, use standard sync path
+    // If streaming disabled or Anthropic protocol, use standard sync path WITH dialogue context.
     if !cfg.streaming || matches!(cfg.translation_provider_id.as_str(), "anthropic" | "anthropic-compatible") {
         let t0 = Instant::now();
         let req = crate::TranslateApiReq {
@@ -315,12 +457,17 @@ pub async fn translate_with_streaming_and_context(
             glossary: Some(glossary.to_string()),
             publish: Some(false),
         };
-        let out = crate::execute_translation(st, &req).await?;
+        let out = crate::execute_translation_with_context(st, &req, Some(context_pairs)).await?;
         if detect_repetition_loop(&out) {
             return Err("Model entered a repetition loop (RepetitionError)".into());
         }
+        let elapsed = t0.elapsed().as_millis() as u64;
+        st.last_translate_ms
+            .store(elapsed, std::sync::atomic::Ordering::Relaxed);
+        st.last_translate_ttft_ms
+            .store(elapsed, std::sync::atomic::Ordering::Relaxed);
         st.translation_cache.lock().put(cache_key, out.clone());
-        return Ok((out, t0.elapsed().as_millis() as u64, false));
+        return Ok((out, elapsed, false));
     }
 
     let stored = st.vault.get_provider(&cfg.translation_provider_id).ok().flatten();
@@ -355,7 +502,7 @@ pub async fn translate_with_streaming_and_context(
     );
 
     let mut messages = vec![json!({ "role": "system", "content": sys })];
-    let max_ctx = cfg.context_turns.min(6) as usize;
+    let max_ctx = cfg.context_turns.min(12) as usize;
     if max_ctx > 0 && !context_pairs.is_empty() {
         let start = context_pairs.len().saturating_sub(max_ctx);
         for (orig_c, tr_c) in &context_pairs[start..] {
@@ -429,54 +576,43 @@ pub async fn translate_with_streaming_and_context(
     let mut raw_acc = String::new();
     let mut raw_sse_buf: Vec<u8> = Vec::new();
     let mut last_emit = Instant::now();
+    let mut ttft_recorded = false;
     let mut aborted_loop = false;
     let mut reset_cancelled = false;
 
-    'stream: while let Some(chunk_res) = stream.next().await {
+    'stream: loop {
         if st.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != start_gen {
             reset_cancelled = true;
             break 'stream;
         }
-        let bytes = chunk_res.map_err(|e| redact_secrets(&e.to_string()))?;
+        let next_chunk = match tokio::time::timeout(Duration::from_secs(12), stream.next()).await {
+            Ok(Some(c)) => c,
+            Ok(None) => break 'stream,
+            Err(_) => {
+                drop(stream);
+                return Err("Streaming translation stalled (>12s without next token)".into());
+            }
+        };
+        let bytes = next_chunk.map_err(|e| redact_secrets(&e.to_string()))?;
         raw_sse_buf.extend_from_slice(&bytes);
 
         while let Some(nl) = raw_sse_buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = raw_sse_buf.drain(..=nl).collect();
-            // Decode complete SSE line bytes only after `\n`, preventing split UTF-8 corruption.
-            let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
-            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-                continue;
-            };
-            if data == "[DONE]" || data.is_empty() {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<Value>(data) {
-                if let Some(delta) = val["choices"][0]["delta"]["content"].as_str() {
-                    raw_acc.push_str(delta);
-                    let cleaned = crate::strip_thinking_tags(&raw_acc);
-                    if detect_repetition_loop(&cleaned) {
-                        st.log_event(
-                            "warn",
-                            "translate",
-                            "Stopped streaming translation due to model repetition loop",
-                            Some(cleaned.chars().take(120).collect()),
-                            Some("Try lowering temperature or switching translation model.".into()),
-                        );
-                        aborted_loop = true;
-                        break 'stream;
-                    }
-                    if !cleaned.is_empty() && last_emit.elapsed() >= Duration::from_millis(65) {
-                        last_emit = Instant::now();
-                        let _ = st.tx.send(LiveSubtitleLine {
-                            id: utterance_id,
-                            speaker: speaker.into(),
-                            original: original.to_string(),
-                            translation: cleaned,
-                            lang: source_lang.to_string(),
-                            partial: true,
-                        });
-                    }
-                }
+            if process_sse_line_bytes(
+                &line_bytes,
+                &mut raw_acc,
+                st,
+                utterance_id,
+                speaker,
+                original,
+                source_lang,
+                target_lang,
+                t0,
+                &mut ttft_recorded,
+                &mut last_emit,
+            ) {
+                aborted_loop = true;
+                break 'stream;
             }
         }
     }
@@ -488,16 +624,41 @@ pub async fn translate_with_streaming_and_context(
     if aborted_loop {
         return Err("Model entered a repetition loop (RepetitionError)".into());
     }
+    // Flush a final SSE `data:` line even when the upstream stream ends without a trailing `\n`.
+    if !raw_sse_buf.is_empty()
+        && process_sse_line_bytes(
+            &raw_sse_buf,
+            &mut raw_acc,
+            st,
+            utterance_id,
+            speaker,
+            original,
+            source_lang,
+            target_lang,
+            t0,
+            &mut ttft_recorded,
+            &mut last_emit,
+        )
+    {
+        return Err("Model entered a repetition loop (RepetitionError)".into());
+    }
 
-    let final_clean = crate::strip_thinking_tags(&raw_acc);
+    let final_clean = clean_subtitle_translation(original, &raw_acc, target_lang);
     if final_clean.is_empty() {
         return Err("Empty streaming translation response".into());
     }
     if detect_repetition_loop(&final_clean) {
         return Err("Model entered a repetition loop (RepetitionError)".into());
     }
+    let elapsed = t0.elapsed().as_millis() as u64;
+    st.last_translate_ms
+        .store(elapsed, std::sync::atomic::Ordering::Relaxed);
+    if !ttft_recorded {
+        st.last_translate_ttft_ms
+            .store(elapsed, std::sync::atomic::Ordering::Relaxed);
+    }
     st.translation_cache.lock().put(cache_key, final_clean.clone());
-    Ok((final_clean, t0.elapsed().as_millis() as u64, false))
+    Ok((final_clean, elapsed, false))
 }
 
 // ── 4. Multi-Sentence Translation Latency Benchmark ──
