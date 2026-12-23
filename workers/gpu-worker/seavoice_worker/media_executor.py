@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
 import shutil
@@ -52,6 +53,123 @@ ISO639_2_MAP = {
 
 def find_ffmpeg() -> tuple[str | None, str | None]:
     return shutil.which("ffmpeg"), shutil.which("ffprobe")
+
+
+def ingest_media_source(source: str, project_dir: Path) -> dict[str, Any]:
+    """Resolve either a local media file or a YouTube/HTTP media URL (via yt-dlp) into a local MP4 path."""
+    src = source.strip()
+    if not src:
+        return {"ok": False, "error": "Empty media path or URL"}
+    if not src.lower().startswith(("http://", "https://")):
+        p = Path(src)
+        if not p.is_file():
+            return {"ok": False, "error": f"Local file not found: {src}"}
+        return {"ok": True, "local_path": str(p), "downloaded": False, "probe": probe_media(p)}
+
+    ytdlp = shutil.which("yt-dlp")
+    if not ytdlp:
+        return {"ok": False, "error": "yt-dlp not found on PATH for URL download"}
+
+    src_dir = Path(project_dir) / "source"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    out_tpl = str(src_dir / "ingested_%(id)s.%(ext)s")
+    cmd = [
+        ytdlp,
+        "--no-playlist",
+        "-f",
+        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
+        "--merge-output-format",
+        "mp4",
+        "-o",
+        out_tpl,
+        "--print",
+        "after_move:filepath",
+        src,
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    if res.returncode != 0:
+        return {"ok": False, "error": (res.stderr or res.stdout).strip()[-400:]}
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    local_path = Path(lines[-1]) if lines else None
+    if not local_path or not local_path.is_file():
+        return {"ok": False, "error": "yt-dlp completed but output file was not found"}
+    return {
+        "ok": True,
+        "local_path": str(local_path),
+        "downloaded": True,
+        "probe": probe_media(local_path),
+    }
+
+
+def extract_and_transcribe_cues(
+    source_video: str,
+    project_dir: Path,
+    asr_cache: Any,
+    *,
+    model_id: str = "whisper-large-v3-turbo",
+    language: str = "auto",
+    prompt: str = "",
+) -> dict[str, Any]:
+    """Extract 16kHz mono WAV via FFmpeg and transcribe timestamped cues using local faster-whisper CUDA."""
+    ffmpeg, _ = find_ffmpeg()
+    if not ffmpeg:
+        return {"ok": False, "error": "ffmpeg not found on PATH"}
+    ingested = ingest_media_source(source_video, project_dir)
+    if not ingested.get("ok"):
+        return ingested
+    local_video = Path(ingested["local_path"])
+    stems = Path(project_dir) / "stems"
+    stems.mkdir(parents=True, exist_ok=True)
+    wav_16k = stems / "asr_input_16k.wav"
+    r = subprocess.run(
+        [ffmpeg, "-y", "-i", str(local_video), "-vn", "-ar", "16000", "-ac", "1", str(wav_16k)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if r.returncode != 0 or not wav_16k.is_file():
+        return {"ok": False, "error": f"Audio extraction failed: {r.stderr[-300:]}"}
+
+    if "faster-whisper" not in asr_cache.available_backends():
+        return {"ok": False, "error": "faster-whisper is not installed in worker environment"}
+
+    model = asr_cache._get_faster_whisper(model_id)
+    lang_arg = None if (not language or language == "auto") else language
+    segments, info = model.transcribe(
+        str(wav_16k),
+        language=lang_arg,
+        initial_prompt=prompt.strip() or None,
+        vad_filter=True,
+        beam_size=1,
+    )
+    cues: list[dict[str, Any]] = []
+    for idx, seg in enumerate(segments, start=1):
+        txt = seg.text.strip()
+        if not txt:
+            continue
+        cues.append(
+            {
+                "index": idx,
+                "start_sec": round(float(seg.start), 2),
+                "end_sec": round(float(seg.end), 2),
+                "speaker_id": f"Speaker {chr(65 + ((idx - 1) % 2))}",
+                "original_text": txt,
+                "translated_text": txt,
+            }
+        )
+    return {
+        "ok": True,
+        "local_video": str(local_video),
+        "language": getattr(info, "language", lang_arg or "auto"),
+        "cues": cues,
+        "probe": ingested.get("probe"),
+    }
+
+
+def read_wav_as_b64(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    return base64.b64encode(path.read_bytes()).decode("ascii")
 
 
 def probe_media(media_path: str | Path) -> dict[str, Any]:

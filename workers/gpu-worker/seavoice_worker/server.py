@@ -23,8 +23,11 @@ from seavoice_worker.media_executor import (
     _synthesize_cue_take,
     execute_dubbing_job,
     execute_lipsync_job,
+    extract_and_transcribe_cues,
     find_ffmpeg,
+    ingest_media_source,
     probe_media,
+    read_wav_as_b64,
 )
 
 
@@ -162,6 +165,28 @@ class ComputeWorkerServer:
                         self._json(200, {"job_id": job_id, "outputs": info})
                         return
 
+                    if kind == "ingest":
+                        info = ingest_media_source(
+                            str(params.get("source_video", "")),
+                            Path(params.get("project_dir", "./dub_work")),
+                        )
+                        worker.jobs_completed += 1
+                        self._json(200 if info.get("ok") else 400, {"job_id": job_id, "outputs": info})
+                        return
+
+                    if kind == "transcribe_video":
+                        res = extract_and_transcribe_cues(
+                            str(params.get("source_video", "")),
+                            Path(params.get("project_dir", "./dub_work")),
+                            worker.asr,
+                            model_id=model_id,
+                            language=str(params.get("language", "auto")),
+                            prompt=str(params.get("prompt", "")),
+                        )
+                        worker.jobs_completed += 1
+                        self._json(200 if res.get("ok") else 500, {"job_id": job_id, "outputs": res})
+                        return
+
                     if kind == "dub":
                         cues = [DubCueSpec(**c) for c in params.get("cues", [])]
                         plan = build_incremental_dub_plan(
@@ -211,6 +236,7 @@ class ComputeWorkerServer:
                                     "ok": True,
                                     "cue_index": cue.index,
                                     "take_path": str(take_path),
+                                    "audio_wav_b64": read_wav_as_b64(take_path),
                                     **info,
                                 },
                             },

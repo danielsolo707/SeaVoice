@@ -6,6 +6,7 @@
 //! - Real AnkiConnect v6 client + Win32 Paste-at-Cursor + Local Model downloader
 //! - Real read-only MCP (Model Context Protocol) JSON-RPC stdio server
 
+pub mod features;
 pub mod pipeline;
 pub mod worker_supervisor;
 
@@ -32,6 +33,11 @@ use engine_native_win::{
 use engine_storage::{render_markdown, render_srt, SeaVoiceStore};
 use futures_util::stream::Stream;
 use parking_lot::Mutex;
+use features::{
+    load_persisted_settings, ocr_loop_status, save_persisted_settings, start_ocr_loop,
+    stop_ocr_loop, summarize_meeting_session, synthesize_speech_audio, translate_dub_cues,
+    DubTranslateCuesReq, OcrLoopConfig, OcrLoopHandle, SpeakReq,
+};
 use pipeline::{process_captured_segment, PipelineConfig};
 use worker_supervisor::{
     build_colab_bootstrap, probe_worker_health, LocalWorkerManager, WorkerRuntimeConfig,
@@ -85,6 +91,7 @@ pub struct DaemonState {
     pub download_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub pipeline_cfg: Mutex<PipelineConfig>,
     pub ocr_gate: Mutex<OcrFrameGate>,
+    pub ocr_loop: Mutex<Option<OcrLoopHandle>>,
     pub recent: Mutex<Vec<LiveSubtitleLine>>,
     pub app_rules: Mutex<Vec<AppAwareRule>>,
     pub capture: Mutex<LiveCaptureHandles>,
@@ -119,6 +126,16 @@ impl DaemonState {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
+        let persisted = load_persisted_settings(&data_dir);
+        let init_pipe = persisted
+            .as_ref()
+            .map(|s| s.pipeline.clone())
+            .unwrap_or_default();
+        let init_worker = persisted
+            .as_ref()
+            .map(|s| s.worker.clone())
+            .unwrap_or_default();
+
         let state = Arc::new(Self {
             vault: SecureVault::new(data_dir.join("vault.json")),
             models: LocalModelStore::new(data_dir.join("models")),
@@ -130,8 +147,9 @@ impl DaemonState {
             segment_tx,
             download_tx,
             download_cancels: Mutex::new(HashMap::new()),
-            pipeline_cfg: Mutex::new(PipelineConfig::default()),
+            pipeline_cfg: Mutex::new(init_pipe),
             ocr_gate: Mutex::new(OcrFrameGate::default()),
+            ocr_loop: Mutex::new(None),
             recent: Mutex::new(Vec::new()),
             app_rules: Mutex::new(default_app_rules()),
             capture: Mutex::new(LiveCaptureHandles {
@@ -140,7 +158,7 @@ impl DaemonState {
                 active_session_id: None,
             }),
             worker_mgr: Mutex::new(LocalWorkerManager::default()),
-            worker_cfg: Mutex::new(WorkerRuntimeConfig::default()),
+            worker_cfg: Mutex::new(init_worker),
             dictate_hotkey: Mutex::new(None),
             dictate_active: Arc::new(AtomicBool::new(false)),
             allow_lan,
@@ -922,6 +940,7 @@ async fn api_pipeline_set(
         return code.into_response();
     }
     *st.pipeline_cfg.lock() = cfg.clone();
+    save_persisted_settings(&st);
     Json(json!({ "ok": true, "config": cfg })).into_response()
 }
 
@@ -1313,6 +1332,7 @@ async fn api_worker_connect(
     if !url.is_empty() {
         st.pipeline_cfg.lock().worker_url = url.clone();
     }
+    save_persisted_settings(&st);
     let health = if url.is_empty() {
         None
     } else {
@@ -1488,6 +1508,78 @@ async fn api_worker_proxy(
     }
 }
 
+// ── Phase 5 Endpoints: Continuous OCR Loop, 3-Pass Dub Translation, AI Meeting Chapters, Live TTS ──
+
+async fn api_ocr_loop_start(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(cfg): Json<OcrLoopConfig>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(start_ocr_loop(st, cfg)).into_response()
+}
+
+async fn api_ocr_loop_stop(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let stopped = stop_ocr_loop(&st);
+    Json(json!({ "ok": true, "stopped": stopped })).into_response()
+}
+
+async fn api_ocr_loop_status(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(ocr_loop_status(&st)).into_response()
+}
+
+async fn api_dub_translate_cues(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<DubTranslateCuesReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(translate_dub_cues(&st, req).await).into_response()
+}
+
+#[derive(Deserialize)]
+struct MeetingSummarizeReq {
+    session_id: i64,
+}
+
+async fn api_meetings_summarize(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<MeetingSummarizeReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(summarize_meeting_session(&st, req.session_id).await).into_response()
+}
+
+async fn api_tts_speak(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<SpeakReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(synthesize_speech_audio(&st, req).await).into_response()
+}
+
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -1526,6 +1618,12 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/models/cancel/{id}", post(api_models_cancel))
         .route("/api/models/progress", get(api_models_progress))
         .route("/api/ocr/region", post(api_ocr_region))
+        .route("/api/ocr/loop/start", post(api_ocr_loop_start))
+        .route("/api/ocr/loop/stop", post(api_ocr_loop_stop))
+        .route("/api/ocr/loop/status", get(api_ocr_loop_status))
+        .route("/api/dub/translate-cues", post(api_dub_translate_cues))
+        .route("/api/meetings/summarize", post(api_meetings_summarize))
+        .route("/api/tts/speak", post(api_tts_speak))
         .route("/api/dictate/status", get(api_dictate_status))
         .route("/api/dictate/hotkey/toggle", post(api_dictate_hotkey_toggle))
         .route("/api/worker/status", get(api_worker_status))
@@ -1778,5 +1876,30 @@ mod tests {
             .unwrap()
             .contains("SEAVOICE_WORKER_TOKEN"));
         assert_eq!(bs["idle_minutes"].as_u64(), Some(12));
+    }
+
+    #[tokio::test]
+    async fn settings_persist_and_meeting_summarizer_writes_chapters() {
+        let dir = std::env::temp_dir().join(format!("seavoice_p5_{}", std::process::id()));
+        let db = dir.join("p5.db");
+        {
+            let st = DaemonState::new(Some(db.clone()), false).unwrap();
+            st.pipeline_cfg.lock().vocabulary = "SeaVoicePersistToken".into();
+            features::save_persisted_settings(&st);
+
+            let sid = st.store.lock().new_session("Standup", "meetings", 100.0).unwrap();
+            st.store
+                .lock()
+                .add_entry(sid, 101.0, 2.0, "you", "en", "Ship Phase 5 today", "امروز فاز ۵ را منتشر می‌کنیم")
+                .unwrap();
+            let sum = features::summarize_meeting_session(&st, sid).await;
+            assert_eq!(sum["ok"], true);
+            assert!(sum["summary"].as_str().unwrap().contains("Meeting Highlights"));
+            assert_eq!(st.store.lock().get_chapters(sid).unwrap().len(), 1);
+        }
+        // Re-open DaemonState from same directory and verify settings persisted cleanly
+        let st2 = DaemonState::new(Some(db), false).unwrap();
+        assert_eq!(st2.pipeline_cfg.lock().vocabulary, "SeaVoicePersistToken");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -238,6 +238,42 @@ export const daemon = {
     translate?: boolean
     force?: boolean
   }) => postJson<OcrRegionResult>("/api/ocr/region", req),
+  ocrLoopStart: (req: {
+    x: number
+    y: number
+    width: number
+    height: number
+    interval_ms: number
+    source_lang: string
+    target_lang: string
+    translate: boolean
+    publish_overlay: boolean
+  }) => postJson<{ ok: boolean; running?: boolean; interval_ms?: number }>("/api/ocr/loop/start", req),
+  ocrLoopStop: () => postJson<{ ok: boolean; stopped?: boolean }>("/api/ocr/loop/stop", {}),
+  ocrLoopStatus: () =>
+    getJson<{ running: boolean; frames_checked: number; hits_emitted: number }>("/api/ocr/loop/status"),
+  dubTranslateCues: (req: {
+    cues: Array<{ index: number; start_sec: number; end_sec: number; original_text: string }>
+    target_lang: string
+    strategy?: string
+    provider_id?: string
+  }) =>
+    postJson<{
+      ok: boolean
+      strategy?: string
+      cues?: Array<{ index: number; translated_text: string }>
+      warnings?: string[]
+    }>("/api/dub/translate-cues", req),
+  meetingsSummarize: (session_id: number) =>
+    postJson<{ ok: boolean; title?: string; summary?: string; source?: string; error?: string }>(
+      "/api/meetings/summarize",
+      { session_id },
+    ),
+  ttsSpeak: (req: { text: string; provider_id?: string; voice?: string; rate?: number }) =>
+    postJson<{ ok: boolean; provider?: string; mime?: string; audio_b64?: string; error?: string }>(
+      "/api/tts/speak",
+      req,
+    ),
   workerStatus: () => getJson<WorkerStatus>("/api/worker/status"),
   workerStart: (port?: number) =>
     postJson<{ ok: boolean; endpoint_url?: string; port?: number; health?: WorkerHealth | null; error?: string }>(

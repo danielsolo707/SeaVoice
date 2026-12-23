@@ -1,7 +1,11 @@
 use engine_daemon::{serve, DaemonState};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use tauri::Manager;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Manager,
+};
 
 #[tauri::command]
 fn get_daemon_url() -> String {
@@ -35,7 +39,8 @@ fn set_overlay_clickthrough(app: tauri::AppHandle, enabled: bool) -> Result<bool
 
 pub fn run() {
     tauri::Builder::default()
-        .setup(|_app| {
+        .setup(|app| {
+            // 1. Spawn embedded SeaVoice Rust Engine Daemon (persistent SQLite + settings + DPAPI Vault)
             let data_dir = std::env::var_os("LOCALAPPDATA")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."))
@@ -53,6 +58,52 @@ pub fn run() {
                     }
                 }
             });
+
+            // 2. Native Windows System Tray (Show / Toggle Glass Overlay / Quit)
+            let show_i = MenuItem::with_id(app, "show", "Show SeaVoice", true, None::<&str>)?;
+            let overlay_i = MenuItem::with_id(app, "overlay", "Toggle Glass Overlay", true, None::<&str>)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit SeaVoice", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_i, &overlay_i, &quit_i])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("SeaVoice — Live Translation, Dictation, Meetings, OCR & Dubbing")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                    "overlay" => {
+                        let _ = toggle_overlay(app.clone());
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(w) = tray.app_handle().get_webview_window("main") {
+                            let _ = w.show();
+                            let _ = w.unminimize();
+                            let _ = w.set_focus();
+                        }
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            let _ = tray_builder.build(app);
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

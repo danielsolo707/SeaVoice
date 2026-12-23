@@ -727,6 +727,55 @@ impl Drop for GlobalHotkeyHandle {
     }
 }
 
+// ── 7. Zero-Download Local Windows SAPI Speech Synthesis (Live Voice Dubbing Fallback) ──
+
+#[cfg(windows)]
+pub fn synthesize_windows_sapi_wav(text: &str, rate: i32) -> Result<Vec<u8>, NativeError> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Ok(Vec::new());
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "seavoice_sapi_{}_{}.wav",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let safe_path = tmp.to_string_lossy().replace('\'', "''");
+    let safe_text = clean
+        .replace('\'', "''")
+        .replace('\r', " ")
+        .replace('\n', " ");
+    let clamped_rate = rate.clamp(-6, 6);
+    let ps = format!(
+        "Add-Type -AssemblyName System.Speech; \
+         $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+         $s.Rate = {clamped_rate}; \
+         $s.SetOutputToWaveFile('{safe_path}'); \
+         $s.Speak('{safe_text}'); \
+         $s.Dispose()"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .output()?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(NativeError::Os(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    let bytes = std::fs::read(&tmp)?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(bytes)
+}
+
+#[cfg(not(windows))]
+pub fn synthesize_windows_sapi_wav(_text: &str, _rate: i32) -> Result<Vec<u8>, NativeError> {
+    Ok(Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

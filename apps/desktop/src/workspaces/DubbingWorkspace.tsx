@@ -21,6 +21,7 @@ export function DubbingWorkspace(props: Props) {
   const [workerStat, setWorkerStat] = createSignal<WorkerStatus | null>(null)
   const [busy, setBusy] = createSignal(false)
   const [mediaProbe, setMediaProbe] = createSignal<string>("")
+  const [cueAudioUrls, setCueAudioUrls] = createSignal<Record<number, string>>({})
 
   const refreshWorker = async () => {
     const st = await daemon.workerStatus()
@@ -84,10 +85,83 @@ export function DubbingWorkspace(props: Props) {
       },
     })
     if (res.ok && res.data?.outputs) {
-      setWorkerPlanPreview(JSON.stringify(res.data.outputs, null, 2))
-      props.onToast(`Re-took Cue #${idx} on GPU Worker (untouched cues preserved)`)
+      const out = res.data.outputs as Record<string, unknown>
+      if (typeof out.audio_wav_b64 === "string" && out.audio_wav_b64.length > 0) {
+        setCueAudioUrls((prev) => ({ ...prev, [idx]: `data:audio/wav;base64,${out.audio_wav_b64}` }))
+      }
+      setWorkerPlanPreview(JSON.stringify({ ...out, audio_wav_b64: out.audio_wav_b64 ? "<wav-base64-playable>" : undefined }, null, 2))
+      props.onToast(`Re-took Cue #${idx} on GPU Worker (ready to play inline!)`)
     } else {
       props.onToast(`Queued Cue #${idx} take locally (start GPU Worker for real audio take)`)
+    }
+  }
+
+  const autoTranscribeVideo = async () => {
+    setBusy(true)
+    try {
+      await ensureWorkerReady()
+      const res = await daemon.workerJob({
+        kind: "transcribe_video",
+        model_id: "whisper-large-v3-turbo",
+        params: {
+          source_video: sourceInput().trim(),
+          project_dir: "./dub_work",
+          language: "auto",
+        },
+      })
+      const out = res.data?.outputs as
+        | { ok?: boolean; local_video?: string; cues?: Array<{ index: number; start_sec: number; end_sec: number; speaker_id: string; original_text: string; translated_text: string }>; error?: string }
+        | undefined
+      if (res.ok && out?.ok && Array.isArray(out.cues) && out.cues.length > 0) {
+        if (out.local_video) setSourceInput(out.local_video)
+        setCues(
+          out.cues.map((c) => ({
+            index: c.index,
+            start_sec: c.start_sec,
+            end_sec: c.end_sec,
+            time: `${c.start_sec.toFixed(1)}s -> ${c.end_sec.toFixed(1)}s`,
+            speaker: c.speaker_id,
+            orig: c.original_text,
+            trans: c.translated_text,
+            speed: 1.0,
+            takes: 1,
+          })),
+        )
+        props.onToast(`Extracted ${out.cues.length} timestamped cues via yt-dlp + CUDA faster-whisper!`)
+      } else {
+        props.onToast(out?.error ?? res.data?.error ?? "Provide a valid local video file or media URL")
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const translateAllCues = async () => {
+    setBusy(true)
+    try {
+      const res = await daemon.dubTranslateCues({
+        target_lang: "fa",
+        strategy: passMode(),
+        cues: cues().map((c) => ({
+          index: c.index,
+          start_sec: c.start_sec,
+          end_sec: c.end_sec,
+          original_text: c.orig,
+        })),
+      })
+      if (res.ok && res.data?.cues) {
+        const map = new Map(res.data.cues.map((x) => [x.index, x.translated_text]))
+        setCues((prev) => prev.map((c) => ({ ...c, trans: map.get(c.index) ?? c.trans })))
+        props.onToast(
+          res.data.ok
+            ? `Translated ${res.data.cues.length} cues using ${passMode()} strategy!`
+            : `Translated with fallback (${res.data.warnings?.[0] ?? "connect a Tier-2 API provider for cloud translation"})`,
+        )
+      } else {
+        props.onToast("Start SeaVoice daemon to run 3-Pass AI cue translation")
+      }
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -211,6 +285,22 @@ export function DubbingWorkspace(props: Props) {
             <button
               type="button"
               disabled={busy()}
+              class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={autoTranscribeVideo}
+            >
+              Auto-Transcribe (yt-dlp/CUDA)
+            </button>
+            <button
+              type="button"
+              disabled={busy()}
+              class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={translateAllCues}
+            >
+              3-Pass Translate Cues
+            </button>
+            <button
+              type="button"
+              disabled={busy()}
               class={`${glassClass("amber", { button: true, ripple: true })} g-btn`}
               onClick={() => dispatchDubbing(true)}
             >
@@ -323,6 +413,11 @@ export function DubbingWorkspace(props: Props) {
                       setCues((prev) => prev.map((x) => (x.index === cue.index ? { ...x, trans: val } : x)))
                     }}
                   />
+                  <Show when={cueAudioUrls()[cue.index]}>
+                    {(srcUrl) => (
+                      <audio controls src={srcUrl()} style={{ width: "100%", height: "32px" }} />
+                    )}
+                  </Show>
                 </article>
               )}
             </For>

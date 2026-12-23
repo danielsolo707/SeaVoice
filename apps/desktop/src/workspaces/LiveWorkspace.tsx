@@ -93,6 +93,27 @@ export function LiveWorkspace(props: Props) {
         setRmsLevel(Math.min(100, Math.round(t.rms * 350)))
         setSpeaking(t.speaking)
       }
+      const speakQueue: string[] = []
+      let speakingNow = false
+      const drainSpeakQueue = async () => {
+        if (speakingNow) return
+        speakingNow = true
+        while (speakQueue.length > 0 && liveDubbing()) {
+          const txt = speakQueue.shift()
+          if (!txt) continue
+          const res = await daemon.ttsSpeak({ text: txt })
+          if (res.ok && res.data?.audio_b64 && res.data.mime) {
+            await new Promise<void>((resolve) => {
+              const audio = new Audio(`data:${res.data!.mime};base64,${res.data!.audio_b64}`)
+              audio.onended = () => resolve()
+              audio.onerror = () => resolve()
+              audio.play().catch(() => resolve())
+            })
+          }
+        }
+        speakingNow = false
+      }
+
       const evEs = new EventSource(`${DAEMON_BASE}/api/events`)
       evEs.onmessage = (ev) => {
         const line = JSON.parse(ev.data) as LiveCue
@@ -105,6 +126,10 @@ export function LiveWorkspace(props: Props) {
           }
           return [...prev, line].slice(-30)
         })
+        if (liveDubbing() && !line.partial && line.translation.trim()) {
+          speakQueue.push(line.translation.trim())
+          void drainSpeakQueue()
+        }
       }
       onCleanup(() => {
         telEs.close()

@@ -1,4 +1,4 @@
-import { createSignal, Show } from "solid-js"
+import { createSignal, onCleanup, onMount, Show } from "solid-js"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import { daemon } from "../lib/daemon.js"
 
@@ -19,6 +19,49 @@ export function OcrWorkspace(props: Props) {
   const [ocrText, setOcrText] = createSignal("")
   const [ocrTranslation, setOcrTranslation] = createSignal("")
   const [elapsedMs, setElapsedMs] = createSignal<number | null>(null)
+  const [loopRunning, setLoopRunning] = createSignal(false)
+  const [loopFrames, setLoopFrames] = createSignal(0)
+  const [loopHits, setLoopHits] = createSignal(0)
+
+  onMount(() => {
+    const poll = async () => {
+      const st = await daemon.ocrLoopStatus()
+      if (st) {
+        setLoopRunning(st.running)
+        setLoopFrames(st.frames_checked)
+        setLoopHits(st.hits_emitted)
+      }
+    }
+    void poll()
+    const id = setInterval(poll, 1500)
+    onCleanup(() => clearInterval(id))
+  })
+
+  const toggleLiveLoop = async () => {
+    if (loopRunning()) {
+      await daemon.ocrLoopStop()
+      setLoopRunning(false)
+      props.onToast("Continuous screen OCR watcher stopped")
+    } else {
+      const r = await daemon.ocrLoopStart({
+        x: rx(),
+        y: ry(),
+        width: rw(),
+        height: rh(),
+        interval_ms: intervalMs(),
+        source_lang: "auto",
+        target_lang: "fa",
+        translate: true,
+        publish_overlay: true,
+      })
+      if (r.ok && r.data?.running) {
+        setLoopRunning(true)
+        props.onToast(`Live diff-throttled OCR watching (${intervalMs()}ms) → pushing to Glass Overlay & OBS!`)
+      } else {
+        props.onToast("Start SeaVoice daemon to run live continuous Screen OCR")
+      }
+    }
+  }
 
   const captureNow = async () => {
     setBusy(true)
@@ -57,13 +100,25 @@ export function OcrWorkspace(props: Props) {
             <p class="sv-muted">{props.t("ocr_desc")}</p>
           </div>
           <div class="sv-row">
+            <Show when={loopRunning()}>
+              <span class={`${glassClass("green", { still: true })} sv-badge`}>
+                Live · {loopFrames()} frames · {loopHits()} hits
+              </span>
+            </Show>
+            <button
+              type="button"
+              class={`${glassClass(loopRunning() ? "coral" : "blue", { button: true, ripple: true })} g-btn`}
+              onClick={toggleLiveLoop}
+            >
+              {loopRunning() ? "Stop Live OCR Loop" : "Start Live OCR Loop → Overlay"}
+            </button>
             <button
               type="button"
               disabled={busy()}
               class={`${glassClass("mint", { button: true, ripple: true })} g-btn`}
               onClick={captureNow}
             >
-              {busy() ? "Capturing..." : "Capture & OCR Region Now (WinRT)"}
+              {busy() ? "Capturing..." : "Capture Once (WinRT)"}
             </button>
           </div>
         </div>

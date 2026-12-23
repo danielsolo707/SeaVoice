@@ -13,6 +13,8 @@ export function MeetingsWorkspace(props: Props) {
   const [sessions, setSessions] = createSignal<SessionSummary[]>([])
   const [hits, setHits] = createSignal<SearchHit[]>([])
   const [exported, setExported] = createSignal("")
+  const [summaryText, setSummaryText] = createSignal("")
+  const [summarizing, setSummarizing] = createSignal(false)
 
   const refreshSessions = async () => {
     const res = await daemon.sessions()
@@ -56,6 +58,22 @@ export function MeetingsWorkspace(props: Props) {
         /* ignore */
       }
       props.onToast(`Exported session #${sid} as ${fmt.toUpperCase()} & copied to clipboard`)
+    }
+  }
+
+  const summarizeSession = async (sid: number) => {
+    setSummarizing(true)
+    try {
+      const res = await daemon.meetingsSummarize(sid)
+      if (res.ok && res.data?.ok && res.data.summary) {
+        setSummaryText(res.data.summary)
+        await refreshSessions()
+        props.onToast(`Generated chapters & summary for Session #${sid} (${res.data.source ?? "ok"})`)
+      } else {
+        props.onToast(res.data?.error ?? "Start SeaVoice daemon to generate meeting chapters")
+      }
+    } finally {
+      setSummarizing(false)
     }
   }
 
@@ -155,11 +173,28 @@ export function MeetingsWorkspace(props: Props) {
                       >
                         Export Markdown
                       </button>
+                      <button
+                        type="button"
+                        disabled={summarizing()}
+                        class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={() => summarizeSession(s.id)}
+                      >
+                        {summarizing() ? "Summarizing..." : "AI Chapters & Summary"}
+                      </button>
                     </div>
                   </article>
                 )}
               </For>
             </div>
+          </Show>
+
+          <Show when={summaryText()}>
+            <article class={`${glassClass("mint-track", { still: true })} sv-item-card sv-selectable`}>
+              <strong>AI Chapters & Action Items (Saved to SQLite)</strong>
+              <pre class="sv-bidi" dir="auto" style={{ "white-space": "pre-wrap", margin: "6px 0 0 0", "font-family": "inherit" }}>
+                {summaryText()}
+              </pre>
+            </article>
           </Show>
 
           <Show when={exported()}>

@@ -169,11 +169,13 @@ def test_real_ffmpeg_dubbing_and_lipsync_remux_end_to_end(tmp_path: Path):
             with urlopen(req, timeout=30) as resp:
                 return json.loads(resp.read().decode("utf-8"))
 
-        # 1. Real ffprobe
+        # 1. Real ffprobe & local ingest
         probe_out = post_job("probe", {"source_video": str(src_mp4)})["outputs"]
         assert probe_out["ok"] is True
         assert probe_out["width"] == 320
         assert probe_out["audio_stream_count"] == 1
+        ingest_out = post_job("ingest", {"source_video": str(src_mp4), "project_dir": str(tmp_path / "ing")})["outputs"]
+        assert ingest_out["ok"] is True and ingest_out["downloaded"] is False
 
         # 2. Real FFmpeg dubbing execution (Clean Vocal WAV + Ambience + Multi-Track MP4)
         proj = tmp_path / "proj"
@@ -229,6 +231,7 @@ def test_real_ffmpeg_dubbing_and_lipsync_remux_end_to_end(tmp_path: Path):
         )["outputs"]
         assert take_out["ok"] is True
         assert Path(take_out["take_path"]).is_file()
+        assert isinstance(take_out.get("audio_wav_b64"), str) and len(take_out["audio_wav_b64"]) > 64
 
         # 4. Real Stage-3 Lip-Sync 25fps normalize + clean vocal + ambience remux
         ls_mp4 = proj / "output" / "final_lipsync.mp4"

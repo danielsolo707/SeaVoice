@@ -1,6 +1,8 @@
 node_modules/
 target/
 dist/
+dist-release/
+dub_work/
 .venv/
 __pycache__/
 *.pyc
