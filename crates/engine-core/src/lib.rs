@@ -171,9 +171,9 @@ impl HypothesisBuffer {
 
 // ── 2. Adaptive VAD Max-Speech Controller (3–8s Auto vs Fixed) ──
 
-pub const AUTO_MAX_MIN_SEC: f32 = 3.0;
-pub const AUTO_MAX_MAX_SEC: f32 = 8.0;
-pub const AUTO_MAX_CONTINUOUS_SEC: f32 = 4.0;
+pub const AUTO_MAX_MIN_SEC: f32 = 4.0;
+pub const AUTO_MAX_MAX_SEC: f32 = 10.0;
+pub const AUTO_MAX_CONTINUOUS_SEC: f32 = 6.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -194,7 +194,7 @@ pub struct AdaptiveMaxSpeech {
 impl AdaptiveMaxSpeech {
     pub fn new(mode: MaxSpeechMode, min_speech_sec: f32, fixed_max_sec: f32) -> Self {
         let start = if mode == MaxSpeechMode::Auto {
-            5.0f32.clamp(AUTO_MAX_MIN_SEC, AUTO_MAX_MAX_SEC)
+            6.5f32.clamp(AUTO_MAX_MIN_SEC, AUTO_MAX_MAX_SEC)
         } else {
             fixed_max_sec
         };

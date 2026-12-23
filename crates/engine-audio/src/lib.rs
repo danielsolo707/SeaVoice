@@ -222,7 +222,9 @@ pub struct SpeechSegmenter {
     pub device_name: String,
     vad_gate: Option<VadGate>,
     buffer: Vec<f32>,
-    chunk_rms_history: Vec<(usize, f32)>,
+    recent_rms_window: Vec<(usize, f32)>,
+    recent_rms_samples: usize,
+    noise_floor: f32,
     pause_history_sec: Vec<f32>,
     speaking: bool,
     /// Actual voiced samples accumulated in `buffer` (excludes trailing silence padding).
@@ -246,7 +248,9 @@ impl SpeechSegmenter {
             device_name: String::new(),
             vad_gate: None,
             buffer: Vec::new(),
-            chunk_rms_history: Vec::new(),
+            recent_rms_window: Vec::with_capacity(64),
+            recent_rms_samples: 0,
+            noise_floor: 0.0,
             pause_history_sec: Vec::new(),
             speaking: false,
             speech_samples: 0,
@@ -256,6 +260,36 @@ impl SpeechSegmenter {
             last_partial_samples: 0,
             peak_hold_dbfs: -60.0,
         }
+    }
+
+    /// Track ambient hiss/room noise using the 10th percentile over the last ~6 seconds,
+    /// updating only when the window exhibits real speech/pause dynamic range (`p10 < p75 * 0.45`).
+    /// Never lets loud nonstop speech raise the floor above `0.03`.
+    fn update_noise_floor(&mut self, chunk_len: usize, rms: f32) {
+        if !rms.is_finite() || chunk_len == 0 {
+            return;
+        }
+        self.recent_rms_window.push((chunk_len, rms));
+        self.recent_rms_samples += chunk_len;
+        let max_win_samples = (TARGET_SAMPLE_RATE as usize) * 6;
+        while self.recent_rms_samples > max_win_samples && self.recent_rms_window.len() > 1 {
+            let (len, _) = self.recent_rms_window.remove(0);
+            self.recent_rms_samples = self.recent_rms_samples.saturating_sub(len);
+        }
+        if self.recent_rms_samples < TARGET_SAMPLE_RATE as usize {
+            return;
+        }
+        let mut vals: Vec<f32> = self.recent_rms_window.iter().map(|&(_, r)| r).collect();
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let p10 = vals[((vals.len() - 1) as f32 * 0.10) as usize];
+        let p75 = vals[((vals.len() - 1) as f32 * 0.75) as usize];
+        if p10 < p75 * 0.45 {
+            self.noise_floor = p10.clamp(0.0, 0.03);
+        }
+    }
+
+    fn effective_energy_threshold(&self) -> f32 {
+        self.energy_threshold.max(self.noise_floor * 1.40)
     }
 
     /// Attach an optional secondary speech predicate (e.g., Silero VAD on a non-realtime worker).
@@ -277,21 +311,21 @@ impl SpeechSegmenter {
         self.speaking
     }
 
-    /// Progressive & adaptive silence threshold (ported from LiveTranslate vad_processor.py):
-    /// Longer speech buffers accept progressively shorter pauses for snappy low-latency cuts.
+    /// Progressive & adaptive silence threshold:
+    /// Longer speech buffers accept moderately shorter pauses without clipping plosive/breath dips.
     fn effective_silence_limit(&self, buf_sec: f32) -> f32 {
         let base = if self.pause_history_sec.len() >= 4 {
             let mut sorted = self.pause_history_sec.clone();
             sorted.sort_by(|a, b| a.total_cmp(b));
             let p75 = sorted[((sorted.len() as f32 * 0.75) as usize).min(sorted.len() - 1)];
-            (p75 * 1.2).clamp(0.32, 1.4)
+            (p75 * 1.25).clamp(0.45, 1.4)
         } else {
             self.silence_limit_sec
         };
-        if buf_sec >= 6.0 {
-            (base * 0.35).max(0.22)
-        } else if buf_sec >= 3.0 {
-            (base * 0.55).max(0.28)
+        if buf_sec >= 7.5 {
+            (base * 0.55).max(0.35)
+        } else if buf_sec >= 5.0 {
+            (base * 0.72).max(0.42)
         } else {
             base
         }
@@ -299,6 +333,7 @@ impl SpeechSegmenter {
 
     pub fn push_16k(&mut self, chunk: &[f32]) -> (AudioTelemetry, Option<CapturedSegment>) {
         let (rms, peak) = compute_rms_peak(chunk);
+        self.update_noise_floor(chunk.len(), rms);
         let dbfs = rms_to_dbfs(rms);
         if dbfs >= self.peak_hold_dbfs {
             self.peak_hold_dbfs = dbfs;
@@ -306,7 +341,7 @@ impl SpeechSegmenter {
             self.peak_hold_dbfs = (self.peak_hold_dbfs - 0.6).max(dbfs);
         }
 
-        let energy_speech = rms >= self.energy_threshold;
+        let energy_speech = rms >= self.effective_energy_threshold();
         let is_speech = energy_speech
             && self
                 .vad_gate
@@ -318,7 +353,8 @@ impl SpeechSegmenter {
         if is_speech {
             if self.speaking && self.silence_samples > 0 {
                 let pause_sec = self.silence_samples as f32 / TARGET_SAMPLE_RATE as f32;
-                if pause_sec >= 0.12 {
+                // Ignore sub-250ms intra-word plosive/breath dips so adaptive silence never shrinks too far.
+                if pause_sec >= 0.25 {
                     self.pause_history_sec.push(pause_sec);
                     if self.pause_history_sec.len() > 16 {
                         self.pause_history_sec.remove(0);
@@ -330,10 +366,8 @@ impl SpeechSegmenter {
             self.soft_merge_silence_samples = 0;
             self.speech_samples += chunk.len();
             self.buffer.extend_from_slice(chunk);
-            self.chunk_rms_history.push((self.buffer.len(), rms));
         } else if self.speaking {
             self.buffer.extend_from_slice(chunk);
-            self.chunk_rms_history.push((self.buffer.len(), rms));
             self.silence_samples += chunk.len();
             let buf_sec = self.buffer.len() as f32 / TARGET_SAMPLE_RATE as f32;
             let silence_sec = self.silence_samples as f32 / TARGET_SAMPLE_RATE as f32;
@@ -349,7 +383,6 @@ impl SpeechSegmenter {
                 >= SOFT_MERGE_MAX_SILENCE_SEC
             {
                 self.buffer.clear();
-                self.chunk_rms_history.clear();
                 self.speech_samples = 0;
                 self.soft_merge_silence_samples = 0;
                 self.last_partial_samples = 0;
@@ -391,24 +424,39 @@ impl SpeechSegmenter {
         (telemetry, emitted)
     }
 
-    /// Backtrack split (ported from LiveTranslate): finds the lowest-energy valley in the last 2s
-    /// so forced max-duration cuts happen between words, preserving the tail for the next sentence!
+    /// Backtrack split: scans the last 3s of PCM directly with a 40ms RMS window (10ms step)
+    /// and cuts at the exact midpoint of the quietest acoustic valley, avoiding mid-word cuts
+    /// regardless of OS callback chunk size or prior splits.
     fn flush_with_backtrack(&mut self) -> Option<CapturedSegment> {
         let total = self.buffer.len();
         let min_cut = (total / 2).max((self.adaptive.min_speech_sec * TARGET_SAMPLE_RATE as f32) as usize);
-        let search_start = total.saturating_sub((2.0 * TARGET_SAMPLE_RATE as f32) as usize).max(min_cut);
-        let best_cut = self
-            .chunk_rms_history
-            .iter()
-            .filter(|(pos, _)| *pos >= search_start && *pos < total)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(pos, _)| *pos);
+        let search_start = total
+            .saturating_sub((3.0 * TARGET_SAMPLE_RATE as f32) as usize)
+            .max(min_cut);
+        let win = (TARGET_SAMPLE_RATE as usize * 40) / 1000; // 40ms (640 samples)
+        let step = (TARGET_SAMPLE_RATE as usize * 10) / 1000; // 10ms (160 samples)
+        let search_end = total.saturating_sub(1600);
+        let mut best_cut: Option<usize> = None;
+        let mut best_energy = f32::INFINITY;
+        if search_end > search_start + win {
+            let mut pos = search_start;
+            while pos + win <= search_end {
+                let mut sum_sq = 0.0f32;
+                for &s in &self.buffer[pos..pos + win] {
+                    sum_sq += s * s;
+                }
+                if sum_sq < best_energy {
+                    best_energy = sum_sq;
+                    best_cut = Some(pos + win / 2);
+                }
+                pos += step;
+            }
+        }
 
         if let Some(cut) = best_cut {
             if cut > min_cut && cut + 1600 < total {
                 let tail = self.buffer.split_off(cut);
                 let head = std::mem::replace(&mut self.buffer, tail);
-                self.chunk_rms_history.clear();
                 self.speech_samples = self.buffer.len();
                 self.silence_samples = 0;
                 self.soft_merge_silence_samples = 0;
@@ -442,7 +490,6 @@ impl SpeechSegmenter {
         self.speech_samples = 0;
         let dur = self.buffer.len() as f32 / TARGET_SAMPLE_RATE as f32;
         let samples = std::mem::take(&mut self.buffer);
-        self.chunk_rms_history.clear();
         if speech_dur < TAIL_MIN_SPEECH_SEC {
             return None;
         }
@@ -471,18 +518,15 @@ impl SpeechSegmenter {
         if !forced && speech_dur < self.adaptive.min_speech_sec {
             let voiced_len = self.buffer.len().saturating_sub(trailing_silence);
             self.buffer.truncate(voiced_len);
-            self.chunk_rms_history.retain(|(pos, _)| *pos <= voiced_len);
             self.soft_merge_silence_samples = trailing_silence;
             if self.buffer.len() > TARGET_SAMPLE_RATE as usize {
                 self.buffer.clear();
-                self.chunk_rms_history.clear();
                 self.speech_samples = 0;
                 self.soft_merge_silence_samples = 0;
             }
             return None;
         }
         let mut samples = std::mem::take(&mut self.buffer);
-        self.chunk_rms_history.clear();
         self.speech_samples = 0;
         self.soft_merge_silence_samples = 0;
         if !forced && trailing_silence > 0 {
@@ -935,6 +979,58 @@ mod tests {
             }
         }
         assert!(saw_partial, "expected partial under 0.60s cadence");
+    }
+
+    #[test]
+    fn adaptive_noise_floor_tracks_hiss_and_valley_backtrack_hits_midpoint() {
+        let mut seg = SpeechSegmenter::new(SpeakerChannel::Them, 0.006, MaxSpeechMode::Auto);
+        let hiss = vec![0.017f32; 1600]; // constant tape hiss above static 0.006
+        let speech = vec![0.08f32; 1600];
+        // Learn noise floor from alternating speech and hiss.
+        for _ in 0..8 {
+            seg.push_16k(&speech);
+        }
+        for _ in 0..4 {
+            seg.push_16k(&hiss);
+        }
+        // Now continuous hiss must NOT keep segmenter stuck in speaking mode.
+        let mut emitted = None;
+        for _ in 0..16 {
+            let (_, out) = seg.push_16k(&hiss);
+            if matches!(out, Some(ref c) if !c.partial) {
+                emitted = out;
+                break;
+            }
+        }
+        assert!(emitted.is_some(), "expected natural silence flush on hiss floor");
+        assert!(!seg.is_speaking());
+
+        // Valley backtrack must cut inside a 60ms quiet gap planted inside continuous speech.
+        let mut seg2 = SpeechSegmenter::new(SpeakerChannel::Them, 0.006, MaxSpeechMode::Fixed);
+        seg2.adaptive.current_max_sec = 4.0;
+        let loud = vec![0.2f32; 1600]; // 100ms
+        let mut gap_chunk = vec![0.2f32; 1600];
+        // Quiet 60ms gap centered at 40..100ms inside chunk #32 (3.20s..3.30s -> midpoint 3.27s)
+        for s in &mut gap_chunk[640..1600] {
+            *s = 0.0;
+        }
+        let mut cut = None;
+        for i in 0..42 {
+            let chunk = if i == 32 { &gap_chunk } else { &loud };
+            let (_, out) = seg2.push_16k(chunk);
+            if let Some(c) = out {
+                if !c.partial {
+                    cut = Some(c);
+                    break;
+                }
+            }
+        }
+        let c = cut.expect("expected forced valley backtrack cut");
+        assert!(
+            (c.duration_sec - 3.27).abs() < 0.05,
+            "expected cut near quiet gap midpoint 3.27s, got {:.3}s",
+            c.duration_sec
+        );
     }
 
     #[test]
