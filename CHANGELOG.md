@@ -2,6 +2,21 @@
 
 All notable changes to **SeaVoice** are documented in this file.
 
+## [0.2.0] - 2026-12-23 — Pure-Rust `transcribe.cpp`, Focused Live Translate & Vulkan Prerequisite UX
+
+### Highlights
+- **Switched Speech Recognition & VAD from Python to Pure Rust (`crates/engine-transcribe`)**:
+  - Embedded `anomalyco/transcribe.cpp` (`transcribe-cpp = "=0.6.0"`) + `Silero VAD v6.2` (`silero-vad-v6.2-F32.gguf`) in-process with zero Python subprocesses.
+  - Shipped all **21 pinned Hex GGUF models** with SHA-256 receipts, resumable `.gguf.partial` downloader (`HF_ENDPOINT` + `hf-mirror.com` fallback), bounded GGUF v2/v3 header validator, read-only `%LOCALAPPDATA%\hex\models\` reuse (`Shared from Hex`), HF Hub cache scanner, and native Win32 **`Add model file...`** importer.
+  - Exact Hex `choices_for_language` 3-column comparison matrix (`Wrong words`, `Wait when you stop`, `Languages`, `Reads your vocabulary`, `Integrity`) + trailing subtitle-credit/silence-phrase filter + Qwen3-ASR `zh` code-switching fix.
+- **Vulkan SDK Prerequisite Warning & In-App Downloader**:
+  - Added `/api/system/prereqs` & `/api/system/install-vulkan` probing `VULKAN_SDK` / `glslc.exe`, `vulkan` Cargo feature, and `winget`.
+  - Automatically logs missing Vulkan SDK warnings and displays an inline Sea Glass prerequisite card in **Compute & Models** with resumable LunarG SDK download (`MZ` PE verification), 1-click **Run Installer**, **winget** launcher, and official LunarG page link.
+- **Focused Live Translate Experience & Sea Glass UI Polish**:
+  - Streamlined the app strictly to **Live** + **Compute & Models** + clean 5-tab **Settings** (`Ctrl+K` search) — removed incomplete Dictate/Meetings/OCR/Dubbing/Cloud GPU workspaces.
+  - Wrapped every modal (`SettingsModal`, `SpeechModelPickerModal`, `StartupSplash`, `History`, `AI Summary`) in SolidJS `<Portal>` so full-viewport frosted blur uniformly blurs the entire window without panel clipping.
+  - Fixed `SpeechModelPickerModal` header alignment (`align-items: stretch`), language switch race condition (`refreshSeq`), comparison footer height parity, and widened topbar status chip (`320px`).
+
 ## [0.1.0] - 2026-12-23 — Initial Public Release
 
 ### Highlights

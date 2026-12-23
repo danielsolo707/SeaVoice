@@ -5,6 +5,24 @@
 
 export const DAEMON_BASE = "http://127.0.0.1:8787"
 
+export interface SystemPrereqs {
+  ok: boolean
+  gpu_name: string
+  has_gpu: boolean
+  vulkan_dll_present: boolean
+  vulkan_sdk_installed: boolean
+  vulkan_sdk_path?: string | null
+  vulkan_build_enabled: boolean
+  gpu_acceleration_ready: boolean
+  winget_available: boolean
+  installer_downloaded: boolean
+  installer_path?: string | null
+  partial_bytes: number
+  official_url: string
+  warning_message?: string | null
+  winget_command: string
+}
+
 export interface HardwareInfo {
   gpu_name: string
   vram_total_mb: number
@@ -13,6 +31,13 @@ export interface HardwareInfo {
   has_vulkan: boolean
   recommended_quant: string
   lan_ip: string
+}
+
+export interface AudioAppSession {
+  pid: number
+  process_name: string
+  display_name: string
+  is_active: boolean
 }
 
 export interface AudioDevice {
@@ -26,9 +51,12 @@ export interface AudioTelemetry {
   channel: "you" | "them"
   rms: number
   peak: number
+  dbfs?: number
+  peak_dbfs?: number
   speaking: boolean
   buffer_sec: number
   max_speech_sec: number
+  device_name?: string
 }
 
 export interface ActiveWindowInfo {
@@ -88,6 +116,86 @@ export interface PipelineConfig {
   vocabulary: string
   worker_url: string
   dictate_paste_on_you: boolean
+  prompt_preset?: string
+  custom_prompt?: string
+  context_turns?: number
+  streaming?: boolean
+  privacy_mode?: boolean
+  energy_threshold?: number
+}
+
+export interface VerifiedAsrModel {
+  id: string
+  name: string
+  description: string
+  architecture: string
+  hf_repo: string
+  revision: string
+  filename: string
+  wait_label: string
+  accuracy_label: string
+  word_error_rate?: number | null
+  languages_label: string
+  languages: string[]
+  supports_language_detection: boolean
+  accepts_language_hint: boolean
+  supports_vocabulary: boolean
+  streams: boolean
+  expected_bytes: number
+  size_bytes_on_disk: number
+  vram_gb: number
+  license: string
+  status: "verified" | "incomplete" | "missing"
+  source: "seavoice" | "hex_shared" | "custom" | "none"
+  local_path?: string | null
+  is_custom: boolean
+  recommended_for: string[]
+  incomplete_files: string[]
+  issues: string[]
+}
+
+export interface FoundModel {
+  path: string
+  repository: string
+  revision: string
+  file_name: string
+  bytes: number
+  catalog_id?: string | null
+  name: string
+  architecture: string
+  variant: string
+  languages: string[]
+  compression: string
+  tensor_bytes: number
+}
+
+export interface MemorySnapshot {
+  ok: boolean
+  daemon_rss_mb: number
+  worker_rss_mb: number
+  combined_rss_mb: number
+  vram_used_mb: number
+  vram_free_mb: number
+  vram_total_mb: number
+  ceiling_warn: boolean
+}
+
+export interface BenchmarkReport {
+  ok: boolean
+  provider_id: string
+  model: string
+  target_lang: string
+  avg_ms: number
+  passed: number
+  total: number
+  results: Array<{
+    source: string
+    original: string
+    translation?: string
+    error?: string
+    ms: number
+    ok: boolean
+  }>
 }
 
 export interface DownloadProgress {
@@ -110,19 +218,37 @@ export interface OcrRegionResult {
 
 export interface WorkerHealth {
   ok: boolean
+  engine?: string
   gpu_name: string
   vram_total_mb: number
   vram_free_mb: number
+  vram_used_mb?: number
   backend: string
+  is_gpu?: boolean
+  vad_loaded?: boolean
   asr_backends?: string[]
   loaded_models?: string[]
+  last_error?: string | null
+  load_ms?: number | null
   ffmpeg?: boolean
   ffprobe?: boolean
+}
+
+export interface DiagnosticEvent {
+  id: number
+  ts: number
+  level: "error" | "warn" | "info"
+  source: string
+  message: string
+  detail?: string | null
+  fix_hint?: string | null
 }
 
 export interface WorkerStatus {
   ok: boolean
   local_running: boolean
+  engine?: string
+  vad_loaded?: boolean
   local_pid?: number | null
   local_port?: number | null
   python_path?: string | null
@@ -139,6 +265,89 @@ export interface ColabBootstrap {
   idle_minutes: number
   colab_url: string
   bootstrap_script: string
+}
+
+export interface DiscoveredLocalModel {
+  id: string
+  display_name?: string | null
+  owned_by?: string | null
+  loaded?: boolean | null
+  downloaded?: boolean | null
+  quantization?: string | null
+  params?: string | null
+  size_bytes?: number | null
+  max_context_length?: number | null
+}
+
+export interface DiscoveredLocalProvider {
+  id: string
+  name: string
+  base_url: string
+  online: boolean
+  cli_available?: boolean
+  latency_ms?: number | null
+  models: DiscoveredLocalModel[]
+  active: boolean
+  active_model?: string | null
+  hint: string
+}
+
+export interface LocalBootstrapResult {
+  ok: boolean
+  in_progress?: boolean
+  gpu_worker_ready: boolean
+  worker_health?: WorkerHealth | null
+  lmstudio_ready: boolean
+  lmstudio_model?: string
+  warnings?: string[]
+  config?: PipelineConfig
+}
+
+export interface LocalProvidersResponse {
+  ok: boolean
+  bootstrap_in_progress?: boolean
+  active_tier: string
+  active_provider_id: string
+  active_model: string
+  providers: DiscoveredLocalProvider[]
+}
+
+export interface OverlayPrefs {
+  layout_mode: "wrap" | "ellipsis" | "shrink" | "rollup"
+  font_size: number
+  opacity: number
+  theme: "sea" | "dune" | "mineral"
+  mode: "day" | "dusk"
+  overlay_style: "cinema" | "stream"
+  display_lines: "both" | "translation" | "original"
+  text_outline: boolean
+  auto_hide_sec: number
+  click_through: boolean
+  glass_tint: number
+  swap_order?: boolean
+  original_color?: string
+  translation_color?: string
+  overlay_x?: number | null
+  overlay_y?: number | null
+  overlay_w?: number | null
+  overlay_h?: number | null
+}
+
+export const DEFAULT_OVERLAY_PREFS: OverlayPrefs = {
+  layout_mode: "rollup",
+  font_size: 20,
+  opacity: 0.96,
+  theme: "sea",
+  mode: "dusk",
+  overlay_style: "cinema",
+  display_lines: "both",
+  text_outline: true,
+  auto_hide_sec: 6,
+  click_through: false,
+  glass_tint: 0.76,
+  swap_order: false,
+  original_color: "",
+  translation_color: "",
 }
 
 export interface DictateStatus {
@@ -177,18 +386,37 @@ export const daemon = {
   health: () => getJson<{ ok: boolean; version: string }>("/api/health"),
   hardware: () => getJson<HardwareInfo>("/api/hardware"),
   devices: () => getJson<{ devices: AudioDevice[] }>("/api/devices"),
+  audioApps: () => getJson<{ ok: boolean; apps: AudioAppSession[] }>("/api/audio/apps"),
   activeApp: () => getJson<ActiveWindowInfo>("/api/active-app"),
   qr: () => getJson<{ url: string; svg: string }>("/api/qr"),
   liveStatus: () =>
-    getJson<{ running: boolean; loopback_active: boolean; mic_active: boolean; session_id?: number }>("/api/live/status"),
+    getJson<{
+      running: boolean
+      loopback_active: boolean
+      mic_active: boolean
+      session_id?: number
+      target_app?: string | null
+    }>("/api/live/status"),
   liveStart: (opts: {
     loopback_device?: string
     mic_device?: string
     include_mic?: boolean
     vad_mode?: string
     mode?: string
-  }) => postJson<{ running: boolean; warnings?: string[]; session_id?: number }>("/api/live/start", opts),
-  liveStop: () => postJson<{ running: boolean }>("/api/live/stop", {}),
+    target_app?: string
+  }) => postJson<{ running: boolean; warnings?: string[]; session_id?: number; target_app?: string | null }>("/api/live/start", opts),
+  liveStop: () => postJson<{ running: boolean; transcript_saved?: string | null }>("/api/live/stop", {}),
+  liveSummarize: (target_lang?: string) =>
+    postJson<{ ok: boolean; line_count?: number; model?: string; summary?: string; error?: string }>(
+      "/api/live/summarize",
+      target_lang ? { target_lang } : {},
+    ),
+  sessionEntries: (id: number) =>
+    getJson<{
+      ok: boolean
+      session_id: number
+      entries: Array<{ id: number; ts: number; speaker: string; lang: string; original: string; translation: string }>
+    }>(`/api/sessions/${id}/entries`),
   publishCue: (cue: LiveCue) => postJson<unknown>("/api/publish", cue),
   state: () => getJson<{ lines: LiveCue[] }>("/api/state"),
   sessions: () => getJson<{ sessions: SessionSummary[] }>("/api/sessions"),
@@ -274,17 +502,101 @@ export const daemon = {
       last_error?: string | null
       hint: string
     }>("/api/pipeline/diagnostics"),
-  overlayPrefsGet: () =>
-    getJson<{ layout_mode: string; font_size: number; opacity: number; theme: string; mode: string }>(
-      "/api/overlay/prefs",
+  localProviders: (opts?: { lmstudio_url?: string; ollama_url?: string; custom_url?: string; force?: boolean }) => {
+    const qs = new URLSearchParams()
+    if (opts?.lmstudio_url) qs.set("lmstudio_url", opts.lmstudio_url)
+    if (opts?.ollama_url) qs.set("ollama_url", opts.ollama_url)
+    if (opts?.custom_url) qs.set("custom_url", opts.custom_url)
+    if (opts?.force) qs.set("force", "true")
+    const suffix = qs.toString() ? `?${qs.toString()}` : ""
+    return getJson<LocalProvidersResponse>(`/api/local/providers${suffix}`)
+  },
+  localProviderConnect: (req: {
+    provider_id: string
+    base_url?: string
+    model: string
+    api_key?: string
+    auto_load?: boolean
+  }) =>
+    postJson<{
+      ok: boolean
+      provider_id?: string
+      model?: string
+      loaded?: boolean
+      warning?: string | null
+      config?: PipelineConfig
+      error?: string
+    }>("/api/local/providers/connect", req),
+  localProviderUnload: (req: { provider_id: string; model?: string }) =>
+    postJson<{ ok: boolean; unloaded?: string; error?: string }>("/api/local/providers/unload", req),
+  localBootstrap: (req?: {
+    asr_model?: string
+    llm_model?: string
+    start_gpu_worker?: boolean
+    start_lmstudio?: boolean
+  }) => postJson<LocalBootstrapResult>("/api/local/bootstrap", req ?? {}),
+  asrLoad: (model_id: string) =>
+    postJson<{ ok: boolean; outputs?: Record<string, unknown>; config?: PipelineConfig; error?: string }>(
+      "/api/asr/load",
+      { model_id },
     ),
-  overlayPrefsSet: (prefs: {
-    layout_mode: string
-    font_size: number
-    opacity: number
-    theme: string
-    mode: string
-  }) => postJson<{ ok: boolean }>("/api/overlay/prefs", prefs),
+  asrUnload: (model_id?: string) =>
+    postJson<{ ok: boolean; outputs?: Record<string, unknown>; error?: string }>("/api/asr/unload", {
+      model_id,
+    }),
+  modelsVerify: (lang?: string) =>
+    getJson<{
+      ok: boolean
+      active_model: string
+      top_choices?: Array<{ id: string; kind: string }>
+      models: VerifiedAsrModel[]
+    }>(lang ? `/api/models/verify?lang=${encodeURIComponent(lang)}` : "/api/models/verify"),
+  modelsFound: () => getJson<{ ok: boolean; found: FoundModel[] }>("/api/models/found"),
+  modelsAddFile: (path?: string) =>
+    postJson<{ ok: boolean; cancelled?: boolean; model?: { id: string; name: string }; models?: VerifiedAsrModel[]; error?: string }>(
+      "/api/models/add-file",
+      path ? { path } : {},
+    ),
+  modelsDeleteCustom: async (id: string) => {
+    try {
+      const r = await fetch(`${DAEMON_BASE}/api/models/custom/${encodeURIComponent(id)}`, { method: "DELETE" })
+      return (await r.json().catch(() => null)) as { ok: boolean; freed_bytes?: number; models?: VerifiedAsrModel[]; error?: string } | null
+    } catch {
+      return null
+    }
+  },
+  modelsRepair: (model_id: string, action: "clean" | "download" | "delete" = "clean") =>
+    postJson<{
+      ok: boolean
+      removed?: number
+      freed_bytes?: number
+      downloading?: boolean
+      models?: VerifiedAsrModel[]
+      error?: string
+    }>("/api/models/repair", { model_id, action }),
+  translateBenchmark: (target_lang?: string) =>
+    postJson<BenchmarkReport>("/api/translate/benchmark", target_lang ? { target_lang } : {}),
+  systemMemory: () => getJson<MemorySnapshot>("/api/system/memory"),
+  systemPrereqs: () => getJson<SystemPrereqs>("/api/system/prereqs"),
+  installVulkan: (action: "download" | "launch" | "winget" | "open_url" = "download") =>
+    postJson<{ ok: boolean; downloading?: boolean; launched?: string; opened?: string; mode?: string; error?: string }>(
+      "/api/system/install-vulkan",
+      { action },
+    ),
+  workerRestart: () =>
+    postJson<{ ok: boolean; endpoint_url?: string; health?: WorkerHealth | null; error?: string }>(
+      "/api/worker/restart",
+      {},
+    ),
+  liveClear: () => postJson<{ ok: boolean }>("/api/live/clear", {}),
+  liveExport: (format: "srt" | "vtt" | "jsonl" | "txt") =>
+    getJson<{ ok: boolean; format: string; count: number; content: string }>(
+      `/api/live/export?format=${encodeURIComponent(format)}`,
+    ),
+  diagnosticsLogs: () => getJson<{ ok: boolean; error_count: number; events: DiagnosticEvent[] }>("/api/diagnostics/logs"),
+  diagnosticsClear: () => postJson<{ ok: boolean }>("/api/diagnostics/clear", {}),
+  overlayPrefsGet: () => getJson<OverlayPrefs>("/api/overlay/prefs"),
+  overlayPrefsSet: (prefs: OverlayPrefs) => postJson<{ ok: boolean; prefs?: OverlayPrefs }>("/api/overlay/prefs", prefs),
   installRuntime: (runtime: "htdemucs-weights" | "llama-server" | "musetalk-weights") =>
     postJson<{ ok: boolean; started?: string; error?: string }>("/api/models/install-runtime", { runtime }),
   mediaFileUrl: (filePath: string) => `${DAEMON_BASE}/api/media/file?path=${encodeURIComponent(filePath)}`,
@@ -360,7 +672,30 @@ export async function toggleTauriOverlay(): Promise<boolean> {
   if (win.__TAURI_INTERNALS__?.invoke) {
     return Boolean(await win.__TAURI_INTERNALS__.invoke("toggle_overlay"))
   }
-  window.open("/overlay.html", "seavoice-overlay", "width=560,height=240")
+  window.open("/overlay.html", "seavoice-overlay", "width=920,height=190")
+  return true
+}
+
+export async function setTauriOverlayVisible(visible: boolean): Promise<boolean> {
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+  }
+  if (win.__TAURI_INTERNALS__?.invoke) {
+    return Boolean(await win.__TAURI_INTERNALS__.invoke("set_overlay_visible", { visible }))
+  }
+  if (visible) {
+    window.open("/overlay.html", "seavoice-overlay", "width=920,height=190")
+  }
+  return visible
+}
+
+export async function setTauriOverlayGeometry(style: "cinema" | "stream"): Promise<boolean> {
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+  }
+  if (win.__TAURI_INTERNALS__?.invoke) {
+    return Boolean(await win.__TAURI_INTERNALS__.invoke("set_overlay_style_geometry", { style }))
+  }
   return true
 }
 
@@ -372,4 +707,14 @@ export async function setTauriOverlayClickthrough(enabled: boolean): Promise<boo
     return Boolean(await win.__TAURI_INTERNALS__.invoke("set_overlay_clickthrough", { enabled }))
   }
   return enabled
+}
+
+export async function resetTauriOverlayPosition(): Promise<boolean> {
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+  }
+  if (win.__TAURI_INTERNALS__?.invoke) {
+    return Boolean(await win.__TAURI_INTERNALS__.invoke("reset_overlay_position"))
+  }
+  return true
 }

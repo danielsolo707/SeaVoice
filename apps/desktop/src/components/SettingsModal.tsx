@@ -1,0 +1,1357 @@
+import { createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { Portal } from "solid-js/web"
+import {
+  applyMode,
+  applyTheme,
+  foley,
+  glassClass,
+  THEME_LIST,
+  type ModeId,
+  type ThemeId,
+} from "@seavoice/sea-glass-kit"
+import type { ComputeTier } from "@seavoice/protocol"
+import type { LangCode } from "../i18n/index.js"
+import {
+  DEFAULT_OVERLAY_PREFS,
+  daemon,
+  resetTauriOverlayPosition,
+  setTauriOverlayClickthrough,
+  setTauriOverlayGeometry,
+  toggleTauriOverlay,
+  type AudioDevice,
+  type BenchmarkReport,
+  type DiagnosticEvent,
+  type MemorySnapshot,
+  type OverlayPrefs,
+  type PipelineConfig,
+  type WorkerStatus,
+} from "../lib/daemon.js"
+import { LocalProvidersPanel } from "./LocalProvidersPanel.js"
+import { SpeechModelPickerModal } from "./SpeechModelPickerModal.js"
+
+export type SettingsTab = "appearance" | "local" | "overlay" | "pipeline" | "system"
+
+interface Props {
+  open: boolean
+  initialTab?: SettingsTab
+  onClose: () => void
+  t: (k: string) => string
+  theme: ThemeId
+  setTheme: (th: ThemeId) => void
+  mode: ModeId
+  setMode: (m: ModeId) => void
+  lang: LangCode
+  setLang: (l: LangCode) => void
+  soundOn: boolean
+  setSoundOn: (v: boolean) => void
+  activeTier: ComputeTier
+  setActiveTier: (tier: ComputeTier) => void
+  onOpenHub: (tier: ComputeTier) => void
+  onPipelineChanged?: (cfg: PipelineConfig) => void
+  onLocalStatusChanged?: (info: { online: boolean; starting: boolean; providerId: string; model: string }) => void
+  onToast: (msg: string) => void
+}
+
+const ROOM_SWATCHES: Record<ThemeId, readonly [string, string, string, string]> = {
+  sea: ["var(--sg-mint-a)", "var(--sg-blue-a)", "var(--sg-amber-a)", "var(--sg-coral-a)"],
+  dune: ["#fde4cf", "#d6e0f2", "#e3eccb", "#fac7be"],
+  mineral: ["#e4effa", "#dce6f8", "#e1f0ec", "#e8e4f6"],
+}
+
+export function SettingsModal(props: Props) {
+  const [tab, setTab] = createSignal<SettingsTab>(props.initialTab ?? "appearance")
+  const [searchQuery, setSearchQuery] = createSignal("")
+  let searchInputRef: HTMLInputElement | undefined
+  const [overlayPrefs, setOverlayPrefs] = createSignal<OverlayPrefs>({ ...DEFAULT_OVERLAY_PREFS })
+  const [benchBusy, setBenchBusy] = createSignal(false)
+  const [benchReport, setBenchReport] = createSignal<BenchmarkReport | null>(null)
+  const [memSnap, setMemSnap] = createSignal<MemorySnapshot | null>(null)
+  const [speechPickerOpen, setSpeechPickerOpen] = createSignal(false)
+  const [devices, setDevices] = createSignal<AudioDevice[]>([])
+  const [selectedDevice, setSelectedDevice] = createSignal(localStorage.getItem("seavoice_audio_device") || "default")
+  const [vadMode, setVadMode] = createSignal<"auto" | "fixed">(
+    (localStorage.getItem("seavoice_vad_mode") as "auto" | "fixed") || "auto",
+  )
+  const [localAgreement, setLocalAgreement] = createSignal(localStorage.getItem("seavoice_la2") !== "false")
+  const [autostart, setAutostart] = createSignal(false)
+  const [workerStat, setWorkerStat] = createSignal<WorkerStatus | null>(null)
+  const [workerBusy, setWorkerBusy] = createSignal(false)
+  const [qrUrl, setQrUrl] = createSignal("http://127.0.0.1:8787/")
+  const [qrSvg, setQrSvg] = createSignal("")
+  const [ankiStatus, setAnkiStatus] = createSignal("")
+  const [diagEvents, setDiagEvents] = createSignal<DiagnosticEvent[]>([])
+  const [diagErrorCount, setDiagErrorCount] = createSignal(0)
+  const [pipeCfg, setPipeCfg] = createSignal<PipelineConfig>({
+    asr_tier: "cloud-api",
+    asr_provider_id: "groq",
+    asr_model: "whisper-large-v3-turbo",
+    asr_language: "auto",
+    translation_tier: "local",
+    translation_provider_id: "lmstudio",
+    translation_model: "qwen2.5-7b-instruct",
+    fallback_provider_id: "openrouter",
+    fallback_model: "google/gemini-2.5-flash",
+    target_language: "fa",
+    vocabulary: "SeaVoice, Sea Glass, LM Studio, Qwen3-ASR, Parakeet, Whisper",
+    worker_url: "http://127.0.0.1:8890",
+    dictate_paste_on_you: false,
+    prompt_preset: "anime",
+    context_turns: 3,
+    streaming: true,
+    privacy_mode: false,
+  })
+
+  const SEARCH_INDEX: ReadonlyArray<{ tab: SettingsTab; title: string; keywords: string }> = [
+    { tab: "appearance", title: "Theme Palette (Sea / Dune / Mineral)", keywords: "theme color palette room dusk day" },
+    { tab: "appearance", title: "Interface Language (EN / FA / ZH)", keywords: "language farsi persian chinese english rtl" },
+    { tab: "appearance", title: "Glass Sound (Foley)", keywords: "sound foley audio click" },
+    { tab: "local", title: "Speech Model Picker & Integrity Verification", keywords: "asr whisper parakeet qwen3 gguf model integrity repair incomplete transcribe.cpp" },
+    { tab: "local", title: "LM Studio Auto-Discovery & Headless Load", keywords: "lm studio ollama llama local llm connect unload" },
+    { tab: "overlay", title: "Movie Glass Overlay (Cinema / Stream)", keywords: "overlay cinema stream glass movie subtitle font opacity" },
+    { tab: "overlay", title: "Click-Through Lock & Reset Position", keywords: "lock click through position reset swap order color" },
+    { tab: "pipeline", title: "Prompt Preset (Anime / Daily / Esports / Tech)", keywords: "prompt preset anime movie gaming technical tone" },
+    { tab: "pipeline", title: "Streaming Translation & Dialogue Context", keywords: "stream sse context turns memory latency benchmark privacy" },
+    { tab: "pipeline", title: "WASAPI Audio Device & Vocabulary", keywords: "audio device speaker loopback vad glossary vocabulary" },
+    { tab: "system", title: "Global Movie Hotkeys (Ctrl+Alt+P/L/H/M/C)", keywords: "hotkey shortcut pause lock hide clear movie" },
+    { tab: "system", title: "Memory Monitor & Restart Worker", keywords: "ram vram memory leak restart worker diagnostics logs" },
+    { tab: "system", title: "OBS Browser Source, QR & AnkiConnect", keywords: "obs qr anki autostart" },
+  ]
+
+  const matchingSearchItems = () => {
+    const q = searchQuery().trim().toLowerCase()
+    if (!q) return []
+    return SEARCH_INDEX.filter((item) => item.title.toLowerCase().includes(q) || item.keywords.includes(q))
+  }
+
+  const refreshLogs = async () => {
+    const res = await daemon.diagnosticsLogs()
+    if (res?.ok) {
+      setDiagEvents(res.events)
+      setDiagErrorCount(res.error_count)
+    }
+  }
+
+  const loadAll = async () => {
+    const [ov, dev, pipe, auto, qr, wStat, logs, mem] = await Promise.all([
+      daemon.overlayPrefsGet(),
+      daemon.devices(),
+      daemon.pipelineGet(),
+      daemon.autostartGet(),
+      daemon.qr(),
+      daemon.workerStatus(),
+      daemon.diagnosticsLogs(),
+      daemon.systemMemory(),
+    ])
+    if (ov) setOverlayPrefs({ ...DEFAULT_OVERLAY_PREFS, ...ov })
+    if (dev?.devices) setDevices(dev.devices)
+    if (pipe) setPipeCfg(pipe)
+    if (auto?.ok) setAutostart(Boolean(auto.enabled))
+    if (qr) {
+      setQrUrl(qr.url)
+      setQrSvg(qr.svg)
+    }
+    if (wStat) setWorkerStat(wStat)
+    if (logs?.ok) {
+      setDiagEvents(logs.events)
+      setDiagErrorCount(logs.error_count)
+    }
+    if (mem?.ok) setMemSnap(mem)
+  }
+
+  onMount(() => {
+    if (props.initialTab) setTab(props.initialTab)
+    void loadAll()
+    // Lock background page scroll cleanly while Settings modal is open
+    const prevHtmlOverflow = document.documentElement.style.overflow
+    const prevBodyOverflow = document.body.style.overflow
+    document.documentElement.style.overflow = "hidden"
+    document.body.style.overflow = "hidden"
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (searchQuery()) setSearchQuery("")
+        else props.onClose()
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault()
+        searchInputRef?.focus()
+        searchInputRef?.select()
+      }
+    }
+    window.addEventListener("keydown", onKey)
+    onCleanup(() => {
+      document.documentElement.style.overflow = prevHtmlOverflow
+      document.body.style.overflow = prevBodyOverflow
+      window.removeEventListener("keydown", onKey)
+    })
+  })
+
+  const saveOverlay = async (patch: Partial<OverlayPrefs>) => {
+    const next: OverlayPrefs = { ...overlayPrefs(), ...patch }
+    setOverlayPrefs(next)
+    if (patch.click_through !== undefined) {
+      await setTauriOverlayClickthrough(patch.click_through)
+    }
+    if (patch.overlay_style !== undefined) {
+      await setTauriOverlayGeometry(patch.overlay_style)
+    }
+    await daemon.overlayPrefsSet(next)
+  }
+
+  const updatePipe = async (patch: Partial<PipelineConfig>) => {
+    const next = { ...pipeCfg(), ...patch }
+    setPipeCfg(next)
+    const r = await daemon.pipelineSet(next)
+    props.onPipelineChanged?.(next)
+    if (r.ok) {
+      props.onToast(`Pipeline saved: ${next.translation_provider_id} (${next.translation_model})`)
+    }
+  }
+
+  const pushPreviewCue = async () => {
+    await daemon.publishCue({
+      id: Date.now(),
+      speaker: "them",
+      lang: "EN",
+      original: "The sea glass shimmers softly over the cinema frame.",
+      translation: "زیرنویس شیشه‌ای SeaVoice با خوانایی کامل روی تصویر فیلم نمایش داده می‌شود.",
+      partial: false,
+    })
+    props.onToast("Preview subtitle pushed to Movie Glass Overlay & OBS")
+  }
+
+  const copyText = async (val: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(val)
+    } catch {
+      /* ignore */
+    }
+    props.onToast(`${label} copied`)
+  }
+
+  const tabs: ReadonlyArray<{ id: SettingsTab; labelKey: string; slot: "mint" | "blue" | "teal" | "amber" | "magenta" }> = [
+    { id: "appearance", labelKey: "set_tab_appearance", slot: "mint" },
+    { id: "local", labelKey: "set_tab_local", slot: "blue" },
+    { id: "overlay", labelKey: "set_tab_overlay", slot: "teal" },
+    { id: "pipeline", labelKey: "set_tab_pipeline", slot: "amber" },
+    { id: "system", labelKey: "set_tab_system", slot: "magenta" },
+  ]
+
+  return (
+    <Portal>
+    <div
+      class="sv-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={props.t("settings_title")}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) props.onClose()
+      }}
+    >
+      <div class={`${glassClass("white", { still: true })} sv-settings-modal`}>
+        {/* Header */}
+        <header class="sv-settings-head">
+          <div>
+            <h2 class="sv-settings-head__title">{props.t("settings_title")}</h2>
+            <p class="sv-muted">{props.t("settings_sub")}</p>
+          </div>
+          <button
+            type="button"
+            class="g-dialog__close"
+            aria-label="Close settings"
+            onClick={props.onClose}
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </header>
+
+        {/* Body: Sidebar + Content Pane */}
+        <div class="sv-settings-body">
+          <nav class="sv-settings-nav" aria-label="Settings Categories">
+            <div class="sv-settings-search">
+              <input
+                ref={searchInputRef}
+                type="search"
+                class="sv-settings-search__input"
+                placeholder="Search settings"
+                aria-label="Search settings"
+                value={searchQuery()}
+                onInput={(e) => setSearchQuery(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    const first = matchingSearchItems()[0]
+                    if (first) {
+                      setTab(first.tab)
+                      setSearchQuery("")
+                      foley.puckGlide()
+                    }
+                  }
+                }}
+              />
+              <kbd class="sv-kbd">Ctrl+K</kbd>
+            </div>
+
+            <Show when={matchingSearchItems().length > 0}>
+              <div class="sv-search-results">
+                <For each={matchingSearchItems()}>
+                  {(hit) => (
+                    <button
+                      type="button"
+                      class="sv-search-hit"
+                      onClick={() => {
+                        setTab(hit.tab)
+                        setSearchQuery("")
+                        foley.puckGlide()
+                      }}
+                    >
+                      <span>{hit.title}</span>
+                      <span class="sv-muted" style={{ "font-size": "10.5px" }}>
+                        {hit.tab}
+                      </span>
+                    </button>
+                  )}
+                </For>
+              </div>
+            </Show>
+
+            <For each={tabs}>
+              {(item) => {
+                const active = () => tab() === item.id
+                return (
+                  <button
+                    type="button"
+                    class={`sv-settings-nav__item ${
+                      active() ? `${glassClass(item.slot, { button: true, ripple: true })} is-active` : ""
+                    }`}
+                    aria-current={active() ? "page" : undefined}
+                    onClick={() => {
+                      setTab(item.id)
+                      foley.puckGlide()
+                    }}
+                  >
+                    <span>{props.t(item.labelKey)}</span>
+                    <Show when={item.id === "system" && diagErrorCount() > 0}>
+                      <span class="sv-nav-err-badge">{diagErrorCount()}</span>
+                    </Show>
+                  </button>
+                )
+              }}
+            </For>
+          </nav>
+
+          <div class="sv-settings-pane">
+            {/* TAB 1: APPEARANCE & LANGUAGE */}
+            <Show when={tab() === "appearance"}>
+              <div class="sv-settings-section">
+                <h3 class="sv-settings-section__title">{props.t("set_theme_room")}</h3>
+                <div class="sv-theme-grid" role="radiogroup" aria-label={props.t("set_theme_room")}>
+                  <For each={THEME_LIST}>
+                    {(item) => (
+                      <button
+                        type="button"
+                        class="g-theme-card sv-theme-card-wide"
+                        aria-pressed={props.theme === item.id}
+                        onClick={(e) => {
+                          props.setTheme(item.id)
+                          applyTheme(item.id, { x: e.clientX, y: e.clientY })
+                          void saveOverlay({ theme: item.id })
+                        }}
+                      >
+                        <div class="g-theme-card__swatches">
+                          <i style={{ "--a": item.swatchA, "--b": item.swatchB }} />
+                          <i style={{ "--a": ROOM_SWATCHES[item.id][1], "--b": item.swatchB }} />
+                          <i style={{ "--a": ROOM_SWATCHES[item.id][2], "--b": ROOM_SWATCHES[item.id][3] }} />
+                        </div>
+                        <span class="sv-theme-card__label">{item.label}</span>
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </div>
+
+              <div class="sv-settings-section">
+                <h3 class="sv-settings-section__title">{props.t("set_theme_mode")}</h3>
+                <div class="g-seg" role="radiogroup" aria-label={props.t("set_theme_mode")}>
+                  {(["day", "dusk"] as const).map((m) => (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={props.mode === m}
+                      class={`g-seg__item ${glassClass(props.mode === m ? (m === "dusk" ? "blue" : "amber") : "gray", {
+                        button: true,
+                        ripple: true,
+                      })} ${props.mode === m ? "is-sel" : ""}`}
+                      onClick={(e) => {
+                        props.setMode(m)
+                        applyMode(m, { x: e.clientX, y: e.clientY })
+                        void saveOverlay({ mode: m })
+                      }}
+                    >
+                      {m === "day" ? props.t("mode_day") : props.t("mode_dusk")}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div class="sv-settings-section">
+                <h3 class="sv-settings-section__title">{props.t("set_interface_lang")}</h3>
+                <div class="g-seg" role="radiogroup" aria-label={props.t("set_interface_lang")}>
+                  {(
+                    [
+                      ["en", "English"],
+                      ["fa", "فارسی"],
+                      ["zh", "中文"],
+                    ] as const
+                  ).map(([code, label]) => (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={props.lang === code}
+                      class={`g-seg__item ${glassClass(props.lang === code ? "mint" : "gray", {
+                        button: true,
+                        ripple: true,
+                      })} ${props.lang === code ? "is-sel" : ""}`}
+                      onClick={() => props.setLang(code)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div class="sv-settings-row">
+                <div>
+                  <strong>{props.t("set_sound_title")}</strong>
+                  <p class="sv-muted">{props.t("set_sound_desc")}</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={props.soundOn}
+                  aria-label={props.t("set_sound_title")}
+                  class={`${glassClass("gray", { button: true })} g-switch`}
+                  onClick={() => {
+                    const next = !props.soundOn
+                    props.setSoundOn(next)
+                    foley.setEnabled(next)
+                    if (next) foley.glassTap()
+                  }}
+                >
+                  <span class="g-switch__thumb" />
+                </button>
+              </div>
+            </Show>
+
+            {/* TAB 2: LOCAL AI & LM STUDIO */}
+            <Show when={tab() === "local"}>
+              <div class="sv-settings-section">
+                <div class="sv-row sv-space">
+                  <h3 class="sv-settings-section__title">{props.t("set_compute_tier")}</h3>
+                  <button
+                    type="button"
+                    class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                    onClick={() => {
+                      props.onOpenHub(props.activeTier)
+                      props.onClose()
+                    }}
+                  >
+                    {props.t("set_open_hub")}
+                  </button>
+                </div>
+                <div class="g-seg" role="radiogroup" aria-label={props.t("set_compute_tier")}>
+                  {(
+                    [
+                      ["local", props.t("tier_local"), "mint"],
+                      ["cloud-api", props.t("tier_cloud_api"), "blue"],
+                    ] as const
+                  ).map(([id, label, slot]) => (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={props.activeTier === id}
+                      class={`g-seg__item ${glassClass(props.activeTier === id ? slot : "gray", {
+                        button: true,
+                        ripple: true,
+                      })} ${props.activeTier === id ? "is-sel" : ""}`}
+                      onClick={() => props.setActiveTier(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <LocalProvidersPanel
+                t={props.t}
+                onToast={props.onToast}
+                autoBootstrap={false}
+                onStateChange={(st) => {
+                  props.onLocalStatusChanged?.({
+                    online: st.online,
+                    starting: st.starting,
+                    providerId: st.providerId,
+                    model: st.model,
+                  })
+                  if (st.config) {
+                    setPipeCfg(st.config)
+                    props.onPipelineChanged?.(st.config)
+                  }
+                }}
+              />
+            </Show>
+
+            {/* TAB 3: MOVIE GLASS OVERLAY */}
+            <Show when={tab() === "overlay"}>
+              <div class="sv-row">
+                <button
+                  type="button"
+                  class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                  onClick={async () => {
+                    await toggleTauriOverlay()
+                    props.onToast("Movie Glass Overlay toggled")
+                  }}
+                >
+                  {props.t("btn_movie_overlay")}
+                </button>
+                <button
+                  type="button"
+                  class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
+                  onClick={() => void pushPreviewCue()}
+                >
+                  {props.t("ov_preview_btn")}
+                </button>
+              </div>
+
+              <div class="sv-settings-section">
+                <h3 class="sv-settings-section__title">{props.t("ov_style_title")}</h3>
+                <div class="g-seg" role="radiogroup">
+                  {(
+                    [
+                      ["cinema", props.t("ov_style_cinema")],
+                      ["stream", props.t("ov_style_stream")],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={overlayPrefs().overlay_style === id}
+                      class={`g-seg__item ${glassClass(overlayPrefs().overlay_style === id ? "teal" : "gray", {
+                        button: true,
+                        ripple: true,
+                      })} ${overlayPrefs().overlay_style === id ? "is-sel" : ""}`}
+                      onClick={() => void saveOverlay({ overlay_style: id })}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div class="sv-settings-section">
+                <h3 class="sv-settings-section__title">{props.t("ov_lines_title")}</h3>
+                <div class="g-seg" role="radiogroup">
+                  {(
+                    [
+                      ["both", props.t("ov_lines_both")],
+                      ["translation", props.t("ov_lines_trans")],
+                      ["original", props.t("ov_lines_orig")],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={overlayPrefs().display_lines === id}
+                      class={`g-seg__item ${glassClass(overlayPrefs().display_lines === id ? "mint" : "gray", {
+                        button: true,
+                        ripple: true,
+                      })} ${overlayPrefs().display_lines === id ? "is-sel" : ""}`}
+                      onClick={() => void saveOverlay({ display_lines: id })}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div class="sv-row">
+                <div class="sv-field">
+                  <label for="ov-fs">
+                    {props.t("ov_font_size")} ({overlayPrefs().font_size}px)
+                  </label>
+                  <input
+                    id="ov-fs"
+                    type="range"
+                    min={13}
+                    max={36}
+                    step={1}
+                    value={overlayPrefs().font_size}
+                    onInput={(e) => void saveOverlay({ font_size: Number(e.currentTarget.value) })}
+                  />
+                </div>
+                <div class="sv-field">
+                  <label for="ov-tint">
+                    {props.t("ov_glass_tint")} ({Math.round(overlayPrefs().glass_tint * 100)}%)
+                  </label>
+                  <input
+                    id="ov-tint"
+                    type="range"
+                    min={0}
+                    max={95}
+                    step={5}
+                    value={Math.round(overlayPrefs().glass_tint * 100)}
+                    onInput={(e) => void saveOverlay({ glass_tint: Number(e.currentTarget.value) / 100 })}
+                  />
+                </div>
+                <div class="sv-field">
+                  <label for="ov-op">
+                    {props.t("ov_opacity")} ({Math.round(overlayPrefs().opacity * 100)}%)
+                  </label>
+                  <input
+                    id="ov-op"
+                    type="range"
+                    min={40}
+                    max={100}
+                    step={2}
+                    value={Math.round(overlayPrefs().opacity * 100)}
+                    onInput={(e) => void saveOverlay({ opacity: Number(e.currentTarget.value) / 100 })}
+                  />
+                </div>
+              </div>
+
+              <div class="sv-row">
+                <div class="sv-field">
+                  <label for="ov-autohide">{props.t("ov_auto_hide")}</label>
+                  <select
+                    id="ov-autohide"
+                    class="sv-select"
+                    value={String(overlayPrefs().auto_hide_sec)}
+                    onChange={(e) => void saveOverlay({ auto_hide_sec: Number(e.currentTarget.value) })}
+                  >
+                    <option value="0">{props.t("ov_auto_hide_off")}</option>
+                    <option value="3">3s</option>
+                    <option value="6">6s</option>
+                    <option value="10">10s</option>
+                    <option value="15">15s</option>
+                  </select>
+                </div>
+                <div class="sv-field">
+                  <label for="ov-layout">{props.t("ov_layout_title")}</label>
+                  <select
+                    id="ov-layout"
+                    class="sv-select"
+                    value={overlayPrefs().layout_mode}
+                    onChange={(e) =>
+                      void saveOverlay({
+                        layout_mode: e.currentTarget.value as OverlayPrefs["layout_mode"],
+                      })
+                    }
+                  >
+                    <option value="rollup">Rollup</option>
+                    <option value="wrap">Wrap</option>
+                    <option value="shrink">Shrink</option>
+                    <option value="ellipsis">Ellipsis</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="sv-group-card">
+                <div class="sv-list-row">
+                  <div class="sv-list-row__main">
+                    <strong>{props.t("ov_outline_title")}</strong>
+                    <span class="sv-muted">{props.t("ov_outline_desc")}</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={overlayPrefs().text_outline}
+                    class={`${glassClass("gray", { button: true })} g-switch`}
+                    onClick={() => void saveOverlay({ text_outline: !overlayPrefs().text_outline })}
+                  >
+                    <span class="g-switch__thumb" />
+                  </button>
+                </div>
+
+                <div class="sv-list-row">
+                  <div class="sv-list-row__main">
+                    <strong>{props.t("ov_ct_title")}</strong>
+                    <span class="sv-muted">{props.t("ov_ct_desc")}</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={overlayPrefs().click_through}
+                    class={`${glassClass("gray", { button: true })} g-switch g-switch--blue`}
+                    onClick={() => void saveOverlay({ click_through: !overlayPrefs().click_through })}
+                  >
+                    <span class="g-switch__thumb" />
+                  </button>
+                </div>
+
+                <div class="sv-list-row">
+                  <div class="sv-list-row__main">
+                    <strong>Swap Original & Translation Order</strong>
+                    <span class="sv-muted">Show translated line on top and original spoken line underneath</span>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(overlayPrefs().swap_order)}
+                    class={`${glassClass("gray", { button: true })} g-switch`}
+                    onClick={() => void saveOverlay({ swap_order: !overlayPrefs().swap_order })}
+                  >
+                    <span class="g-switch__thumb" />
+                  </button>
+                </div>
+              </div>
+
+              <div class="sv-row">
+                <div class="sv-field" style={{ "min-width": "135px" }}>
+                  <label for="ov-orig-color" style={{ "white-space": "nowrap" }}>Original Color</label>
+                  <div class="sv-row" style={{ gap: "6px", "flex-wrap": "nowrap" }}>
+                    <input
+                      id="ov-orig-color"
+                      type="color"
+                      class="sv-color-input"
+                      value={overlayPrefs().original_color || "#e2e8f0"}
+                      onInput={(e) => void saveOverlay({ original_color: e.currentTarget.value })}
+                    />
+                    <span class="sv-muted sv-mono" style={{ "white-space": "nowrap" }}>{overlayPrefs().original_color || "Default"}</span>
+                  </div>
+                </div>
+                <div class="sv-field" style={{ "min-width": "135px" }}>
+                  <label for="ov-tr-color" style={{ "white-space": "nowrap" }}>Translation Color</label>
+                  <div class="sv-row" style={{ gap: "6px", "flex-wrap": "nowrap" }}>
+                    <input
+                      id="ov-tr-color"
+                      type="color"
+                      class="sv-color-input"
+                      value={overlayPrefs().translation_color || "#fefce8"}
+                      onInput={(e) => void saveOverlay({ translation_color: e.currentTarget.value })}
+                    />
+                    <span class="sv-muted sv-mono" style={{ "white-space": "nowrap" }}>{overlayPrefs().translation_color || "Default"}</span>
+                  </div>
+                </div>
+                <div class="sv-row" style={{ "align-self": "flex-end", gap: "6px" }}>
+                  <button
+                    type="button"
+                    class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                    onClick={() => void saveOverlay({ original_color: "", translation_color: "" })}
+                  >
+                    Reset Colors
+                  </button>
+                  <button
+                    type="button"
+                    class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
+                    onClick={async () => {
+                      await resetTauriOverlayPosition()
+                      props.onToast("Overlay snapped back to default position")
+                    }}
+                  >
+                    Reset Position
+                  </button>
+                </div>
+              </div>
+            </Show>
+
+            {/* TAB 4: AUDIO & TRANSLATION PIPELINE (CLEAN HEX-STYLE GROUPED CARDS) */}
+            <Show when={tab() === "pipeline"}>
+              {/* Group 1: Audio & Active Engines */}
+              <div class="sv-hex-section">
+                <span class="sv-hex-label">Audio & Active Engines</span>
+                <div class="sv-group-card">
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>{props.t("live_device")}</strong>
+                      <span class="sv-muted">Auto-switches if your default Windows playback device changes</span>
+                    </div>
+                    <select
+                      id="set-dev"
+                      aria-label={props.t("live_device")}
+                      class="sv-select sv-select--mini"
+                      style={{ "max-width": "240px" }}
+                      value={selectedDevice()}
+                      onChange={(e) => {
+                        setSelectedDevice(e.currentTarget.value)
+                        localStorage.setItem("seavoice_audio_device", e.currentTarget.value)
+                      }}
+                    >
+                      <option value="default">System Default (Auto Hot-Swap)</option>
+                      <For each={devices().filter((d) => d.kind === "loopback")}>
+                        {(d) => (
+                          <option value={d.name}>
+                            {d.name}
+                            {d.is_default ? " (Default)" : ""}
+                          </option>
+                        )}
+                      </For>
+                    </select>
+                  </div>
+
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>{props.t("live_asr_backend")}</strong>
+                      <span class="sv-muted">Local CUDA GPU runs offline; cloud providers use DPAPI Vault</span>
+                    </div>
+                    <select
+                      id="set-asr"
+                      aria-label={props.t("live_asr_backend")}
+                      class="sv-select sv-select--mini"
+                      value={`${pipeCfg().asr_tier}:${pipeCfg().asr_provider_id}`}
+                      onChange={(e) => {
+                        const [tier, prov] = e.currentTarget.value.split(":")
+                        void updatePipe({
+                          asr_tier: tier,
+                          asr_provider_id: prov,
+                          asr_model:
+                            prov === "deepgram"
+                              ? "nova-3"
+                              : prov === "openai"
+                                ? "gpt-4o-mini-transcribe"
+                                : prov === "transcribe-cpp" || prov === "local-worker"
+                                  ? pipeCfg().asr_model || "qwen3_asr06_b"
+                                  : "whisper-large-v3-turbo",
+                        })
+                      }}
+                    >
+                      <option value="local:transcribe-cpp">Native Rust Engine (transcribe.cpp)</option>
+                      <option value="cloud-api:groq">Groq Whisper Turbo (Cloud)</option>
+                      <option value="cloud-api:openai">OpenAI gpt-4o-mini-transcribe</option>
+                      <option value="cloud-api:deepgram">Deepgram Nova-3</option>
+                    </select>
+                  </div>
+
+                  <div class="sv-list-row sv-list-row--interactive" onClick={() => setSpeechPickerOpen(true)}>
+                    <div class="sv-list-row__main">
+                      <strong>Speech model</strong>
+                      <span class="sv-muted">Compare models by language, verify integrity, or load/unload GPU VRAM</span>
+                    </div>
+                    <button
+                      type="button"
+                      class="sv-row-picker-trigger"
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setSpeechPickerOpen(true)
+                      }}
+                    >
+                      <span>{pipeCfg().asr_model || "qwen3_asr06_b"}</span>
+                      <span class="sv-chevron">›</span>
+                    </button>
+                  </div>
+
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>{props.t("live_translator")}</strong>
+                      <span class="sv-muted">Local LM Studio / Ollama or any connected cloud API</span>
+                    </div>
+                    <div class="sv-row" style={{ gap: "6px" }}>
+                      <select
+                        id="set-mt"
+                        aria-label={props.t("live_translator")}
+                        class="sv-select sv-select--mini"
+                        value={pipeCfg().translation_provider_id}
+                        onChange={(e) => {
+                          const prov = e.currentTarget.value
+                          const tier =
+                            prov === "lmstudio" || prov === "ollama" || prov === "local-gguf" ? "local" : "cloud-api"
+                          void updatePipe({
+                            translation_tier: tier,
+                            translation_provider_id: prov,
+                            translation_model:
+                              prov === "lmstudio"
+                                ? "qwen2.5-7b-instruct"
+                                : prov === "ollama"
+                                  ? "qwen2.5:7b"
+                                  : prov === "openai"
+                                    ? "gpt-5-mini"
+                                    : prov === "anthropic"
+                                      ? "claude-sonnet-4-5"
+                                      : prov === "google"
+                                        ? "gemini-2.5-flash"
+                                        : "deepseek-flash",
+                          })
+                        }}
+                      >
+                        <option value="lmstudio">LM Studio (Local)</option>
+                        <option value="ollama">Ollama (Local)</option>
+                        <option value="local-gguf">llama-server</option>
+                        <option value="openai-compatible">Custom Local</option>
+                        <option value="deepseek">DeepSeek Flash</option>
+                        <option value="openai">OpenAI GPT-5 Mini</option>
+                        <option value="google">Gemini 2.5 Flash</option>
+                        <option value="anthropic">Claude Sonnet 4.5</option>
+                        <option value="openrouter">OpenRouter</option>
+                      </select>
+                      <input
+                        id="set-mt-model"
+                        aria-label="Translation model"
+                        class="sv-input sv-input--compact sv-mono"
+                        style={{ width: "160px" }}
+                        value={pipeCfg().translation_model}
+                        onChange={(e) => void updatePipe({ translation_model: e.currentTarget.value.trim() })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Group 2: Subtitle Tone, Context & Real-Time Controls */}
+              <div class="sv-hex-section">
+                <span class="sv-hex-label">Subtitle Quality & Behavior</span>
+                <div class="sv-group-card">
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>Subtitle Tone / Prompt Preset</strong>
+                      <span class="sv-muted">Shapes phrasing style for movies, YouTube, gaming, or technical talks</span>
+                    </div>
+                    <select
+                      id="set-preset"
+                      aria-label="Subtitle Tone Preset"
+                      class="sv-select sv-select--mini"
+                      value={pipeCfg().prompt_preset || "anime"}
+                      onChange={(e) => void updatePipe({ prompt_preset: e.currentTarget.value })}
+                    >
+                      <option value="anime">Movies, TV & Anime</option>
+                      <option value="daily">Casual / YouTube</option>
+                      <option value="esports">Gaming / Esports</option>
+                      <option value="technical">Technical / Coding</option>
+                      <option value="custom">Custom System Prompt</option>
+                    </select>
+                  </div>
+
+                  <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "8px" }}>
+                    <div class="sv-row sv-space">
+                      <div>
+                        <strong>Custom Translation Instructions</strong>
+                        <p class="sv-muted">
+                          {pipeCfg().prompt_preset === "custom"
+                            ? "Replaces system prompt (use {source} and {target} placeholders)"
+                            : "Optional extra instructions appended to your chosen preset (e.g. 'Use informal Persian')"}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={() => void updatePipe({ custom_prompt: pipeCfg().custom_prompt || "" })}
+                      >
+                        Save Prompt
+                      </button>
+                    </div>
+                    <textarea
+                      class="sv-input"
+                      rows={2}
+                      placeholder="e.g. Translate naturally into colloquial Persian subtitles, keep character names in English..."
+                      value={pipeCfg().custom_prompt || ""}
+                      onInput={(e) => setPipeCfg({ ...pipeCfg(), custom_prompt: e.currentTarget.value })}
+                    />
+                  </div>
+
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>Dialogue Context Memory ({pipeCfg().context_turns ?? 3} turns)</strong>
+                      <span class="sv-muted">Keeps recent translated lines for accurate pronouns & continuity</span>
+                    </div>
+                    <input
+                      id="set-ctx"
+                      type="range"
+                      min={0}
+                      max={6}
+                      step={1}
+                      style={{ width: "130px" }}
+                      value={pipeCfg().context_turns ?? 3}
+                      onInput={(e) => void updatePipe({ context_turns: Number(e.currentTarget.value) })}
+                    />
+                  </div>
+
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>SSE Token-by-Token Streaming</strong>
+                      <span class="sv-muted">Shows translated words live as they generate</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={pipeCfg().streaming !== false}
+                      class={`${glassClass("gray", { button: true })} g-switch`}
+                      onClick={() => void updatePipe({ streaming: !(pipeCfg().streaming !== false) })}
+                    >
+                      <span class="g-switch__thumb" />
+                    </button>
+                  </div>
+
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>LocalAgreement-2</strong>
+                      <span class="sv-muted">Stabilizes partial captions to eliminate subtitle flicker</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={localAgreement()}
+                      class={`${glassClass("gray", { button: true })} g-switch`}
+                      onClick={() => {
+                        const next = !localAgreement()
+                        setLocalAgreement(next)
+                        localStorage.setItem("seavoice_la2", String(next))
+                      }}
+                    >
+                      <span class="g-switch__thumb" />
+                    </button>
+                  </div>
+
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>Adaptive VAD (Auto 3–8s)</strong>
+                      <span class="sv-muted">Progressive silence + valley split for snappy subtitle timing</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={vadMode() === "auto"}
+                      class={`${glassClass("gray", { button: true })} g-switch g-switch--blue`}
+                      onClick={() => {
+                        const next = vadMode() === "auto" ? "fixed" : "auto"
+                        setVadMode(next)
+                        localStorage.setItem("seavoice_vad_mode", next)
+                      }}
+                    >
+                      <span class="g-switch__thumb" />
+                    </button>
+                  </div>
+
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>Privacy Mode (RAM Only)</strong>
+                      <span class="sv-muted">Never writes spoken transcripts to disk SQLite history</span>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={Boolean(pipeCfg().privacy_mode)}
+                      class={`${glassClass("gray", { button: true })} g-switch g-switch--amber`}
+                      onClick={() => void updatePipe({ privacy_mode: !pipeCfg().privacy_mode })}
+                    >
+                      <span class="g-switch__thumb" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Group 3: Benchmark & Vocabulary */}
+              <div class="sv-hex-section">
+                <span class="sv-hex-label">Benchmark & Custom Vocabulary</span>
+                <div class="sv-group-card">
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>Translation Latency Benchmark</strong>
+                      <span class="sv-muted">Tests 3 multilingual sentences (ZH / JA / EN) against your active translator</span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={benchBusy()}
+                      class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
+                      onClick={async () => {
+                        setBenchBusy(true)
+                        try {
+                          const r = await daemon.translateBenchmark(pipeCfg().target_language)
+                          if (r.ok && r.data) {
+                            setBenchReport(r.data)
+                            props.onToast(`Benchmark: ${r.data.passed}/${r.data.total} passed · avg ${r.data.avg_ms}ms`)
+                          }
+                        } finally {
+                          setBenchBusy(false)
+                        }
+                      }}
+                    >
+                      {benchBusy() ? "Benchmarking..." : "Run Benchmark"}
+                    </button>
+                  </div>
+
+                  <Show when={benchReport()}>
+                    {(rep) => (
+                      <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch" }}>
+                        <div class="sv-muted sv-mono">
+                          {rep().provider_id} · {rep().model} → {rep().target_lang.toUpperCase()} · Avg: {rep().avg_ms}ms ({rep().passed}/{rep().total})
+                        </div>
+                        <div class="sv-diag-list" style={{ "max-height": "150px" }}>
+                          <For each={rep().results}>
+                            {(row) => (
+                              <div class={`sv-diag-item ${row.ok ? "" : "is-error"}`}>
+                                <div class="sv-row sv-space">
+                                  <span class="sv-mono" style={{ "font-size": "11px" }}>
+                                    [{row.source.toUpperCase()}] {row.original}
+                                  </span>
+                                  <span class="sv-mono" style={{ "font-size": "11px" }}>
+                                    {row.ms}ms
+                                  </span>
+                                </div>
+                                <div class="sv-bidi" dir="auto" style={{ "font-size": "12px", "font-weight": "600" }}>
+                                  {row.ok ? row.translation : row.error}
+                                </div>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </div>
+                    )}
+                  </Show>
+
+                  <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "8px" }}>
+                    <div class="sv-row sv-space">
+                      <strong>{props.t("dictate_vocab_title")}</strong>
+                      <button
+                        type="button"
+                        class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={() => void updatePipe({ vocabulary: pipeCfg().vocabulary })}
+                      >
+                        {props.t("dictate_save_vocab")}
+                      </button>
+                    </div>
+                    <textarea
+                      class="sv-input"
+                      rows={2}
+                      value={pipeCfg().vocabulary}
+                      onInput={(e) => setPipeCfg({ ...pipeCfg(), vocabulary: e.currentTarget.value })}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <Show when={speechPickerOpen()}>
+                <SpeechModelPickerModal
+                  open={speechPickerOpen()}
+                  initialLang={pipeCfg().asr_language || "auto"}
+                  loadedModels={workerStat()?.health?.loaded_models ?? []}
+                  activeModelId={pipeCfg().asr_model || "qwen3_asr06_b"}
+                  onClose={() => setSpeechPickerOpen(false)}
+                  onChanged={() => void loadAll()}
+                  onToast={props.onToast}
+                />
+              </Show>
+            </Show>
+
+            {/* TAB 5: SYSTEM & INTEGRATIONS (AUTOSTART, OBS/QR, ANKI, MCP) */}
+            <Show when={tab() === "system"}>
+              <div class="sv-settings-row">
+                <div>
+                  <strong>{props.t("live_autostart")}</strong>
+                  <p class="sv-muted">{props.t("sys_autostart_desc")}</p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={autostart()}
+                  class={`${glassClass("gray", { button: true })} g-switch`}
+                  onClick={async () => {
+                    const next = !autostart()
+                    const r = await daemon.autostartSet(next)
+                    if (r.ok) {
+                      setAutostart(Boolean(r.data?.enabled))
+                      props.onToast(`Windows Autostart: ${next ? "Enabled" : "Disabled"}`)
+                    }
+                  }}
+                >
+                  <span class="g-switch__thumb" />
+                </button>
+              </div>
+
+              {/* Global Movie Subtitle Hotkeys Cheat-Sheet */}
+              <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
+                <div class="sv-row sv-space">
+                  <strong>Global Movie Subtitle Hotkeys (Works in Fullscreen)</strong>
+                  <span class={`${glassClass("mint", { still: true })} sv-badge`}>Win32 Native</span>
+                </div>
+                <div class="sv-hotkey-grid">
+                  <div class="sv-hotkey-row">
+                    <span>Pause / Resume Live Listening</span>
+                    <kbd class="sv-kbd">Ctrl + Alt + P</kbd>
+                  </div>
+                  <div class="sv-hotkey-row">
+                    <span>Lock / Unlock Overlay Click-Through</span>
+                    <kbd class="sv-kbd">Ctrl + Alt + L</kbd>
+                  </div>
+                  <div class="sv-hotkey-row">
+                    <span>Show / Hide Movie Glass Overlay</span>
+                    <kbd class="sv-kbd">Ctrl + Alt + H</kbd>
+                  </div>
+                  <div class="sv-hotkey-row">
+                    <span>Switch Cinema Bar ↔ Glass Stream</span>
+                    <kbd class="sv-kbd">Ctrl + Alt + M</kbd>
+                  </div>
+                  <div class="sv-hotkey-row">
+                    <span>Clear Live Subtitles</span>
+                    <kbd class="sv-kbd">Ctrl + Alt + C</kbd>
+                  </div>
+                </div>
+              </div>
+
+              {/* Combined Process Memory & GPU Worker Health */}
+              <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
+                <div class="sv-row sv-space">
+                  <div>
+                    <strong>Memory Monitor & GPU Worker Maintenance</strong>
+                    <p class="sv-muted sv-mono">
+                      <Show when={memSnap()} fallback="Querying memory...">
+                        {(m) => (
+                          <>
+                            App RAM: {Math.round(m().daemon_rss_mb)} MB · Worker RAM: {Math.round(m().worker_rss_mb)} MB · Combined: {Math.round(m().combined_rss_mb)} MB
+                            {m().vram_total_mb > 0
+                              ? ` · VRAM: ${(m().vram_used_mb / 1024).toFixed(1)}/${(m().vram_total_mb / 1024).toFixed(1)} GB`
+                              : ""}
+                          </>
+                        )}
+                      </Show>
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={workerBusy()}
+                    class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
+                    onClick={async () => {
+                      setWorkerBusy(true)
+                      try {
+                        const r = await daemon.workerRestart()
+                        const mem = await daemon.systemMemory()
+                        if (mem?.ok) setMemSnap(mem)
+                        props.onToast(r.ok && r.data?.ok ? "GPU Worker restarted cleanly" : (r.data?.error ?? "Restart failed"))
+                      } finally {
+                        setWorkerBusy(false)
+                      }
+                    }}
+                  >
+                    {workerBusy() ? "Restarting..." : "Restart Worker"}
+                  </button>
+                </div>
+              </div>
+
+              <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
+                <div class="sv-row sv-space">
+                  <strong>{props.t("obs_title")}</strong>
+                  <span class={`${glassClass("green", { still: true })} sv-badge`}>SSE Live</span>
+                </div>
+                <div class="sv-row">
+                  <input class="sv-input sv-mono" style={{ flex: "1" }} readOnly value={qrUrl()} />
+                  <button
+                    type="button"
+                    class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                    onClick={() => void copyText(qrUrl(), "OBS URL")}
+                  >
+                    {props.t("live_copy_obs")}
+                  </button>
+                  <button
+                    type="button"
+                    class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
+                    onClick={() => void pushPreviewCue()}
+                  >
+                    {props.t("live_push_test")}
+                  </button>
+                </div>
+                <Show when={qrSvg()}>
+                  <div class="sv-row" style={{ "justify-content": "center", padding: "6px 0" }} innerHTML={qrSvg()} />
+                </Show>
+              </div>
+
+              <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
+                <div class="sv-row sv-space">
+                  <strong>{props.t("sys_anki_title")}</strong>
+                  <button
+                    type="button"
+                    class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
+                    onClick={async () => {
+                      const r = await daemon.ankiTest()
+                      const msg = r.ok && r.data?.ok ? `Connected (v${r.data.version ?? 6})` : (r.data?.error ?? "Unreachable")
+                      setAnkiStatus(msg)
+                      props.onToast(`AnkiConnect: ${msg}`)
+                    }}
+                  >
+                    {props.t("sys_anki_test")}
+                  </button>
+                </div>
+                <Show when={ankiStatus()}>
+                  <p class="sv-muted sv-mono">{ankiStatus()}</p>
+                </Show>
+              </div>
+
+              {/* Live Diagnostics & Error Log Viewer */}
+              <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
+                <div class="sv-row sv-space">
+                  <div class="sv-row" style={{ gap: "8px" }}>
+                    <strong>Diagnostics & Error Log</strong>
+                    <Show when={diagErrorCount() > 0}>
+                      <span class={`${glassClass("coral", { still: true })} sv-badge`}>
+                        {diagErrorCount()} error(s)
+                      </span>
+                    </Show>
+                  </div>
+                  <div class="sv-row" style={{ gap: "6px" }}>
+                    <button
+                      type="button"
+                      class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                      onClick={() => void refreshLogs()}
+                    >
+                      Refresh
+                    </button>
+                    <button
+                      type="button"
+                      class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                      onClick={() =>
+                        void copyText(
+                          diagEvents()
+                            .map((e) => `[${e.level.toUpperCase()}][${e.source}] ${e.message}${e.detail ? ` — ${e.detail}` : ""}`)
+                            .join("\n"),
+                          "Diagnostic logs",
+                        )
+                      }
+                    >
+                      Copy Logs
+                    </button>
+                    <button
+                      type="button"
+                      class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                      onClick={async () => {
+                        await daemon.diagnosticsClear()
+                        setDiagEvents([])
+                        setDiagErrorCount(0)
+                      }}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+
+                <div class="sv-diag-list sv-selectable">
+                  <For
+                    each={diagEvents()}
+                    fallback={<p class="sv-muted">No errors or events logged yet — everything is clean.</p>}
+                  >
+                    {(ev) => (
+                      <div class={`sv-diag-item is-${ev.level}`}>
+                        <div class="sv-row sv-space">
+                          <strong style={{ "font-size": "12px" }}>
+                            [{ev.source.toUpperCase()}] {ev.message}
+                          </strong>
+                          <span class="sv-muted sv-mono" style={{ "font-size": "10.5px" }}>
+                            {new Date(ev.ts * 1000).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        <Show when={ev.detail}>
+                          <div class="sv-muted sv-mono" style={{ "font-size": "11px", "word-break": "break-word" }}>
+                            {ev.detail}
+                          </div>
+                        </Show>
+                        <Show when={ev.fix_hint}>
+                          <div class="sv-diag-fix">Fix: {ev.fix_hint}</div>
+                        </Show>
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </div>
+            </Show>
+          </div>
+        </div>
+      </div>
+    </div>
+    </Portal>
+  )
+}

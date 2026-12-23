@@ -12,6 +12,7 @@ engine-core.workspace = true
 engine-local-models.workspace = true
 engine-native-win.workspace = true
 engine-storage.workspace = true
+engine-transcribe.workspace = true
 futures-util.workspace = true
 parking_lot.workspace = true
 qrcode.workspace = true

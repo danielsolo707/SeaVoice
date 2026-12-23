@@ -1,0 +1,903 @@
+import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { glassClass } from "@seavoice/sea-glass-kit"
+import {
+  DAEMON_BASE,
+  daemon,
+  type DiscoveredLocalModel,
+  type DiscoveredLocalProvider,
+  type DownloadProgress,
+  type HardwareInfo,
+  type MemorySnapshot,
+  type PipelineConfig,
+  type SystemPrereqs,
+  type VerifiedAsrModel,
+  type WorkerStatus,
+} from "../lib/daemon.js"
+import { SpeechModelPickerModal } from "./SpeechModelPickerModal.js"
+
+interface Props {
+  t: (k: string) => string
+  onToast: (msg: string) => void
+  onStateChange?: (state: {
+    online: boolean
+    starting: boolean
+    providerId: string
+    model: string
+    gpuReady: boolean
+    config?: PipelineConfig
+  }) => void
+  autoBootstrap?: boolean
+}
+
+function formatBytes(bytes?: number | null): string {
+  if (!bytes || bytes <= 0) return ""
+  const gb = bytes / (1024 * 1024 * 1024)
+  if (gb >= 1) return `${gb.toFixed(1)} GB`
+  return `${Math.round(bytes / (1024 * 1024))} MB`
+}
+
+export function LocalProvidersPanel(props: Props) {
+  const [providers, setProviders] = createSignal<DiscoveredLocalProvider[]>([])
+  const [pipeCfg, setPipeCfg] = createSignal<PipelineConfig | null>(null)
+  const [workerStat, setWorkerStat] = createSignal<WorkerStatus | null>(null)
+  const [hw, setHw] = createSignal<HardwareInfo | null>(null)
+  const [verifiedAsr, setVerifiedAsr] = createSignal<VerifiedAsrModel[]>([])
+  const [memSnap, setMemSnap] = createSignal<MemorySnapshot | null>(null)
+  const [prereqs, setPrereqs] = createSignal<SystemPrereqs | null>(null)
+  const [vulkanProg, setVulkanProg] = createSignal<DownloadProgress | null>(null)
+  const [pickerOpen, setPickerOpen] = createSignal(false)
+  const [pickerView, setPickerView] = createSignal<"compare" | "all">("compare")
+  const [scanning, setScanning] = createSignal(false)
+  const [bootstrapping, setBootstrapping] = createSignal(false)
+  const [busyKey, setBusyKey] = createSignal<string | null>(null)
+  const [testingId, setTestingId] = createSignal<string | null>(null)
+  const [testResult, setTestResult] = createSignal<string>("")
+  const [inlineError, setInlineError] = createSignal<{ title: string; detail: string } | null>(null)
+  const [showOtherServers, setShowOtherServers] = createSignal(false)
+  const [customUrl, setCustomUrl] = createSignal("")
+
+  const emitStatus = (
+    provs: DiscoveredLocalProvider[],
+    cfg: PipelineConfig | null,
+    wStat: WorkerStatus | null,
+    isBooting: boolean,
+  ) => {
+    const pid = cfg?.translation_provider_id ?? "lmstudio"
+    const activeProv = provs.find((p) => p.id === pid)
+    props.onStateChange?.({
+      online: Boolean(activeProv?.online),
+      starting: isBooting,
+      providerId: pid,
+      model: cfg?.translation_model ?? "",
+      gpuReady: Boolean(wStat?.reachable),
+      config: cfg ?? undefined,
+    })
+  }
+
+  const refresh = async (forceDiskScan = false) => {
+    setScanning(true)
+    try {
+      const custom = customUrl().trim()
+      const [provRes, cfgRes, wRes, hwRes, verRes, memRes, preRes] = await Promise.all([
+        daemon.localProviders({
+          ...(custom
+            ? custom.includes(":1234")
+              ? { lmstudio_url: custom }
+              : { custom_url: custom }
+            : {}),
+          force: forceDiskScan,
+        }),
+        daemon.pipelineGet(),
+        daemon.workerStatus(),
+        daemon.hardware(),
+        daemon.modelsVerify(),
+        daemon.systemMemory(),
+        daemon.systemPrereqs(),
+      ])
+      const provs = provRes?.providers ?? []
+      if (provRes?.ok) {
+        setProviders(provs)
+        setBootstrapping(Boolean(provRes.bootstrap_in_progress))
+      }
+      if (cfgRes) setPipeCfg(cfgRes)
+      if (wRes) setWorkerStat(wRes)
+      if (hwRes) setHw(hwRes)
+      if (verRes?.ok) setVerifiedAsr(verRes.models)
+      if (memRes?.ok) setMemSnap(memRes)
+      if (preRes?.ok) setPrereqs(preRes)
+      emitStatus(provs, cfgRes, wRes, Boolean(provRes?.bootstrap_in_progress))
+      return { provs, cfg: cfgRes, wStat: wRes, inProgress: Boolean(provRes?.bootstrap_in_progress) }
+    } catch (e) {
+      setInlineError({
+        title: "Failed to query SeaVoice daemon",
+        detail: e instanceof Error ? e.message : String(e),
+      })
+      return null
+    } finally {
+      setScanning(false)
+    }
+  }
+
+  const runSmartBootstrap = async (silent = false) => {
+    if (bootstrapping()) return
+    setInlineError(null)
+    setBootstrapping(true)
+    emitStatus(providers(), pipeCfg(), workerStat(), true)
+    try {
+      const r = await daemon.localBootstrap({
+        start_gpu_worker: true,
+        start_lmstudio: true,
+      })
+      const refreshed = await refresh(false)
+      if (r.ok && r.data) {
+        if (r.data.warnings && r.data.warnings.length > 0) {
+          setInlineError({
+            title: "Local AI started with warnings",
+            detail: r.data.warnings.join(" | "),
+          })
+        }
+        if (!silent && !r.data.in_progress) {
+          const parts: string[] = []
+          if (r.data.gpu_worker_ready) parts.push("Native Rust Engine Ready")
+          if (r.data.lmstudio_ready) parts.push(`LM Studio (${r.data.lmstudio_model || "ready"})`)
+          props.onToast(parts.length ? `Connected: ${parts.join(" + ")}` : (r.data.warnings?.[0] ?? "Local check complete"))
+        }
+      } else {
+        setInlineError({
+          title: "Local AI bootstrap failed",
+          detail: "SeaVoice daemon on 127.0.0.1:8787 did not respond.",
+        })
+      }
+      if (refreshed) {
+        emitStatus(refreshed.provs, refreshed.cfg, refreshed.wStat, false)
+      }
+    } finally {
+      setBootstrapping(false)
+    }
+  }
+
+  onMount(async () => {
+    const init = await refresh(false)
+    const waitTimer = setInterval(() => {
+      if (bootstrapping()) {
+        void refresh(false)
+      }
+    }, 2500)
+    let es: EventSource | null = null
+    try {
+      es = new EventSource(`${DAEMON_BASE}/api/models/progress`)
+      es.onmessage = (ev) => {
+        const prog = JSON.parse(ev.data) as DownloadProgress
+        if (prog.model_id !== "vulkan-sdk") return
+        setVulkanProg(prog)
+        if (prog.stage === "installed") {
+          props.onToast(prog.message || "Vulkan SDK downloaded — click Run Installer!")
+          void refresh(false)
+        } else if (prog.stage === "error") {
+          setInlineError({
+            title: "Vulkan SDK download failed",
+            detail: prog.message || "Could not reach LunarG servers.",
+          })
+        } else if (prog.stage === "cancelled") {
+          void refresh(false)
+        }
+      }
+    } catch {
+      /* daemon optional */
+    }
+    onCleanup(() => {
+      clearInterval(waitTimer)
+      es?.close()
+    })
+
+    if (props.autoBootstrap && init && !init.inProgress) {
+      const lm = init.provs.find((p) => p.id === "lmstudio")
+      const needsGpu = !init.wStat?.reachable
+      const needsLm = lm && !lm.online && (lm.cli_available || lm.models.length > 0)
+      if (needsGpu || needsLm) {
+        void runSmartBootstrap(true)
+      }
+    }
+  })
+
+  const unloadAsrModel = async (asrModelId?: string) => {
+    setInlineError(null)
+    setBusyKey(`asr-unload:${asrModelId ?? "all"}`)
+    try {
+      const r = await daemon.asrUnload(asrModelId)
+      await refresh(false)
+      if (r.ok && r.data?.ok) {
+        props.onToast("Speech model unloaded & GPU VRAM freed")
+      } else {
+        setInlineError({
+          title: "Speech model unload failed",
+          detail: r.data?.error ?? "Worker unreachable",
+        })
+      }
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const loadAsrModel = async (asrModelId: string) => {
+    setInlineError(null)
+    setBusyKey(`asr-load:${asrModelId}`)
+    try {
+      props.onToast(`Loading ${asrModelId} into GPU VRAM...`)
+      const r = await daemon.asrLoad(asrModelId)
+      await refresh(false)
+      if (r.ok && r.data?.ok) {
+        const ms = Number((r.data.outputs as Record<string, unknown> | undefined)?.elapsed_ms ?? 0)
+        props.onToast(`${asrModelId} loaded into GPU VRAM (${ms}ms)`)
+      } else {
+        setInlineError({
+          title: `Speech model '${asrModelId}' failed to load`,
+          detail: r.data?.error ?? "ASR model load failed — inspect integrity in Speech Model Picker",
+        })
+      }
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const loadLocalLlm = async (prov: DiscoveredLocalProvider, model: DiscoveredLocalModel) => {
+    setInlineError(null)
+    setBusyKey(`llm-load:${prov.id}:${model.id}`)
+    try {
+      props.onToast(
+        prov.id === "lmstudio" && (!prov.online || !model.loaded)
+          ? `Loading ${model.display_name || model.id} into LM Studio GPU...`
+          : `Selecting ${model.display_name || model.id}...`,
+      )
+      const res = await daemon.localProviderConnect({
+        provider_id: prov.id,
+        base_url: prov.base_url,
+        model: model.id,
+        auto_load: true,
+      })
+      await refresh(false)
+      if (res.ok && res.data?.ok) {
+        if (res.data.warning) {
+          setInlineError({ title: `${prov.name} warning`, detail: res.data.warning })
+        } else {
+          props.onToast(`${prov.name} loaded → ${model.display_name || model.id}`)
+        }
+      } else {
+        setInlineError({
+          title: `Failed to load ${model.display_name || model.id}`,
+          detail: res.data?.error ?? "Could not connect to local model server",
+        })
+      }
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const unloadLocalLlm = async (prov: DiscoveredLocalProvider, modelId: string) => {
+    setInlineError(null)
+    setBusyKey(`llm-unload:${prov.id}:${modelId}`)
+    try {
+      const res = await daemon.localProviderUnload({ provider_id: prov.id, model: modelId })
+      await refresh(false)
+      if (res.ok && res.data?.ok) {
+        props.onToast(`Unloaded ${modelId} — GPU VRAM freed`)
+      } else {
+        setInlineError({
+          title: `Failed to unload ${modelId}`,
+          detail: res.data?.error ?? "Unload command failed",
+        })
+      }
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const testTranslation = async (prov: DiscoveredLocalProvider, modelId: string) => {
+    setInlineError(null)
+    setTestingId(`${prov.id}:${modelId}`)
+    const t0 = performance.now()
+    try {
+      const res = await daemon.translate({
+        provider_id: prov.id,
+        model: modelId,
+        text: "The movie is about to begin, enjoy!",
+        source_lang: "en",
+        target_lang: "fa",
+      })
+      const ms = Math.round(performance.now() - t0)
+      if (res.ok && res.data?.translation) {
+        setTestResult(`${res.data.translation} (${ms}ms)`)
+        props.onToast(`${prov.name} OK · ${ms}ms`)
+      } else {
+        setInlineError({
+          title: `Translation test failed (${prov.name})`,
+          detail: res.data?.error ?? "No response from local server",
+        })
+      }
+    } finally {
+      setTestingId(null)
+    }
+  }
+
+  const restartGpuWorker = async () => {
+    setInlineError(null)
+    setBusyKey("worker-restart")
+    try {
+      props.onToast("Restarting GPU Worker to reclaim native RAM & VRAM...")
+      const r = await daemon.workerRestart()
+      await refresh(false)
+      if (r.ok && r.data?.ok) {
+        props.onToast("GPU Worker restarted cleanly")
+      } else {
+        setInlineError({
+          title: "GPU Worker restart failed",
+          detail: r.data?.error ?? "Could not restart worker",
+        })
+      }
+    } finally {
+      setBusyKey(null)
+    }
+  }
+
+  const openPicker = (view: "compare" | "all") => {
+    setPickerView(view)
+    setPickerOpen(true)
+  }
+
+  const lmProvider = () => providers().find((p) => p.id === "lmstudio")
+  const otherProviders = () => providers().filter((p) => p.id !== "lmstudio")
+  const onlineOtherProviders = () => otherProviders().filter((p) => p.online || p.models.length > 0)
+
+  const activeAsrId = () => pipeCfg()?.asr_model || "qwen3_asr06_b"
+  const activeAsrMeta = createMemo(() => verifiedAsr().find((v) => v.id === activeAsrId()))
+  const incompleteModels = createMemo(() => verifiedAsr().filter((v) => v.status === "incomplete"))
+  const verifiedCount = createMemo(() => verifiedAsr().filter((v) => v.status === "verified").length)
+
+  const gpuReady = () => Boolean(workerStat()?.reachable)
+  const vadLoaded = () => Boolean(workerStat()?.health?.vad_loaded || workerStat()?.vad_loaded)
+  const lmReady = () => Boolean(lmProvider()?.online)
+  const loadedAsrList = () => workerStat()?.health?.loaded_models ?? []
+  const activeAsrLoaded = () => loadedAsrList().some((x) => x.includes(activeAsrId()))
+
+  const vramTotalGb = () => {
+    const mb = memSnap()?.vram_total_mb || workerStat()?.health?.vram_total_mb || hw()?.vram_total_mb || 0
+    return mb > 0 ? mb / 1024 : 0
+  }
+  const vramFreeGb = () => {
+    const mb = memSnap()?.vram_free_mb || workerStat()?.health?.vram_free_mb || hw()?.vram_free_mb || 0
+    return mb > 0 ? mb / 1024 : 0
+  }
+  const vramUsedGb = () => Math.max(0, vramTotalGb() - vramFreeGb())
+  const vramPct = () => (vramTotalGb() > 0 ? Math.min(100, Math.round((vramUsedGb() / vramTotalGb()) * 100)) : 0)
+
+  return (
+    <div class="sv-hex-stack">
+      {/* Structured Error Banner */}
+      <Show when={inlineError()}>
+        {(err) => (
+          <div class={`${glassClass("coral", { still: true })} sv-inline-error`} role="alert">
+            <div class="sv-inline-error__body">
+              <strong>{err().title}</strong>
+              <p class="sv-muted sv-mono" style={{ margin: "3px 0 0", "word-break": "break-word" }}>
+                {err().detail}
+              </p>
+            </div>
+            <button
+              type="button"
+              class="sv-banner-close"
+              aria-label="Dismiss error"
+              onClick={() => setInlineError(null)}
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                <path d="M18 6 6 18M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+        )}
+      </Show>
+
+      {/* 1. UNIFIED LOCAL ENGINE STATUS & MEMORY CARD */}
+      <div class="sv-hex-section">
+        <span class="sv-hex-label">Status & Hardware</span>
+        <div class="sv-group-card">
+          <div class="sv-list-row">
+            <div class="sv-list-row__main">
+              <div class="sv-row" style={{ gap: "8px" }}>
+                <span
+                  class={`sv-status-dot ${
+                    bootstrapping()
+                      ? "is-booting"
+                      : gpuReady() && lmReady()
+                        ? "is-live"
+                        : gpuReady() || lmReady()
+                          ? "is-ready"
+                          : ""
+                  }`}
+                />
+                <strong>
+                  {bootstrapping()
+                    ? "Starting Local GPU & LM Studio..."
+                    : gpuReady() && lmReady()
+                      ? "Local AI Ready"
+                      : gpuReady() || lmReady()
+                        ? "Partially Connected"
+                        : "Local AI Idle"}
+                </strong>
+              </div>
+              <span class="sv-muted">
+                Native Rust · transcribe.cpp
+                {workerStat()?.health?.backend ? ` (${workerStat()?.health?.backend.toUpperCase()})` : ""}
+                {vadLoaded() ? " · Silero VAD v6.2" : ""}
+                {lmReady() ? " · LM Studio Online" : " · LM Studio Standby"}
+              </span>
+            </div>
+            <div class="sv-list-row__action">
+              <button
+                type="button"
+                disabled={scanning()}
+                class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => void refresh(true)}
+              >
+                {scanning() ? "Refreshing..." : props.t("local_rescan")}
+              </button>
+              <button
+                type="button"
+                disabled={bootstrapping()}
+                class={`${glassClass(gpuReady() && lmReady() ? "green" : "mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => void runSmartBootstrap(false)}
+              >
+                {bootstrapping() ? "Starting..." : gpuReady() && lmReady() ? "Ready ✓" : "Auto-Connect"}
+              </button>
+            </div>
+          </div>
+
+          <Show when={vramTotalGb() > 0 || (memSnap()?.combined_rss_mb ?? 0) > 0}>
+            <div class="sv-list-row" style={{ "padding-top": "9px", "padding-bottom": "11px" }}>
+              <div class="sv-list-row__main" style={{ gap: "6px" }}>
+                <div class="sv-row sv-space">
+                  <span class="sv-muted sv-mono" style={{ "font-size": "11.5px" }}>
+                    VRAM {vramUsedGb().toFixed(1)} / {vramTotalGb().toFixed(1)} GB ({vramPct()}%)
+                    <Show when={memSnap()}>
+                      {(m) => <> · RAM {Math.round(m().combined_rss_mb)} MB</>}
+                    </Show>
+                  </span>
+                  <button
+                    type="button"
+                    disabled={Boolean(busyKey())}
+                    class="sv-link-btn"
+                    onClick={() => void restartGpuWorker()}
+                  >
+                    {busyKey() === "worker-restart" ? "Reloading..." : "Reload Engine"}
+                  </button>
+                </div>
+                <Show when={vramTotalGb() > 0}>
+                  <div class="sv-meter sv-meter--slim">
+                    <div class="sv-meter__fill" style={{ width: `${vramPct()}%` }} />
+                  </div>
+                </Show>
+              </div>
+            </div>
+          </Show>
+
+          <Show when={prereqs()?.warning_message}>
+            {(warnMsg) => (
+              <div
+                class="sv-list-row sv-list-row--warn"
+                style={{ "flex-direction": "column", "align-items": "stretch", gap: "10px" }}
+              >
+                <div class="sv-list-row__main" style={{ gap: "5px", flex: "1 1 auto" }}>
+                  <div class="sv-row" style={{ gap: "7px" }}>
+                    <span class="sv-mini-tag is-amber">GPU Prerequisite Missing</span>
+                    <strong style={{ "font-size": "13px" }}>
+                      {prereqs()?.vulkan_sdk_installed
+                        ? "Rebuild Needed for Vulkan GPU"
+                        : "Vulkan SDK Not Installed"}
+                    </strong>
+                  </div>
+                  <span class="sv-muted" style={{ "font-size": "12px" }}>
+                    {warnMsg()}
+                  </span>
+                  <Show
+                    when={
+                      vulkanProg()?.stage === "downloading" || vulkanProg()?.stage === "verifying"
+                    }
+                  >
+                    <div class="sv-dl-inline" style={{ "max-width": "380px" }}>
+                      <div class="sv-dl-inline__meta">
+                        <span class="sv-mono">{Math.round(vulkanProg()!.percent)}%</span>
+                        <span class="sv-muted sv-mono">{vulkanProg()!.message}</span>
+                      </div>
+                      <div class="sv-meter sv-meter--slim">
+                        <div
+                          class="sv-meter__fill"
+                          style={{ width: `${Math.max(4, vulkanProg()!.percent)}%` }}
+                        />
+                      </div>
+                    </div>
+                  </Show>
+                </div>
+
+                <div class="sv-list-row__action" style={{ "flex-wrap": "wrap" }}>
+                  <Show
+                    when={
+                      vulkanProg()?.stage === "downloading" || vulkanProg()?.stage === "verifying"
+                    }
+                    fallback={
+                      <>
+                        <Show when={prereqs()?.installer_downloaded && !prereqs()?.vulkan_sdk_installed}>
+                          <button
+                            type="button"
+                            class={`${glassClass("green", { button: true, ripple: true })} g-btn g-btn--sm`}
+                            onClick={async () => {
+                              const r = await daemon.installVulkan("launch")
+                              if (r.ok && r.data?.ok) {
+                                props.onToast("Launched Vulkan SDK installer (approve UAC prompt)")
+                              } else {
+                                setInlineError({
+                                  title: "Failed to launch installer",
+                                  detail: r.data?.error ?? "Unknown error",
+                                })
+                              }
+                            }}
+                          >
+                            Run Installer
+                          </button>
+                        </Show>
+                        <Show when={!prereqs()?.vulkan_sdk_installed}>
+                          <button
+                            type="button"
+                            class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
+                            onClick={async () => {
+                              setInlineError(null)
+                              const r = await daemon.installVulkan("download")
+                              if (r.ok) {
+                                props.onToast("Downloading official LunarG Vulkan SDK...")
+                              }
+                            }}
+                          >
+                            {prereqs()?.installer_downloaded
+                              ? "Re-download SDK"
+                              : prereqs()?.partial_bytes
+                                ? "Resume Vulkan SDK"
+                                : "Download Vulkan SDK"}
+                          </button>
+                        </Show>
+                        <Show when={prereqs()?.winget_available && !prereqs()?.vulkan_sdk_installed}>
+                          <button
+                            type="button"
+                            class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                            onClick={async () => {
+                              await daemon.installVulkan("winget")
+                              props.onToast("Opened winget Vulkan SDK installer terminal")
+                            }}
+                          >
+                            winget
+                          </button>
+                        </Show>
+                        <button
+                          type="button"
+                          class="sv-link-btn"
+                          onClick={() => void daemon.installVulkan("open_url")}
+                        >
+                          Official Page
+                        </button>
+                      </>
+                    }
+                  >
+                    <button
+                      type="button"
+                      class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                      onClick={async () => {
+                        await daemon.modelCancel("vulkan-sdk")
+                        setVulkanProg(null)
+                        props.onToast("Paused Vulkan SDK download")
+                        void refresh(false)
+                      }}
+                    >
+                      Cancel
+                    </button>
+                  </Show>
+                </div>
+              </div>
+            )}
+          </Show>
+
+        </div>
+      </div>
+
+      {/* 2. UNIFIED HEX-STYLE SPEECH MODEL ROW (SINGLE CLEAN ENTRY POINT TO COMPARISON & INTEGRITY PICKER) */}
+      <div class="sv-hex-section">
+        <div class="sv-hex-section__head">
+          <span class="sv-hex-label">Speech Recognition (Audio → Text)</span>
+          <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
+            {verifiedCount()} verified on disk
+          </span>
+        </div>
+
+        <div class="sv-group-card">
+          <div class="sv-list-row sv-list-row--interactive" onClick={() => openPicker("compare")}>
+            <div class="sv-list-row__main">
+              <div class="sv-row" style={{ gap: "8px" }}>
+                <strong>Speech model</strong>
+                <Show when={activeAsrLoaded()}>
+                  <span class="sv-mini-tag is-green">● In VRAM</span>
+                </Show>
+                <Show when={!activeAsrLoaded() && activeAsrMeta()?.status === "verified"}>
+                  <span class="sv-mini-tag is-green">✓ Verified</span>
+                </Show>
+                <Show when={activeAsrMeta()?.status === "incomplete"}>
+                  <span class="sv-mini-tag is-coral">⚠ Incomplete</span>
+                </Show>
+              </div>
+              <span class="sv-muted">
+                {activeAsrMeta()?.description || "Choose, compare by language, verify integrity, or download speech models"}
+              </span>
+            </div>
+
+            <div
+              class="sv-list-row__action"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <Show
+                when={activeAsrLoaded()}
+                fallback={
+                  <Show when={activeAsrMeta()?.status === "verified"}>
+                    <button
+                      type="button"
+                      disabled={Boolean(busyKey())}
+                      class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                      onClick={() => void loadAsrModel(activeAsrId())}
+                    >
+                      {busyKey() === `asr-load:${activeAsrId()}` ? "Loading..." : "Load"}
+                    </button>
+                  </Show>
+                }
+              >
+                <button
+                  type="button"
+                  disabled={Boolean(busyKey())}
+                  class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                  onClick={() => void unloadAsrModel(activeAsrId())}
+                >
+                  {busyKey() === `asr-unload:${activeAsrId()}` ? "..." : "Unload"}
+                </button>
+              </Show>
+
+              <button
+                type="button"
+                class="sv-row-picker-trigger"
+                onClick={() => openPicker("compare")}
+              >
+                <span>{activeAsrMeta()?.name || activeAsrId()}</span>
+                <span class="sv-chevron">›</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Automatic Integrity Alert Row — only shown when a broken/partial download exists on disk! */}
+          <Show when={incompleteModels().length > 0}>
+            <div class="sv-list-row sv-list-row--warn">
+              <div class="sv-list-row__main">
+                <span class="sv-diag-warn-text">
+                  ⚠ {incompleteModels().length} incomplete model download detected (
+                  {incompleteModels()
+                    .map((m) => `${m.name} · ${formatBytes(m.size_bytes_on_disk)}`)
+                    .join(", ")}
+                  )
+                </span>
+              </div>
+              <button
+                type="button"
+                class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => openPicker("all")}
+              >
+                Inspect & Repair ›
+              </button>
+            </div>
+          </Show>
+        </div>
+      </div>
+
+      {/* 3. TRANSLATION MODELS FOUND ON THIS COMPUTER (LM STUDIO) */}
+      <div class="sv-hex-section">
+        <div class="sv-hex-section__head">
+          <span class="sv-hex-label">Translation Model · Local (LM Studio)</span>
+          <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
+            {lmReady()
+              ? `Online · ${lmProvider()?.latency_ms ?? 1}ms · Idle TTL 15m`
+              : lmProvider()?.cli_available
+                ? "Headless lms ready"
+                : "Port 1234"}
+          </span>
+        </div>
+
+        <div class="sv-group-card">
+          <Show
+            when={(lmProvider()?.models.length ?? 0) > 0}
+            fallback={
+              <div class="sv-list-row">
+                <div class="sv-list-row__main">
+                  <strong>No LM Studio models found</strong>
+                  <span class="sv-muted">
+                    Download a GGUF model (such as Qwen2.5 7B Instruct) in LM Studio, then click Rescan.
+                  </span>
+                </div>
+              </div>
+            }
+          >
+            <For each={lmProvider()?.models ?? []}>
+              {(m) => {
+                const prov = () => lmProvider()!
+                const isLoaded = () => prov().online && m.loaded === true
+                const isSelected = () =>
+                  pipeCfg()?.translation_provider_id === "lmstudio" && pipeCfg()?.translation_model === m.id
+                const isLiveInUse = () => isSelected() && isLoaded()
+                const isLoading = () => busyKey() === `llm-load:lmstudio:${m.id}`
+                const isUnloading = () => busyKey() === `llm-unload:lmstudio:${m.id}`
+                const isTesting = () => testingId() === `lmstudio:${m.id}`
+                const metaParts = [m.quantization, m.params, formatBytes(m.size_bytes)].filter(Boolean)
+
+                return (
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <div class="sv-row" style={{ gap: "7px" }}>
+                        <strong>{m.display_name || m.id}</strong>
+                        <Show when={isLoaded()}>
+                          <span class="sv-mini-tag is-green">● In VRAM</span>
+                        </Show>
+                      </div>
+                      <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
+                        {m.id}
+                        {metaParts.length > 0 ? ` · ${metaParts.join(" · ")}` : ""}
+                      </span>
+                    </div>
+                    <div class="sv-list-row__action">
+                      <Show when={isLoaded()}>
+                        <button
+                          type="button"
+                          disabled={isTesting()}
+                          class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={() => void testTranslation(prov(), m.id)}
+                        >
+                          {isTesting() ? "Testing..." : props.t("local_test")}
+                        </button>
+                      </Show>
+                      <Show
+                        when={isLiveInUse()}
+                        fallback={
+                          <button
+                            type="button"
+                            disabled={Boolean(busyKey())}
+                            class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                            onClick={() => void loadLocalLlm(prov(), m)}
+                          >
+                            {isLoading() ? "Loading..." : isLoaded() ? "Use" : "Load & Use"}
+                          </button>
+                        }
+                      >
+                        <span class="sv-in-use">
+                          <span class="sv-status-dot is-live" />
+                          In use
+                        </span>
+                      </Show>
+                      <Show when={isLoaded()}>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyKey())}
+                          class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={() => void unloadLocalLlm(prov(), m.id)}
+                        >
+                          {isUnloading() ? "..." : "Unload"}
+                        </button>
+                      </Show>
+                    </div>
+                  </div>
+                )
+              }}
+            </For>
+          </Show>
+        </div>
+
+        <Show when={testResult()}>
+          <div class="sv-test-out sv-bidi" dir="auto">
+            {testResult()}
+          </div>
+        </Show>
+      </div>
+
+      {/* 4. OTHER LOCAL SERVERS (COLLAPSED BY DEFAULT UNLESS ONLINE) */}
+      <div class="sv-hex-section">
+        <div class="sv-hex-section__head">
+          <span class="sv-hex-label">Other Local Servers (Ollama · llama-server · Custom)</span>
+          <button
+            type="button"
+            class="sv-link-btn"
+            onClick={() => setShowOtherServers((v) => !v)}
+          >
+            {showOtherServers()
+              ? "Hide"
+              : onlineOtherProviders().length > 0
+                ? `${onlineOtherProviders().length} online`
+                : "Configure URL"}
+          </button>
+        </div>
+
+        <Show when={showOtherServers() || onlineOtherProviders().length > 0}>
+          <div class="sv-group-card">
+            <For each={showOtherServers() ? otherProviders() : onlineOtherProviders()}>
+              {(prov) => (
+                <div class="sv-list-row">
+                  <div class="sv-list-row__main">
+                    <div class="sv-row" style={{ gap: "7px" }}>
+                      <span class={`sv-status-dot ${prov.online ? "is-live" : ""}`} />
+                      <strong>{prov.name}</strong>
+                      <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
+                        {prov.base_url}
+                      </span>
+                    </div>
+                    <Show when={prov.models.length > 0} fallback={<span class="sv-muted">{prov.hint}</span>}>
+                      <div class="sv-model-chips" style={{ "margin-top": "4px" }}>
+                        <For each={prov.models}>
+                          {(m) => (
+                            <button
+                              type="button"
+                              class={`sv-model-chip ${glassClass(
+                                pipeCfg()?.translation_provider_id === prov.id && pipeCfg()?.translation_model === m.id
+                                  ? "mint"
+                                  : "white",
+                                { button: true, ripple: true },
+                              )}`}
+                              onClick={() => void loadLocalLlm(prov, m)}
+                            >
+                              <span class="sv-mono">{m.id}</span>
+                            </button>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                  <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
+                    {prov.online ? `${prov.latency_ms ?? 1}ms` : "Offline"}
+                  </span>
+                </div>
+              )}
+            </For>
+
+            <Show when={showOtherServers()}>
+              <div class="sv-list-row">
+                <input
+                  class="sv-input sv-mono"
+                  style={{ flex: "1", "min-height": "34px", padding: "5px 10px" }}
+                  placeholder="Custom endpoint (e.g. http://127.0.0.1:1234/v1)"
+                  value={customUrl()}
+                  onInput={(e) => setCustomUrl(e.currentTarget.value)}
+                />
+                <button
+                  type="button"
+                  class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
+                  onClick={() => void refresh(true)}
+                >
+                  Scan
+                </button>
+              </div>
+            </Show>
+          </div>
+        </Show>
+      </div>
+
+      {/* Unified Hex-style Speech Model Comparison & Integrity Modal */}
+      <Show when={pickerOpen()}>
+        <SpeechModelPickerModal
+          open={pickerOpen()}
+          initialView={pickerView()}
+          initialLang={pipeCfg()?.asr_language || "auto"}
+          loadedModels={loadedAsrList()}
+          activeModelId={activeAsrId()}
+          onClose={() => setPickerOpen(false)}
+          onChanged={() => void refresh(false)}
+          onToast={props.onToast}
+        />
+      </Show>
+    </div>
+  )
+}

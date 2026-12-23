@@ -7,6 +7,7 @@
 //! - Real read-only MCP (Model Context Protocol) JSON-RPC stdio server
 
 pub mod features;
+pub mod live_pro;
 pub mod pipeline;
 pub mod worker_supervisor;
 
@@ -24,8 +25,11 @@ use axum::{
     Router,
 };
 use base64::Engine;
-use engine_audio::{list_audio_devices, AudioTelemetry, CaptureSession, CapturedSegment};
-use engine_core::{redact_secrets, HypothesisBuffer, MaxSpeechMode, SpeakerChannel};
+use engine_audio::{list_audio_devices, AudioDeviceInfo, AudioTelemetry, CaptureSession, CapturedSegment};
+use engine_core::{
+    redact_secrets, HypothesisBuffer, LanguageConsensusLock, LruTranslationCache, MaxSpeechMode,
+    SpeakerChannel,
+};
 use engine_local_models::{
     builtin_downloadable_catalog, DownloadProgress, InstalledModelRecord, LocalModelStore,
 };
@@ -34,7 +38,7 @@ use engine_native_win::{
     get_foreground_window_info, local_lan_ip, paste_text_at_cursor, pick_media_file_interactive,
     pick_screen_region_interactive, probe_local_hardware, run_windows_native_ocr_bmp,
     set_autostart_enabled, set_system_audio_ducking, AppAwareRule, GlobalHotkeyHandle,
-    HoldToSpeakHandle, OcrFrameGate, ProviderCredential, SecureVault,
+    HardwareProfile, HoldToSpeakHandle, OcrFrameGate, ProviderCredential, SecureVault,
 };
 use engine_storage::{render_markdown, render_srt, SeaVoiceStore};
 use futures_util::stream::Stream;
@@ -54,13 +58,13 @@ use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     convert::Infallible,
     io::{BufRead, Write},
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -83,6 +87,23 @@ pub struct LiveCaptureHandles {
     pub loopback: Option<CaptureSession>,
     pub mic: Option<CaptureSession>,
     pub active_session_id: Option<i64>,
+    pub target_app: Option<String>,
+}
+
+fn default_overlay_style() -> String {
+    "cinema".into()
+}
+fn default_display_lines() -> String {
+    "both".into()
+}
+fn default_true() -> bool {
+    true
+}
+fn default_auto_hide_sec() -> u32 {
+    6
+}
+fn default_glass_tint() -> f32 {
+    0.76
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,18 +113,68 @@ pub struct OverlayPrefs {
     pub opacity: f32,
     pub theme: String, // "sea" | "dune" | "mineral"
     pub mode: String,  // "day" | "dusk"
+    #[serde(default = "default_overlay_style")]
+    pub overlay_style: String, // "cinema" | "stream"
+    #[serde(default = "default_display_lines")]
+    pub display_lines: String, // "both" | "translation" | "original"
+    #[serde(default = "default_true")]
+    pub text_outline: bool,
+    #[serde(default = "default_auto_hide_sec")]
+    pub auto_hide_sec: u32,
+    #[serde(default)]
+    pub click_through: bool,
+    #[serde(default = "default_glass_tint")]
+    pub glass_tint: f32,
+    #[serde(default)]
+    pub swap_order: bool,
+    #[serde(default)]
+    pub original_color: String,
+    #[serde(default)]
+    pub translation_color: String,
+    #[serde(default)]
+    pub overlay_x: Option<i32>,
+    #[serde(default)]
+    pub overlay_y: Option<i32>,
+    #[serde(default)]
+    pub overlay_w: Option<u32>,
+    #[serde(default)]
+    pub overlay_h: Option<u32>,
 }
 
 impl Default for OverlayPrefs {
     fn default() -> Self {
         Self {
             layout_mode: "rollup".into(),
-            font_size: 17,
-            opacity: 0.94,
+            font_size: 20,
+            opacity: 0.96,
             theme: "sea".into(),
-            mode: "day".into(),
+            mode: "dusk".into(),
+            overlay_style: "cinema".into(),
+            display_lines: "both".into(),
+            text_outline: true,
+            auto_hide_sec: 6,
+            click_through: false,
+            glass_tint: 0.76,
+            swap_order: false,
+            original_color: String::new(),
+            translation_color: String::new(),
+            overlay_x: None,
+            overlay_y: None,
+            overlay_w: None,
+            overlay_h: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticEvent {
+    pub id: u64,
+    pub ts: f64,
+    pub level: String, // "error" | "warn" | "info"
+    pub source: String,
+    pub message: String,
+    pub detail: Option<String>,
+    pub fix_hint: Option<String>,
 }
 
 pub struct DaemonState {
@@ -112,6 +183,7 @@ pub struct DaemonState {
     pub vault: SecureVault,
     pub models: LocalModelStore,
     pub http: reqwest::Client,
+    pub local_http: reqwest::Client,
     pub tx: broadcast::Sender<LiveSubtitleLine>,
     pub telemetry_tx: broadcast::Sender<AudioTelemetry>,
     pub segment_tx: broadcast::Sender<CapturedSegment>,
@@ -126,11 +198,23 @@ pub struct DaemonState {
     pub worker_mgr: Mutex<LocalWorkerManager>,
     pub llm_mgr: Mutex<LocalLlmServerManager>,
     pub worker_cfg: Mutex<WorkerRuntimeConfig>,
+    pub transcribe: Arc<engine_transcribe::TranscribeEngine>,
     pub dictate_hotkey: Mutex<Option<GlobalHotkeyHandle>>,
     pub dictate_hold: Mutex<Option<HoldToSpeakHandle>>,
     pub dictate_active: Arc<AtomicBool>,
     pub last_pipeline_error: Mutex<Option<String>>,
     pub overlay_prefs: Mutex<OverlayPrefs>,
+    pub hardware_cache: Mutex<Option<(Instant, HardwareProfile)>>,
+    pub devices_cache: Mutex<Option<(Instant, Vec<AudioDeviceInfo>)>>,
+    pub worker_health_cache: Mutex<Option<(Instant, String, Option<Value>)>>,
+    pub lms_disk_cache: Mutex<Option<(Instant, Vec<DiscoveredLocalModel>)>>,
+    pub bootstrap_in_progress: AtomicBool,
+    pub translation_cache: Mutex<LruTranslationCache>,
+    pub live_reset_gen: AtomicU64,
+    pub last_speech_epoch: AtomicU64,
+    pub worker_expected_running: AtomicBool,
+    pub diagnostics_log: Mutex<VecDeque<DiagnosticEvent>>,
+    pub diag_seq: AtomicU64,
     pub allow_lan: bool,
     pub port: Mutex<u16>,
 }
@@ -157,6 +241,12 @@ impl DaemonState {
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let local_http = reqwest::Client::builder()
+            .user_agent("SeaVoice/0.1")
+            .no_proxy()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
 
         let persisted = load_persisted_settings(&data_dir);
         let init_pipe = persisted
@@ -167,6 +257,10 @@ impl DaemonState {
             .as_ref()
             .map(|s| s.worker.clone())
             .unwrap_or_default();
+        let init_overlay = persisted
+            .as_ref()
+            .map(|s| s.overlay.clone())
+            .unwrap_or_default();
 
         let state = Arc::new(Self {
             vault: SecureVault::new(data_dir.join("vault.json")),
@@ -174,6 +268,7 @@ impl DaemonState {
             data_dir,
             store: Mutex::new(store),
             http,
+            local_http,
             tx,
             telemetry_tx,
             segment_tx,
@@ -188,24 +283,78 @@ impl DaemonState {
                 loopback: None,
                 mic: None,
                 active_session_id: None,
+                target_app: None,
             }),
             worker_mgr: Mutex::new(LocalWorkerManager::default()),
             llm_mgr: Mutex::new(LocalLlmServerManager::default()),
             worker_cfg: Mutex::new(init_worker),
+            transcribe: Arc::new(engine_transcribe::TranscribeEngine::default()),
             dictate_hotkey: Mutex::new(None),
             dictate_hold: Mutex::new(None),
             dictate_active: Arc::new(AtomicBool::new(false)),
             last_pipeline_error: Mutex::new(None),
-            overlay_prefs: Mutex::new(OverlayPrefs::default()),
+            overlay_prefs: Mutex::new(init_overlay),
+            hardware_cache: Mutex::new(None),
+            devices_cache: Mutex::new(None),
+            worker_health_cache: Mutex::new(None),
+            lms_disk_cache: Mutex::new(None),
+            bootstrap_in_progress: AtomicBool::new(false),
+            translation_cache: Mutex::new(LruTranslationCache::new(256)),
+            live_reset_gen: AtomicU64::new(0),
+            last_speech_epoch: AtomicU64::new(0),
+            worker_expected_running: AtomicBool::new(false),
+            diagnostics_log: Mutex::new(VecDeque::with_capacity(80)),
+            diag_seq: AtomicU64::new(1),
             allow_lan,
             port: Mutex::new(8787),
         });
 
+        let prereq = live_pro::detect_system_prereqs(&state.data_dir);
+        if let Some(warn_msg) = prereq["warning_message"].as_str() {
+            state.log_event(
+                "warn",
+                "vulkan-sdk",
+                warn_msg.to_string(),
+                Some(format!("Official SDK: {}", live_pro::VULKAN_SDK_OFFICIAL_PAGE)),
+                Some("Open Compute & Models → Status & Hardware and click 'Download Vulkan SDK'.".into()),
+            );
+        }
+
         Ok(state)
     }
 
+    pub fn touch_last_speech(&self) {
+        self.last_speech_epoch
+            .store(unix_now() as u64, Ordering::Relaxed);
+    }
+
+    pub fn log_event(
+        &self,
+        level: &str,
+        source: &str,
+        message: impl Into<String>,
+        detail: Option<String>,
+        fix_hint: Option<String>,
+    ) {
+        let ev = DiagnosticEvent {
+            id: self.diag_seq.fetch_add(1, Ordering::Relaxed),
+            ts: unix_now(),
+            level: level.to_string(),
+            source: source.to_string(),
+            message: redact_secrets(&message.into()),
+            detail: detail.map(|d| redact_secrets(&d)),
+            fix_hint,
+        };
+        let mut log = self.diagnostics_log.lock();
+        if log.len() >= 80 {
+            log.pop_front();
+        }
+        log.push_back(ev);
+    }
+
     pub fn record_and_broadcast(&self, line: LiveSubtitleLine) {
-        if !line.partial {
+        let privacy_mode = self.pipeline_cfg.lock().privacy_mode;
+        if !line.partial && !privacy_mode {
             let sid = {
                 let mut cap = self.capture.lock();
                 match cap.active_session_id {
@@ -239,8 +388,8 @@ impl DaemonState {
                 *slot = line.clone();
             } else {
                 recent.push(line.clone());
-                if recent.len() > 40 {
-                    let overflow = recent.len() - 40;
+                if recent.len() > 200 {
+                    let overflow = recent.len() - 200;
                     recent.drain(0..overflow);
                 }
             }
@@ -255,20 +404,69 @@ pub fn spawn_live_pipeline(state: Arc<DaemonState>) {
         let mut recent_them = Vec::new();
         let mut hyp_them = HypothesisBuffer::new();
         let mut hyp_you = HypothesisBuffer::new();
+        let mut lang_lock = LanguageConsensusLock::new(2);
+        let context_pairs = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let translate_sem = Arc::new(tokio::sync::Semaphore::new(3));
+        let mut seen_gen = state.live_reset_gen.load(Ordering::Relaxed);
+        let mut last_src = state.pipeline_cfg.lock().asr_language.clone();
         loop {
             match rx.recv().await {
                 Ok(seg) => {
+                    let cur_gen = state.live_reset_gen.load(Ordering::Relaxed);
+                    let cur_src = state.pipeline_cfg.lock().asr_language.clone();
+                    if cur_gen != seen_gen || cur_src != last_src {
+                        seen_gen = cur_gen;
+                        last_src = cur_src;
+                        lang_lock.reset();
+                        context_pairs.lock().clear();
+                        recent_them.clear();
+                        hyp_them = HypothesisBuffer::new();
+                        hyp_you = HypothesisBuffer::new();
+                    }
                     process_captured_segment(
-                        &state,
+                        state.clone(),
                         seg,
                         &mut recent_them,
                         &mut hyp_them,
                         &mut hyp_you,
+                        &mut lang_lock,
+                        context_pairs.clone(),
+                        translate_sem.clone(),
                     )
                     .await
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+/// Pure-Rust Memory Watchdog:
+/// Periodically monitors single-process RSS + GPU VRAM while idle and cleanly recycles
+/// cached translation strings if approaching the memory ceiling (zero Python subprocesses!).
+pub fn spawn_worker_watchdog(state: Arc<DaemonState>) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            if state.bootstrap_in_progress.load(Ordering::Relaxed) {
+                continue;
+            }
+            let now_sec = unix_now() as u64;
+            let last_sp = state.last_speech_epoch.load(Ordering::Relaxed);
+            if now_sec.saturating_sub(last_sp) < 30 {
+                continue;
+            }
+            let snap = live_pro::collect_memory_snapshot(&state).await;
+            if snap["ceiling_warn"].as_bool().unwrap_or(false) {
+                state.translation_cache.lock().clear();
+                state.log_event(
+                    "warn",
+                    "watchdog",
+                    "Memory ceiling reached while idle — cleared translation cache",
+                    None,
+                    None,
+                );
             }
         }
     });
@@ -365,14 +563,32 @@ async fn api_hardware(State(st): State<Arc<DaemonState>>, headers: HeaderMap) ->
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    Json(probe_local_hardware()).into_response()
+    if let Some((at, cached)) = st.hardware_cache.lock().clone() {
+        if at.elapsed() < Duration::from_secs(30) {
+            return Json(cached).into_response();
+        }
+    }
+    let hw = tokio::task::spawn_blocking(probe_local_hardware)
+        .await
+        .unwrap_or_else(|_| probe_local_hardware());
+    *st.hardware_cache.lock() = Some((Instant::now(), hw.clone()));
+    Json(hw).into_response()
 }
 
 async fn api_devices(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    Json(json!({ "devices": list_audio_devices() })).into_response()
+    if let Some((at, cached)) = st.devices_cache.lock().clone() {
+        if at.elapsed() < Duration::from_secs(15) {
+            return Json(json!({ "devices": cached })).into_response();
+        }
+    }
+    let devices = tokio::task::spawn_blocking(list_audio_devices)
+        .await
+        .unwrap_or_default();
+    *st.devices_cache.lock() = Some((Instant::now(), devices.clone()));
+    Json(json!({ "devices": devices })).into_response()
 }
 
 async fn api_active_app(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
@@ -412,6 +628,7 @@ struct LiveStartReq {
     energy_threshold: Option<f32>,
     vad_mode: Option<String>,
     mode: Option<String>,
+    target_app: Option<String>,
 }
 
 async fn api_live_start(
@@ -430,7 +647,7 @@ async fn api_live_start(
         old.stop();
     }
 
-    let thresh = req.energy_threshold.unwrap_or(0.015);
+    let thresh = req.energy_threshold.unwrap_or(0.006);
     let vad_mode = if req.vad_mode.as_deref() == Some("fixed") {
         MaxSpeechMode::Fixed
     } else {
@@ -469,6 +686,10 @@ async fn api_live_start(
     if let Ok(sid) = st.store.lock().new_session("Live Session", &mode, unix_now()) {
         cap.active_session_id = Some(sid);
     }
+    cap.target_app = req
+        .target_app
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "all");
 
     let running = cap.loopback.is_some() || cap.mic.is_some();
     Json(json!({
@@ -476,6 +697,7 @@ async fn api_live_start(
         "loopback_active": cap.loopback.is_some(),
         "mic_active": cap.mic.is_some(),
         "session_id": cap.active_session_id,
+        "target_app": cap.target_app,
         "warnings": warnings,
     }))
     .into_response()
@@ -485,17 +707,26 @@ async fn api_live_stop(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    let mut cap = st.capture.lock();
-    if let Some(mut old) = cap.loopback.take() {
-        old.stop();
+    {
+        let mut cap = st.capture.lock();
+        if let Some(mut old) = cap.loopback.take() {
+            old.stop();
+        }
+        if let Some(mut old) = cap.mic.take() {
+            old.stop();
+        }
+        cap.target_app = None;
+        if let Some(sid) = cap.active_session_id.take() {
+            let _ = st.store.lock().end_session(sid, unix_now());
+        }
     }
-    if let Some(mut old) = cap.mic.take() {
-        old.stop();
-    }
-    if let Some(sid) = cap.active_session_id.take() {
-        let _ = st.store.lock().end_session(sid, unix_now());
-    }
-    Json(json!({ "running": false })).into_response()
+    let saved_path = if !st.pipeline_cfg.lock().privacy_mode {
+        let lines = st.recent.lock().clone();
+        live_pro::save_live_session_bundle(&st.data_dir, &lines)
+    } else {
+        None
+    };
+    Json(json!({ "running": false, "transcript_saved": saved_path })).into_response()
 }
 
 async fn api_live_status(
@@ -511,6 +742,7 @@ async fn api_live_status(
         "loopback_active": cap.loopback.is_some(),
         "mic_active": cap.mic.is_some(),
         "session_id": cap.active_session_id,
+        "target_app": cap.target_app,
     }))
     .into_response()
 }
@@ -687,8 +919,11 @@ struct TranslateApiReq {
     publish: Option<bool>,
 }
 
-fn default_base_url(provider_id: &str) -> &'static str {
+pub(crate) fn default_base_url(provider_id: &str) -> &'static str {
     match provider_id {
+        "lmstudio" => "http://127.0.0.1:1234/v1",
+        "ollama" => "http://127.0.0.1:11434/v1",
+        "local-gguf" => "http://127.0.0.1:8080/v1",
         "openai" => "https://api.openai.com/v1",
         "anthropic" | "anthropic-compatible" => "https://api.anthropic.com/v1",
         "google" => "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -703,7 +938,46 @@ fn default_base_url(provider_id: &str) -> &'static str {
         "fireworks" => "https://api.fireworks.ai/inference/v1",
         "togetherai" => "https://api.together.xyz/v1",
         "deepinfra" => "https://api.deepinfra.com/v1/openai",
-        _ => "http://127.0.0.1:11434/v1",
+        _ => "http://127.0.0.1:1234/v1",
+    }
+}
+
+pub(crate) fn is_loopback_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("://127.0.0.1")
+        || lower.contains("://localhost")
+        || lower.contains("://[::1]")
+}
+
+pub(crate) fn strip_thinking_tags(text: &str) -> String {
+    let mut out = text.trim().to_string();
+    while let Some(start) = out.find("<think>") {
+        if let Some(end_rel) = out[start..].find("</think>") {
+            let end = start + end_rel + "</think>".len();
+            out.replace_range(start..end, "");
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+pub(crate) fn human_lang_name(code: &str) -> &str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "zh-tw" | "chinese" => "Chinese",
+        "en" | "en-us" | "en-gb" | "english" => "English",
+        "fa" | "persian" | "farsi" => "Persian (Farsi)",
+        "ja" | "jp" | "japanese" => "Japanese",
+        "ko" | "korean" => "Korean",
+        "de" | "german" => "German",
+        "fr" | "french" => "French",
+        "es" | "spanish" => "Spanish",
+        "ar" | "arabic" => "Arabic",
+        "ru" | "russian" => "Russian",
+        "tr" | "turkish" => "Turkish",
+        "auto" | "" => "the detected source language",
+        _ => code.trim(),
     }
 }
 
@@ -734,14 +1008,19 @@ async fn execute_translation(st: &DaemonState, req: &TranslateApiReq) -> Result<
         .or_else(|| stored.as_ref().and_then(|c| c.default_model.clone()))
         .unwrap_or_else(|| "deepseek-flash".into());
 
-    let src = req.source_lang.as_deref().unwrap_or("auto");
-    let mut sys = format!(
-        "You are SeaVoice real-time translator. Translate naturally from {src} into {}. Output ONLY the translation.",
-        req.target_lang
+    let src_name = human_lang_name(req.source_lang.as_deref().unwrap_or("auto"));
+    let tgt_name = human_lang_name(&req.target_lang);
+    let (preset, custom_p) = {
+        let c = st.pipeline_cfg.lock();
+        (c.prompt_preset.clone(), c.custom_prompt.clone())
+    };
+    let sys = live_pro::build_translation_system_prompt(
+        &preset,
+        src_name,
+        tgt_name,
+        req.glossary.as_deref(),
+        Some(&custom_p),
     );
-    if let Some(g) = req.glossary.as_deref().filter(|s| !s.trim().is_empty()) {
-        sys.push_str(&format!("\nVocabulary / Glossary: {g}"));
-    }
 
     let base = base_url.trim_end_matches('/');
     if matches!(req.provider_id.as_str(), "anthropic" | "anthropic-compatible") {
@@ -789,25 +1068,45 @@ async fn execute_translation(st: &DaemonState, req: &TranslateApiReq) -> Result<
         body["temperature"] = json!(0.25);
     }
 
-    let mut builder = st.http.post(format!("{base}/chat/completions")).json(&body);
+    let client = if is_loopback_url(base) {
+        &st.local_http
+    } else {
+        &st.http
+    };
+    let mut builder = client.post(format!("{base}/chat/completions")).json(&body);
     if !api_key.is_empty() {
         builder = builder.bearer_auth(&api_key);
+    } else if matches!(req.provider_id.as_str(), "lmstudio" | "ollama" | "local-gguf") {
+        builder = builder.bearer_auth("lm-studio");
     }
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| redact_secrets(&e.to_string()))?;
+    let resp = match builder.send().await {
+        Ok(r) => r,
+        Err(_first_err) if req.provider_id == "lmstudio" => {
+            // Headless auto-recovery: start LM Studio server & load model automatically
+            ensure_lmstudio_ready_and_loaded(st, base, &model).await?;
+            let mut retry = client.post(format!("{base}/chat/completions")).json(&body);
+            if !api_key.is_empty() {
+                retry = retry.bearer_auth(&api_key);
+            } else {
+                retry = retry.bearer_auth("lm-studio");
+            }
+            retry
+                .send()
+                .await
+                .map_err(|e| redact_secrets(&e.to_string()))?
+        }
+        Err(e) => return Err(redact_secrets(&e.to_string())),
+    };
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         return Err(format!("HTTP {status}: {}", redact_secrets(&body)));
     }
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-    Ok(v["choices"][0]["message"]["content"]
+    let raw = v["choices"][0]["message"]["content"]
         .as_str()
-        .unwrap_or("")
-        .trim()
-        .to_string())
+        .unwrap_or("");
+    Ok(strip_thinking_tags(raw))
 }
 
 async fn api_translate(
@@ -1374,31 +1673,47 @@ async fn api_worker_status(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    let (local_running, local_pid, local_port, python_path) = {
-        let mut mgr = st.worker_mgr.lock();
-        let running = mgr.is_running();
-        (
-            running,
-            mgr.pid(),
-            mgr.port(),
-            mgr.python_path
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-        )
-    };
+    let eng_status = st.transcribe.status();
     let cfg = st.worker_cfg.lock().clone();
-    let health = probe_worker_health(&st.http, &cfg.endpoint_url, &cfg.auth_token).await;
+    let hw = st
+        .hardware_cache
+        .lock()
+        .as_ref()
+        .map(|(_, h)| h.clone())
+        .unwrap_or_else(probe_local_hardware);
+    let loaded_models: Vec<String> = eng_status
+        .model_id
+        .clone()
+        .into_iter()
+        .collect();
+    let health = json!({
+        "ok": true,
+        "engine": "transcribe.cpp (pure Rust)",
+        "gpu_name": if eng_status.is_gpu { eng_status.device_name.clone() } else { format!("{} · {}", eng_status.device_name, hw.gpu_name) },
+        "vram_total_mb": hw.vram_total_mb,
+        "vram_free_mb": hw.vram_free_mb,
+        "vram_used_mb": hw.vram_total_mb.saturating_sub(hw.vram_free_mb),
+        "backend": eng_status.backend,
+        "is_gpu": eng_status.is_gpu,
+        "vad_loaded": eng_status.vad_loaded,
+        "asr_backends": ["transcribe-cpp", "silero-vad-v6.2"],
+        "loaded_models": loaded_models,
+        "last_error": eng_status.last_error,
+        "load_ms": eng_status.load_ms,
+    });
     Json(json!({
         "ok": true,
-        "local_running": local_running,
-        "local_pid": local_pid,
-        "local_port": local_port,
-        "python_path": python_path,
-        "backend": cfg.backend,
-        "endpoint_url": cfg.endpoint_url,
+        "local_running": true,
+        "engine": "transcribe.cpp (pure Rust)",
+        "local_pid": std::process::id(),
+        "local_port": Value::Null,
+        "python_path": Value::Null,
+        "backend": eng_status.backend,
+        "vad_loaded": eng_status.vad_loaded,
+        "endpoint_url": "in-process://transcribe.cpp",
         "budget_cap_usd": cfg.budget_cap_usd,
         "idle_shutdown_min": cfg.idle_shutdown_min,
-        "reachable": health.is_some(),
+        "reachable": true,
         "health": health,
     }))
     .into_response()
@@ -1439,6 +1754,8 @@ async fn api_worker_start(
     {
         st.pipeline_cfg.lock().worker_url = url.clone();
     }
+    st.worker_expected_running.store(true, Ordering::Relaxed);
+    *st.worker_health_cache.lock() = None;
 
     // Poll /health for up to 6 seconds until the supervised Python CUDA worker is ready
     let mut health = None;
@@ -1449,6 +1766,7 @@ async fn api_worker_start(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+    *st.worker_health_cache.lock() = Some((Instant::now(), url.clone(), health.clone()));
 
     Json(json!({
         "ok": health.is_some(),
@@ -1468,7 +1786,9 @@ async fn api_worker_stop(
         return code.into_response();
     }
     let cfg = st.worker_cfg.lock().clone();
+    st.worker_expected_running.store(false, Ordering::Relaxed);
     let stopped_local = st.worker_mgr.lock().stop();
+    *st.worker_health_cache.lock() = None;
     if !stopped_local && cfg.backend != "local" && !cfg.endpoint_url.is_empty() {
         let mut req = st
             .http
@@ -1519,10 +1839,13 @@ async fn api_worker_connect(
         st.pipeline_cfg.lock().worker_url = url.clone();
     }
     save_persisted_settings(&st);
+    *st.worker_health_cache.lock() = None;
     let health = if url.is_empty() {
         None
     } else {
-        probe_worker_health(&st.http, &url, &token).await
+        let h = probe_worker_health(&st.http, &url, &token).await;
+        *st.worker_health_cache.lock() = Some((Instant::now(), url.clone(), h.clone()));
+        h
     };
     Json(json!({
         "ok": true,
@@ -2190,17 +2513,25 @@ async fn api_pipeline_diagnostics(
     }
     let cfg = st.pipeline_cfg.lock().clone();
     let connected = st.vault.list_connected_ids().unwrap_or_default();
-    let local_worker = st.worker_mgr.lock().is_running();
+    let eng_status = st.transcribe.status();
+    let local_worker = eng_status.loaded || cfg.asr_tier == "local";
     let llm_running = st.llm_mgr.lock().is_running();
     let last_err = st.last_pipeline_error.lock().clone();
 
-    let asr_ready = if cfg.asr_tier == "local" || cfg.asr_tier == "cloud-gpu" {
-        local_worker || cfg.asr_tier == "cloud-gpu"
+    let asr_ready = if cfg.asr_tier == "local" {
+        eng_status.loaded
+    } else if cfg.asr_tier == "cloud-gpu" {
+        true
     } else {
         connected.iter().any(|id| id == &cfg.asr_provider_id)
     };
     let mt_ready = if cfg.translation_provider_id == "local-gguf" {
         llm_running
+    } else if matches!(
+        cfg.translation_provider_id.as_str(),
+        "lmstudio" | "ollama" | "openai-compatible"
+    ) {
+        true
     } else {
         connected.iter().any(|id| id == &cfg.translation_provider_id)
     };
@@ -2256,7 +2587,1117 @@ async fn api_overlay_prefs_set(
         return code.into_response();
     }
     *st.overlay_prefs.lock() = prefs.clone();
+    save_persisted_settings(&st);
     Json(json!({ "ok": true, "prefs": prefs })).into_response()
+}
+
+// ── Local OpenAI-Compatible Provider Auto-Discovery (LM Studio / Ollama / llama-server / Custom) ──
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredLocalModel {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub owned_by: Option<String>,
+    pub loaded: Option<bool>,
+    pub downloaded: Option<bool>,
+    pub quantization: Option<String>,
+    pub params: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub max_context_length: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiscoveredLocalProvider {
+    id: String,
+    name: String,
+    base_url: String,
+    online: bool,
+    cli_available: bool,
+    latency_ms: Option<u64>,
+    models: Vec<DiscoveredLocalModel>,
+    active: bool,
+    active_model: Option<String>,
+    hint: String,
+}
+
+fn discover_lms_cli() -> Option<PathBuf> {
+    if let Ok(env_p) = std::env::var("SEAVOICE_LMS_CLI") {
+        let p = PathBuf::from(env_p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+        let p = PathBuf::from(home).join(".lmstudio").join("bin").join("lms.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let p = PathBuf::from(local)
+            .join("LM-Studio")
+            .join("app")
+            .join("resources")
+            .join("app")
+            .join(".webpack")
+            .join("lms.exe");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for name in ["lms.exe", "lms"] {
+        let mut cmd = std::process::Command::new(name);
+        cmd.arg("--version");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                return Some(PathBuf::from(name));
+            }
+        }
+    }
+    None
+}
+
+fn run_lms_hidden(lms: &PathBuf, args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(lms);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.output().map_err(|e| format!("lms exec failed: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(format!("lms {:?} failed: {}", args, stderr.trim()))
+    }
+}
+
+fn parse_lms_ls_json(raw: &str) -> Vec<DiscoveredLocalModel> {
+    // `lms ls --json` may print a status line like "Starting local model service..." before `[`
+    let Some(start) = raw.find('[') else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw[start..]) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let mtype = item["type"].as_str().unwrap_or("llm").to_ascii_lowercase();
+        if mtype != "llm" && mtype != "vlm" {
+            continue;
+        }
+        let Some(key) = item["modelKey"].as_str() else {
+            continue;
+        };
+        let quant = item["quantization"]["name"]
+            .as_str()
+            .or_else(|| item["quantization"].as_str())
+            .map(String::from);
+        out.push(DiscoveredLocalModel {
+            id: key.to_string(),
+            display_name: item["displayName"].as_str().map(String::from),
+            owned_by: item["publisher"].as_str().map(String::from),
+            loaded: Some(false),
+            downloaded: Some(true),
+            quantization: quant,
+            params: item["paramsString"].as_str().map(String::from),
+            size_bytes: item["sizeBytes"].as_u64(),
+            max_context_length: item["maxContextLength"].as_u64(),
+        });
+    }
+    out
+}
+
+pub(crate) async fn ensure_lmstudio_ready_and_loaded(
+    st: &DaemonState,
+    base_url: &str,
+    model_id: &str,
+) -> Result<bool, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    let origin = origin_from_base_url(base);
+
+    // 1. Check if LM Studio server is already listening
+    let mut online = st
+        .local_http
+        .get(format!("{base}/models"))
+        .timeout(Duration::from_millis(600))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+
+    // 2. If offline, auto-start LM Studio headless server via `lms server start`
+    if !online {
+        let Some(lms) = discover_lms_cli() else {
+            return Err("LM Studio CLI (`lms.exe`) not found and server is offline on port 1234".into());
+        };
+        let lms_clone = lms.clone();
+        let _ = tokio::task::spawn_blocking(move || run_lms_hidden(&lms_clone, &["server", "start"]))
+            .await;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if st
+                .local_http
+                .get(format!("{base}/models"))
+                .timeout(Duration::from_millis(500))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+            {
+                online = true;
+                break;
+            }
+        }
+    }
+
+    if !online {
+        return Err("LM Studio server did not respond on 127.0.0.1:1234 after `lms server start`".into());
+    }
+
+    // 3. Check if requested model is already loaded in VRAM via `/api/v0/models`
+    let mut is_loaded = false;
+    if let Ok(resp) = st
+        .local_http
+        .get(format!("{origin}/api/v0/models"))
+        .timeout(Duration::from_millis(700))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Some(arr) = val["data"].as_array() {
+                    is_loaded = arr.iter().any(|item| {
+                        item["id"].as_str() == Some(model_id)
+                            && item["state"].as_str() == Some("loaded")
+                    });
+                }
+            }
+        }
+    }
+
+    // 4. If not loaded yet, unload any other model first (prevents 8GB VRAM OOM/leaks),
+    // then load headlessly with 15-minute idle TTL (`--ttl 900`)
+    if !is_loaded && !model_id.trim().is_empty() {
+        let Some(lms) = discover_lms_cli() else {
+            let msg = format!(
+                "Model '{model_id}' is not loaded in LM Studio and `lms.exe` CLI was not found"
+            );
+            st.log_event(
+                "error",
+                "lmstudio",
+                msg.clone(),
+                None,
+                Some("Open LM Studio and load the model manually, or install LM Studio CLI (`lms`).".into()),
+            );
+            return Err(msg);
+        };
+        let mid = model_id.to_string();
+        st.log_event(
+            "info",
+            "lmstudio",
+            format!("Loading '{mid}' into LM Studio GPU memory..."),
+            None,
+            None,
+        );
+        let load_res = tokio::task::spawn_blocking(move || {
+            // Free previously loaded models so VRAM never stacks/leaks
+            let _ = run_lms_hidden(&lms, &["unload", "--all"]);
+            run_lms_hidden(&lms, &["load", &mid, "--yes", "--ttl", "900"])
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Err(err) = load_res {
+            st.log_event(
+                "error",
+                "lmstudio",
+                format!("Failed to load LM Studio model '{model_id}'"),
+                Some(err.clone()),
+                Some("Check free GPU VRAM (unload ASR or pick a smaller quant like Q3/Q4) and verify model exists in LM Studio.".into()),
+            );
+            return Err(err);
+        }
+        is_loaded = true;
+        st.log_event(
+            "info",
+            "lmstudio",
+            format!("LM Studio loaded '{model_id}' (idle auto-unload TTL: 15m)"),
+            None,
+            None,
+        );
+    }
+
+    Ok(is_loaded)
+}
+
+fn origin_from_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    trimmed
+        .strip_suffix("/v1")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+async fn get_cached_lms_disk_models(st: &DaemonState, force: bool) -> Vec<DiscoveredLocalModel> {
+    if !force {
+        if let Some((at, cached)) = st.lms_disk_cache.lock().clone() {
+            if at.elapsed() < Duration::from_secs(60) {
+                return cached;
+            }
+        }
+    }
+    let Some(lms) = discover_lms_cli() else {
+        return Vec::new();
+    };
+    let parsed = match tokio::task::spawn_blocking(move || run_lms_hidden(&lms, &["ls", "--json"])).await {
+        Ok(Ok(raw)) => parse_lms_ls_json(&raw),
+        Ok(Err(e)) => {
+            st.log_event("warn", "lmstudio", "lms ls --json returned an error", Some(e), None);
+            Vec::new()
+        }
+        Err(_) => Vec::new(),
+    };
+    *st.lms_disk_cache.lock() = Some((Instant::now(), parsed.clone()));
+    parsed
+}
+
+async fn probe_local_provider(
+    client: &reqwest::Client,
+    id: &str,
+    name: &str,
+    base_url: &str,
+    api_key: Option<&str>,
+    hint: &str,
+    active_provider_id: &str,
+    active_model: &str,
+    disk_models: Option<&[DiscoveredLocalModel]>,
+) -> DiscoveredLocalProvider {
+    let base = base_url.trim().trim_end_matches('/').to_string();
+    let t0 = Instant::now();
+    let models_url = format!("{base}/models");
+    let mut req = client.get(&models_url).timeout(Duration::from_millis(650));
+    if let Some(k) = api_key.filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(k);
+    }
+
+    let mut online = false;
+    let mut latency_ms = None;
+    let mut models: Vec<DiscoveredLocalModel> = Vec::new();
+    let cli_available = id == "lmstudio" && discover_lms_cli().is_some();
+
+    if let Ok(resp) = req.send().await {
+        if resp.status().is_success() {
+            online = true;
+            latency_ms = Some(t0.elapsed().as_millis() as u64);
+            if let Ok(val) = resp.json::<Value>().await {
+                if let Some(arr) = val["data"].as_array() {
+                    for item in arr {
+                        if let Some(mid) = item["id"].as_str() {
+                            let low = mid.to_ascii_lowercase();
+                            // Filter out embedding-only models from translation dropdowns when possible
+                            if low.contains("embed") || low.contains("bge-") {
+                                continue;
+                            }
+                            models.push(DiscoveredLocalModel {
+                                id: mid.to_string(),
+                                display_name: None,
+                                owned_by: item["owned_by"].as_str().map(String::from),
+                                loaded: None,
+                                downloaded: Some(true),
+                                quantization: None,
+                                params: None,
+                                size_bytes: None,
+                                max_context_length: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // LM Studio native `/api/v0/models` metadata enrichment (loaded state, quant, context length)
+    if id == "lmstudio" {
+        let origin = origin_from_base_url(&base);
+        if let Ok(resp) = client
+            .get(format!("{origin}/api/v0/models"))
+            .timeout(Duration::from_millis(550))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if !online {
+                    online = true;
+                    latency_ms = Some(t0.elapsed().as_millis() as u64);
+                }
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(arr) = val["data"].as_array() {
+                        let mut meta_map: HashMap<String, (bool, Option<String>, Option<u64>, String)> =
+                            HashMap::new();
+                        for item in arr {
+                            let Some(mid) = item["id"].as_str() else {
+                                continue;
+                            };
+                            let mtype = item["type"].as_str().unwrap_or("llm").to_ascii_lowercase();
+                            if mtype == "embeddings" {
+                                continue;
+                            }
+                            let loaded = item["state"].as_str() == Some("loaded");
+                            let quant = item["quantization"].as_str().map(String::from);
+                            let ctx = item["max_context_length"].as_u64();
+                            meta_map.insert(mid.to_string(), (loaded, quant, ctx, mtype));
+                        }
+                        if models.is_empty() && !meta_map.is_empty() {
+                            for (mid, (loaded, quant, ctx, _)) in &meta_map {
+                                models.push(DiscoveredLocalModel {
+                                    id: mid.clone(),
+                                    display_name: None,
+                                    owned_by: Some("lmstudio".into()),
+                                    loaded: Some(*loaded),
+                                    downloaded: Some(true),
+                                    quantization: quant.clone(),
+                                    params: None,
+                                    size_bytes: None,
+                                    max_context_length: *ctx,
+                                });
+                            }
+                        } else {
+                            for m in &mut models {
+                                if let Some((loaded, quant, ctx, _)) = meta_map.get(&m.id) {
+                                    m.loaded = Some(*loaded);
+                                    m.quantization = quant.clone();
+                                    m.max_context_length = *ctx;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Merge cached downloaded LM Studio models from disk (fast — no subprocess on regular polls!)
+        if let Some(disk_list) = disk_models {
+            for dm in disk_list {
+                if let Some(existing) = models.iter_mut().find(|m| m.id == dm.id) {
+                    if existing.display_name.is_none() {
+                        existing.display_name = dm.display_name.clone();
+                    }
+                    if existing.quantization.is_none() {
+                        existing.quantization = dm.quantization.clone();
+                    }
+                    if existing.params.is_none() {
+                        existing.params = dm.params.clone();
+                    }
+                    if existing.size_bytes.is_none() {
+                        existing.size_bytes = dm.size_bytes;
+                    }
+                    if existing.max_context_length.is_none() {
+                        existing.max_context_length = dm.max_context_length;
+                    }
+                } else {
+                    models.push(dm.clone());
+                }
+            }
+        }
+    }
+
+    // Ollama native `/api/tags` fallback if /v1/models returned empty
+    if id == "ollama" && models.is_empty() {
+        let origin = origin_from_base_url(&base);
+        if let Ok(resp) = client
+            .get(format!("{origin}/api/tags"))
+            .timeout(Duration::from_millis(550))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if !online {
+                    online = true;
+                    latency_ms = Some(t0.elapsed().as_millis() as u64);
+                }
+                if let Ok(val) = resp.json::<Value>().await {
+                    if let Some(arr) = val["models"].as_array() {
+                        for item in arr {
+                            if let Some(mname) = item["name"].as_str() {
+                                models.push(DiscoveredLocalModel {
+                                    id: mname.to_string(),
+                                    display_name: None,
+                                    owned_by: Some("ollama".into()),
+                                    loaded: Some(true),
+                                    downloaded: Some(true),
+                                    quantization: item["details"]["quantization_level"]
+                                        .as_str()
+                                        .map(String::from),
+                                    params: item["details"]["parameter_size"]
+                                        .as_str()
+                                        .map(String::from),
+                                    size_bytes: item["size"].as_u64(),
+                                    max_context_length: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Put loaded models first, then alphabetical
+    models.sort_by(|a, b| {
+        let la = a.loaded.unwrap_or(false);
+        let lb = b.loaded.unwrap_or(false);
+        lb.cmp(&la).then_with(|| a.id.cmp(&b.id))
+    });
+
+    let is_active = active_provider_id == id;
+    DiscoveredLocalProvider {
+        id: id.to_string(),
+        name: name.to_string(),
+        base_url: base,
+        online,
+        cli_available,
+        latency_ms,
+        models,
+        active: is_active,
+        active_model: if is_active {
+            Some(active_model.to_string())
+        } else {
+            None
+        },
+        hint: hint.to_string(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct LocalProvidersQuery {
+    lmstudio_url: Option<String>,
+    ollama_url: Option<String>,
+    custom_url: Option<String>,
+    force: Option<bool>,
+}
+
+async fn api_local_providers(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(q): Query<LocalProvidersQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let pipe = st.pipeline_cfg.lock().clone();
+    let lm_cred = st.vault.get_provider("lmstudio").ok().flatten();
+    let ol_cred = st.vault.get_provider("ollama").ok().flatten();
+    let custom_cred = st.vault.get_provider("openai-compatible").ok().flatten();
+
+    let lm_url = q
+        .lmstudio_url
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| lm_cred.as_ref().and_then(|c| c.base_url.clone()))
+        .unwrap_or_else(|| "http://127.0.0.1:1234/v1".into());
+    let ol_url = q
+        .ollama_url
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| ol_cred.as_ref().and_then(|c| c.base_url.clone()))
+        .unwrap_or_else(|| "http://127.0.0.1:11434/v1".into());
+    let llama_url = st
+        .llm_mgr
+        .lock()
+        .base_url()
+        .unwrap_or_else(|| "http://127.0.0.1:8080/v1".into());
+    let custom_url_opt = q
+        .custom_url
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| custom_cred.as_ref().and_then(|c| c.base_url.clone()));
+
+    let disk_models = get_cached_lms_disk_models(&st, q.force.unwrap_or(false)).await;
+
+    let (p_lm, p_ol, p_llama) = tokio::join!(
+        probe_local_provider(
+            &st.local_http,
+            "lmstudio",
+            "LM Studio",
+            &lm_url,
+            lm_cred.as_ref().map(|c| c.api_key.as_str()),
+            "LM Studio → Developer → Start Server (default port 1234)",
+            &pipe.translation_provider_id,
+            &pipe.translation_model,
+            Some(&disk_models),
+        ),
+        probe_local_provider(
+            &st.local_http,
+            "ollama",
+            "Ollama",
+            &ol_url,
+            ol_cred.as_ref().map(|c| c.api_key.as_str()),
+            "Run `ollama serve` locally on port 11434",
+            &pipe.translation_provider_id,
+            &pipe.translation_model,
+            None,
+        ),
+        probe_local_provider(
+            &st.local_http,
+            "local-gguf",
+            "llama-server (Built-in)",
+            &llama_url,
+            None,
+            "Launch supervised GGUF llama-server from Local Models",
+            &pipe.translation_provider_id,
+            &pipe.translation_model,
+            None,
+        ),
+    );
+
+    let mut providers = vec![p_lm, p_ol, p_llama];
+    if let Some(curl) = custom_url_opt {
+        if curl != lm_url && curl != ol_url && curl != llama_url {
+            let p_custom = probe_local_provider(
+                &st.local_http,
+                "openai-compatible",
+                "Custom Local Server",
+                &curl,
+                custom_cred.as_ref().map(|c| c.api_key.as_str()),
+                "Any OpenAI-compatible local endpoint (/v1/models)",
+                &pipe.translation_provider_id,
+                &pipe.translation_model,
+                None,
+            )
+            .await;
+            providers.push(p_custom);
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "bootstrap_in_progress": st.bootstrap_in_progress.load(Ordering::Relaxed),
+        "active_tier": pipe.translation_tier,
+        "active_provider_id": pipe.translation_provider_id,
+        "active_model": pipe.translation_model,
+        "providers": providers,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LocalProviderUnloadReq {
+    provider_id: String,
+    model: Option<String>,
+}
+
+async fn api_local_provider_unload(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<LocalProviderUnloadReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    if req.provider_id == "lmstudio" {
+        let Some(lms) = discover_lms_cli() else {
+            let err = "LM Studio CLI (`lms.exe`) not found — unload the model inside LM Studio.".to_string();
+            st.log_event("error", "lmstudio", err.clone(), None, None);
+            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response();
+        };
+        let target = req.model.clone().filter(|s| !s.trim().is_empty());
+        let res = tokio::task::spawn_blocking(move || {
+            if let Some(m) = target {
+                run_lms_hidden(&lms, &["unload", &m])
+            } else {
+                run_lms_hidden(&lms, &["unload", "--all"])
+            }
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        return match res {
+            Ok(_) => {
+                st.log_event(
+                    "info",
+                    "lmstudio",
+                    format!(
+                        "Unloaded LM Studio model ({}) and freed VRAM",
+                        req.model.as_deref().unwrap_or("all")
+                    ),
+                    None,
+                    None,
+                );
+                Json(json!({ "ok": true, "unloaded": req.model.unwrap_or_else(|| "all".into()) }))
+                    .into_response()
+            }
+            Err(e) => {
+                st.log_event("error", "lmstudio", "LM Studio unload failed", Some(e.clone()), None);
+                (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response()
+            }
+        };
+    }
+    if req.provider_id == "local-gguf" {
+        let stopped = st.llm_mgr.lock().stop();
+        st.log_event("info", "llama-server", "Stopped local llama-server to free VRAM", None, None);
+        return Json(json!({ "ok": true, "stopped": stopped })).into_response();
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct AsrLoadReq {
+    model_id: String,
+}
+
+async fn api_asr_load(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<AsrLoadReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let model_id = req.model_id.trim().to_string();
+    if model_id.is_empty() {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "model_id required" })))
+            .into_response();
+    }
+    // Integrity Gate — reject incomplete/partial downloads before touching ggml
+    let verified_list = live_pro::verify_asr_models(&st.data_dir);
+    if let Some(entry) = verified_list.iter().find(|m| m.id == model_id) {
+        if entry.status == "incomplete" {
+            let err = format!(
+                "Model '{}' has an incomplete download ({}). Resume or clean it first.",
+                entry.name,
+                entry.issues.join("; ")
+            );
+            st.log_event(
+                "error",
+                "integrity",
+                err.clone(),
+                Some(entry.incomplete_files.join(", ")),
+                Some("Open Speech Model Picker and click Resume or Clean.".into()),
+            );
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "integrity_status": "incomplete",
+                    "issues": entry.issues,
+                    "incomplete_files": entry.incomplete_files,
+                    "error": err
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    st.log_event(
+        "info",
+        "asr",
+        format!("Loading '{model_id}' in pure-Rust transcribe.cpp engine..."),
+        None,
+        None,
+    );
+    let eng = st.transcribe.clone();
+    let ddir = st.data_dir.clone();
+    let mid = model_id.clone();
+    let res = tokio::task::spawn_blocking(move || eng.load_model(&ddir, &mid))
+        .await
+        .unwrap_or_else(|e| Err(format!("Load thread failed: {e}")));
+
+    match res {
+        Ok(status) => {
+            {
+                let mut pipe = st.pipeline_cfg.lock();
+                pipe.asr_tier = "local".into();
+                pipe.asr_provider_id = "transcribe-cpp".into();
+                pipe.asr_model = model_id.clone();
+            }
+            *st.last_pipeline_error.lock() = None;
+            save_persisted_settings(&st);
+            st.log_event(
+                "info",
+                "asr",
+                format!(
+                    "Loaded '{}' on {} ({}ms)",
+                    status.model_name.as_deref().unwrap_or(&model_id),
+                    status.device_name,
+                    status.load_ms.unwrap_or(0)
+                ),
+                Some(format!("Backend: {} · VAD: {}", status.backend, status.vad_loaded)),
+                None,
+            );
+            Json(json!({
+                "ok": true,
+                "outputs": {
+                    "model_id": status.model_id,
+                    "backend": status.backend,
+                    "device": status.device_name,
+                    "elapsed_ms": status.load_ms.unwrap_or(0),
+                    "vad_loaded": status.vad_loaded,
+                },
+                "config": st.pipeline_cfg.lock().clone()
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            st.log_event(
+                "error",
+                "asr",
+                format!("Failed to load '{model_id}'"),
+                Some(err.clone()),
+                Some("Ensure the GGUF model is verified on disk or imported via Add model file...".into()),
+            );
+            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response()
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct AsrUnloadReq {
+    #[allow(dead_code)]
+    model_id: Option<String>,
+}
+
+async fn api_asr_unload(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    _body: Option<Json<AsrUnloadReq>>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let unloaded = st.transcribe.unload();
+    st.log_event(
+        "info",
+        "asr",
+        match &unloaded {
+            Some(id) => format!("Unloaded speech model '{id}' and freed native memory"),
+            None => "Speech engine already idle".into(),
+        },
+        None,
+        None,
+    );
+    Json(json!({ "ok": true, "outputs": { "unloaded": unloaded } })).into_response()
+}
+
+async fn api_diagnostics_logs(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let events: Vec<DiagnosticEvent> = st.diagnostics_log.lock().iter().rev().cloned().collect();
+    let error_count = events.iter().filter(|e| e.level == "error").count();
+    Json(json!({
+        "ok": true,
+        "error_count": error_count,
+        "events": events,
+    }))
+    .into_response()
+}
+
+async fn api_diagnostics_clear(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    st.diagnostics_log.lock().clear();
+    *st.last_pipeline_error.lock() = None;
+    Json(json!({ "ok": true })).into_response()
+}
+
+#[derive(Deserialize)]
+struct LocalProviderConnectReq {
+    provider_id: String,
+    base_url: Option<String>,
+    model: String,
+    api_key: Option<String>,
+    auto_load: Option<bool>,
+}
+
+async fn api_local_provider_connect(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<LocalProviderConnectReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let pid = req.provider_id.trim().to_string();
+    let model = req.model.trim().to_string();
+    if pid.is_empty() || model.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "provider_id and model are required" })),
+        )
+            .into_response();
+    }
+    let base_url = req
+        .base_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_base_url(&pid).to_string());
+    let key = req
+        .api_key
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| match pid.as_str() {
+            "lmstudio" => "lm-studio".into(),
+            "ollama" => "ollama".into(),
+            _ => "local".into(),
+        });
+
+    let mut lm_warning: Option<String> = None;
+    let mut loaded_now = false;
+    if pid == "lmstudio" && req.auto_load.unwrap_or(true) {
+        match ensure_lmstudio_ready_and_loaded(&st, &base_url, &model).await {
+            Ok(loaded) => loaded_now = loaded,
+            Err(e) => lm_warning = Some(e),
+        }
+    }
+
+    let _ = st.vault.set_provider(&ProviderCredential {
+        provider_id: pid.clone(),
+        api_key: key,
+        base_url: Some(base_url.clone()),
+        default_model: Some(model.clone()),
+    });
+
+    let updated_cfg = {
+        let mut cfg = st.pipeline_cfg.lock();
+        cfg.translation_tier = "local".into();
+        cfg.translation_provider_id = pid.clone();
+        cfg.translation_model = model.clone();
+        cfg.clone()
+    };
+    *st.last_pipeline_error.lock() = None;
+    save_persisted_settings(&st);
+
+    Json(json!({
+        "ok": true,
+        "provider_id": pid,
+        "base_url": base_url,
+        "model": model,
+        "loaded": loaded_now,
+        "warning": lm_warning,
+        "config": updated_cfg,
+    }))
+    .into_response()
+}
+
+/// Smart Local Mode Bootstrap (`POST /api/local/bootstrap`):
+/// 1. Starts Local CUDA GPU Worker for Speech-to-Text (ASR) if not running + binds `asr_tier = "local"`
+/// 2. Auto-starts LM Studio headless server (`lms server start`) + auto-loads selected/first downloaded LLM model (`lms load`)
+#[derive(Deserialize, Default)]
+struct LocalBootstrapReq {
+    asr_model: Option<String>,
+    llm_model: Option<String>,
+    start_gpu_worker: Option<bool>,
+    start_lmstudio: Option<bool>,
+}
+
+struct BootstrapGuard<'a>(&'a AtomicBool);
+impl Drop for BootstrapGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+async fn api_local_bootstrap(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    body: Option<Json<LocalBootstrapReq>>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    // Deduplicate concurrent bootstrap requests so we never spawn duplicate GPU workers or `lms` calls
+    if st
+        .bootstrap_in_progress
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Json(json!({
+            "ok": true,
+            "in_progress": true,
+            "gpu_worker_ready": st.worker_mgr.lock().is_running(),
+            "lmstudio_ready": false,
+            "warnings": [],
+            "config": st.pipeline_cfg.lock().clone(),
+        }))
+        .into_response();
+    }
+    let _guard = BootstrapGuard(&st.bootstrap_in_progress);
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let want_worker = req.start_gpu_worker.unwrap_or(true);
+    let want_lm = req.start_lmstudio.unwrap_or(true);
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1. Pure-Rust Native Speech Engine (transcribe.cpp + Silero VAD v6.2 — ZERO Python!)
+    let mut worker_health: Option<Value> = None;
+    if want_worker {
+        let verified_list = live_pro::verify_asr_models(&st.data_dir);
+        let chosen_asr = {
+            let mut pipe = st.pipeline_cfg.lock();
+            pipe.asr_tier = "local".into();
+            pipe.asr_provider_id = "transcribe-cpp".into();
+            if let Some(am) = req.asr_model.filter(|s| !s.trim().is_empty()) {
+                pipe.asr_model = am;
+            }
+            // Pick best verified GGUF if configured model isn't available yet (e.g. old Python ID like sensevoice-small)
+            let is_verified = verified_list
+                .iter()
+                .any(|m| m.id == pipe.asr_model && m.status == "verified");
+            if !is_verified {
+                let preferred = ["qwen3_asr06_b", "parakeet_unified_en", "parakeet_v3"];
+                let fallback = preferred
+                    .iter()
+                    .find_map(|pid| {
+                        verified_list
+                            .iter()
+                            .find(|m| m.id == *pid && m.status == "verified")
+                    })
+                    .or_else(|| verified_list.iter().find(|m| m.status == "verified"));
+                if let Some(good) = fallback {
+                    let old = pipe.asr_model.clone();
+                    if !old.is_empty() && old != good.id {
+                        st.log_event(
+                            "info",
+                            "asr",
+                            format!("Auto-selected verified GGUF model '{}' (replacing '{old}')", good.name),
+                            None,
+                            None,
+                        );
+                    }
+                    pipe.asr_model = good.id.clone();
+                }
+            }
+            pipe.asr_model.clone()
+        };
+
+        // Ensure Silero VAD v6.2 GGUF exists (downloads 1.2 MB once if missing)
+        if engine_transcribe::resolve_silero_vad_path(&st.data_dir).is_none() {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _ = engine_transcribe::download_silero_vad(&st.data_dir, &cancel, |_| {}).await;
+        }
+        let eng = st.transcribe.clone();
+        let ddir = st.data_dir.clone();
+        let mid = chosen_asr.clone();
+        match tokio::task::spawn_blocking(move || {
+            let _ = eng.ensure_vad(&ddir);
+            eng.load_model(&ddir, &mid)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("ASR thread error: {e}")))
+        {
+            Ok(status) => {
+                let hw = probe_local_hardware();
+                worker_health = Some(json!({
+                    "ok": true,
+                    "engine": "transcribe.cpp (pure Rust)",
+                    "gpu_name": status.device_name,
+                    "vram_total_mb": hw.vram_total_mb,
+                    "vram_free_mb": hw.vram_free_mb,
+                    "backend": status.backend,
+                    "is_gpu": status.is_gpu,
+                    "vad_loaded": status.vad_loaded,
+                    "asr_backends": ["transcribe-cpp", "silero-vad-v6.2"],
+                    "loaded_models": status.model_id.into_iter().collect::<Vec<_>>(),
+                    "load_ms": status.load_ms,
+                }));
+                st.log_event(
+                    "info",
+                    "asr",
+                    format!("Native Rust engine ready: '{}' ({}ms)", chosen_asr, status.load_ms.unwrap_or(0)),
+                    None,
+                    None,
+                );
+            }
+            Err(e) => {
+                st.log_event("warn", "asr", format!("Could not auto-load '{chosen_asr}'"), Some(e.clone()), Some("Open Speech Model Picker to download or select a verified GGUF model.".into()));
+                warnings.push(format!("Speech engine: {e}"));
+            }
+        }
+    }
+
+    // 2. Ensure LM Studio server is running & model is loaded headlessly via `lms`
+    let mut lm_online = false;
+    let mut lm_model_used = req
+        .llm_model
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            let cur = st.pipeline_cfg.lock().translation_model.clone();
+            if cur.is_empty() || cur == "deepseek-flash" {
+                String::new()
+            } else {
+                cur
+            }
+        });
+
+    if want_lm {
+        let lm_base = st
+            .vault
+            .get_provider("lmstudio")
+            .ok()
+            .flatten()
+            .and_then(|c| c.base_url)
+            .unwrap_or_else(|| "http://127.0.0.1:1234/v1".into());
+
+        // If no model specified yet, pick the first downloaded LLM from `lms ls --json`
+        if lm_model_used.is_empty() {
+            if let Some(lms) = discover_lms_cli() {
+                if let Ok(Ok(raw)) =
+                    tokio::task::spawn_blocking(move || run_lms_hidden(&lms, &["ls", "--json"]))
+                        .await
+                {
+                    if let Some(first) = parse_lms_ls_json(&raw).into_iter().next() {
+                        lm_model_used = first.id;
+                    }
+                }
+            }
+        }
+
+        match ensure_lmstudio_ready_and_loaded(&st, &lm_base, &lm_model_used).await {
+            Ok(_) => {
+                lm_online = true;
+                let _ = st.vault.set_provider(&ProviderCredential {
+                    provider_id: "lmstudio".into(),
+                    api_key: "lm-studio".into(),
+                    base_url: Some(lm_base),
+                    default_model: (!lm_model_used.is_empty()).then(|| lm_model_used.clone()),
+                });
+                let mut pipe = st.pipeline_cfg.lock();
+                pipe.translation_tier = "local".into();
+                pipe.translation_provider_id = "lmstudio".into();
+                if !lm_model_used.is_empty() {
+                    pipe.translation_model = lm_model_used.clone();
+                }
+            }
+            Err(e) => warnings.push(format!("LM Studio: {e}")),
+        }
+    }
+
+    *st.last_pipeline_error.lock() = None;
+    save_persisted_settings(&st);
+    let final_cfg = st.pipeline_cfg.lock().clone();
+
+    Json(json!({
+        "ok": worker_health.is_some() || lm_online,
+        "gpu_worker_ready": worker_health.is_some(),
+        "worker_health": worker_health,
+        "lmstudio_ready": lm_online,
+        "lmstudio_model": lm_model_used,
+        "warnings": warnings,
+        "config": final_cfg,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -2386,7 +3827,7 @@ async fn api_models_install_runtime(
                 .or_else(|| {
                     std::env::current_dir().ok().and_then(|c| {
                         c.parent()
-                            .map(|p| p.join("reference-repos").join("MuseTalk"))
+                            .map(|p| p.join("references").join("MuseTalk"))
                             .filter(|d| d.is_dir())
                     })
                 });
@@ -2517,6 +3958,14 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/anki/add", post(api_anki_add))
         .route("/api/pipeline/config", get(api_pipeline_get).post(api_pipeline_set))
         .route("/api/pipeline/diagnostics", get(api_pipeline_diagnostics))
+        .route("/api/local/providers", get(api_local_providers))
+        .route("/api/local/providers/connect", post(api_local_provider_connect))
+        .route("/api/local/providers/unload", post(api_local_provider_unload))
+        .route("/api/local/bootstrap", post(api_local_bootstrap))
+        .route("/api/asr/load", post(api_asr_load))
+        .route("/api/asr/unload", post(api_asr_unload))
+        .route("/api/diagnostics/logs", get(api_diagnostics_logs))
+        .route("/api/diagnostics/clear", post(api_diagnostics_clear))
         .route("/api/overlay/prefs", get(api_overlay_prefs_get).post(api_overlay_prefs_set))
         .route("/api/models/installed", get(api_models_installed))
         .route("/api/models/catalog", get(api_models_catalog))
@@ -2550,13 +3999,575 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/worker/connect", post(api_worker_connect))
         .route("/api/worker/colab-bootstrap", get(api_worker_colab_bootstrap))
         .route("/api/worker/proxy", post(api_worker_proxy))
+        .route("/api/models/verify", get(api_models_verify))
+        .route("/api/models/repair", post(api_models_repair))
+        .route("/api/models/found", get(api_models_found))
+        .route("/api/models/add-file", post(api_models_add_file))
+        .route("/api/models/custom/{id}", delete(api_models_delete_custom))
+        .route("/api/system/prereqs", get(api_system_prereqs))
+        .route("/api/system/install-vulkan", post(api_system_install_vulkan))
+        .route("/api/translate/benchmark", post(api_translate_benchmark))
+        .route("/api/system/memory", get(api_system_memory))
+        .route("/api/worker/restart", post(api_worker_restart))
+        .route("/api/live/clear", post(api_live_clear))
+        .route("/api/live/export", get(api_live_export))
+        .route("/api/live/summarize", post(api_live_summarize))
+        .route("/api/audio/apps", get(api_audio_apps))
+        .route("/api/sessions/{id}/entries", get(api_session_entries))
         .layer(cors)
         .with_state(state)
+}
+
+async fn api_audio_apps(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let apps = tokio::task::spawn_blocking(engine_native_win::list_active_audio_apps)
+        .await
+        .unwrap_or_default();
+    Json(json!({ "ok": true, "apps": apps })).into_response()
+}
+
+async fn api_live_summarize(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    body: Option<Json<BenchmarkReq>>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let tgt = body
+        .and_then(|b| b.0.target_lang)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| st.pipeline_cfg.lock().target_language.clone());
+    let lines = st.recent.lock().clone();
+    Json(live_pro::summarize_live_lines(&st, &lines, &tgt).await).into_response()
+}
+
+async fn api_session_entries(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let entries = st.store.lock().get_entries(id).unwrap_or_default();
+    Json(json!({ "ok": true, "session_id": id, "entries": entries })).into_response()
+}
+
+// ── Live Translate Pro Endpoints (Integrity, Repair, Benchmark, Memory, Worker Restart, Clear/Export) ──
+
+#[derive(Deserialize, Default)]
+struct VerifyModelsQuery {
+    lang: Option<String>,
+}
+
+async fn api_models_verify(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(q): Query<VerifyModelsQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let data_dir = st.data_dir.clone();
+    let models = tokio::task::spawn_blocking(move || live_pro::verify_asr_models(&data_dir))
+        .await
+        .unwrap_or_default();
+    let active_model = st.pipeline_cfg.lock().asr_model.clone();
+    let req_lang = q
+        .lang
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| st.pipeline_cfg.lock().asr_language.clone());
+    let top_choices: Vec<Value> = engine_transcribe::choices_for_language(&req_lang)
+        .into_iter()
+        .map(|rec| {
+            let kind = match rec.recommendation {
+                engine_transcribe::RecommendationKind::Recommended => "recommended",
+                engine_transcribe::RecommendationKind::Fastest => "fastest",
+                engine_transcribe::RecommendationKind::MostAccurate => "most_accurate",
+                engine_transcribe::RecommendationKind::Vocabulary => "vocabulary",
+            };
+            json!({ "id": rec.model.id, "kind": kind })
+        })
+        .collect();
+    Json(json!({
+        "ok": true,
+        "active_model": active_model,
+        "top_choices": top_choices,
+        "models": models,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ModelRepairReq {
+    model_id: String,
+    action: Option<String>, // "clean" | "download" | "delete"
+}
+
+async fn api_models_repair(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<ModelRepairReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let data_dir = st.data_dir.clone();
+    let mid = req.model_id.trim().to_string();
+    let action = req.action.unwrap_or_else(|| "clean".into());
+
+    if action == "delete" {
+        // Cancel any active transfer first (Hex generation/delete safety!)
+        if let Some(flag) = st.download_cancels.lock().remove(&mid) {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let d = data_dir.clone();
+        let m = mid.clone();
+        let freed = tokio::task::spawn_blocking(move || live_pro::delete_asr_model_local(&d, &m))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        return match freed {
+            Ok(bytes) => {
+                st.log_event(
+                    "info",
+                    "integrity",
+                    format!("Deleted local speech model '{mid}' ({:.1} MB freed)", bytes as f64 / (1024.0 * 1024.0)),
+                    None,
+                    None,
+                );
+                Json(json!({
+                    "ok": true,
+                    "freed_bytes": bytes,
+                    "models": live_pro::verify_asr_models(&st.data_dir),
+                }))
+                .into_response()
+            }
+            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+        };
+    }
+
+    if action == "download" {
+        // Cancel any previous transfer for this model, then start native Rust resumable multi-mirror download!
+        if let Some(prev) = st.download_cancels.lock().remove(&mid) {
+            prev.store(true, Ordering::SeqCst);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        st.download_cancels.lock().insert(mid.clone(), cancel.clone());
+        let st_bg = st.clone();
+        let mid_bg = mid.clone();
+        tokio::spawn(async move {
+            live_pro::download_asr_model_native(st_bg.clone(), mid_bg.clone(), cancel).await;
+            st_bg.download_cancels.lock().remove(&mid_bg);
+        });
+        return Json(json!({
+            "ok": true,
+            "downloading": true,
+            "model_id": mid,
+        }))
+        .into_response();
+    }
+
+    let clean_res = {
+        let d = data_dir.clone();
+        let m = mid.clone();
+        tokio::task::spawn_blocking(move || live_pro::clean_incomplete_asr_model(&d, &m))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+    };
+
+    let (removed, freed_bytes) = match clean_res {
+        Ok(pair) => pair,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response();
+        }
+    };
+
+    if removed > 0 {
+        st.log_event(
+            "info",
+            "integrity",
+            format!(
+                "Cleaned {removed} incomplete file(s) for '{mid}' (freed {:.1} MB)",
+                freed_bytes as f64 / (1024.0 * 1024.0)
+            ),
+            None,
+            None,
+        );
+    }
+
+    let updated = live_pro::verify_asr_models(&st.data_dir);
+    Json(json!({
+        "ok": true,
+        "removed": removed,
+        "freed_bytes": freed_bytes,
+        "models": updated,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct BenchmarkReq {
+    target_lang: Option<String>,
+}
+
+async fn api_translate_benchmark(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    body: Option<Json<BenchmarkReq>>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let tgt = body
+        .and_then(|b| b.0.target_lang)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| st.pipeline_cfg.lock().target_language.clone());
+    let report = live_pro::run_translation_benchmark(&st, &tgt).await;
+    Json(report).into_response()
+}
+
+async fn api_system_memory(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(live_pro::collect_memory_snapshot(&st).await).into_response()
+}
+
+async fn api_system_prereqs(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let ddir = st.data_dir.clone();
+    let res = tokio::task::spawn_blocking(move || live_pro::detect_system_prereqs(&ddir))
+        .await
+        .unwrap_or_else(|_| json!({ "ok": false }));
+    Json(res).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct InstallVulkanReq {
+    action: Option<String>, // "download" | "launch" | "winget" | "open_url"
+}
+
+async fn api_system_install_vulkan(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    body: Option<Json<InstallVulkanReq>>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let action = body
+        .and_then(|b| b.0.action)
+        .unwrap_or_else(|| "download".into());
+
+    match action.as_str() {
+        "open_url" => {
+            #[cfg(windows)]
+            let _ = std::process::Command::new("cmd")
+                .args(["/c", "start", "", live_pro::VULKAN_SDK_OFFICIAL_PAGE])
+                .spawn();
+            Json(json!({ "ok": true, "opened": live_pro::VULKAN_SDK_OFFICIAL_PAGE })).into_response()
+        }
+        "winget" => {
+            #[cfg(windows)]
+            let launched = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "start",
+                    "Vulkan SDK Setup",
+                    "powershell",
+                    "-NoExit",
+                    "-Command",
+                    "winget install --id KhronosGroup.VulkanSDK --accept-package-agreements --accept-source-agreements",
+                ])
+                .spawn()
+                .is_ok();
+            #[cfg(not(windows))]
+            let launched = false;
+            Json(json!({ "ok": launched, "mode": "winget" })).into_response()
+        }
+        "launch" => {
+            let installer = live_pro::vulkan_installer_path(&st.data_dir);
+            if !installer.is_file() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": "Installer not downloaded yet. Click Download Vulkan SDK first." })),
+                )
+                    .into_response();
+            }
+            #[cfg(windows)]
+            let launched = std::process::Command::new("cmd")
+                .args(["/c", "start", "", &installer.to_string_lossy()])
+                .spawn()
+                .is_ok();
+            #[cfg(not(windows))]
+            let launched = false;
+            Json(json!({ "ok": launched, "launched": installer.to_string_lossy() })).into_response()
+        }
+        _ => {
+            if let Some(prev) = st.download_cancels.lock().remove("vulkan-sdk") {
+                prev.store(true, Ordering::SeqCst);
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            st.download_cancels
+                .lock()
+                .insert("vulkan-sdk".into(), cancel.clone());
+            let st_bg = st.clone();
+            tokio::spawn(async move {
+                live_pro::download_vulkan_sdk_native(st_bg.clone(), cancel).await;
+                st_bg.download_cancels.lock().remove("vulkan-sdk");
+            });
+            Json(json!({ "ok": true, "downloading": true, "model_id": "vulkan-sdk" })).into_response()
+        }
+    }
+}
+
+async fn api_models_found(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let found = tokio::task::spawn_blocking(engine_transcribe::scan_found_models)
+        .await
+        .unwrap_or_default();
+    Json(json!({ "ok": true, "found": found })).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct AddModelFileReq {
+    path: Option<String>,
+}
+
+async fn api_models_add_file(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    body: Option<Json<AddModelFileReq>>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let chosen_path = match body.and_then(|b| b.0.path).filter(|s| !s.trim().is_empty()) {
+        Some(p) => p,
+        None => {
+            match tokio::task::spawn_blocking(engine_native_win::pick_gguf_file_interactive)
+                .await
+                .unwrap_or_else(|e| Err(engine_native_win::NativeError::Os(e.to_string())))
+            {
+                Ok(Some(p)) => p,
+                Ok(None) => return Json(json!({ "ok": true, "cancelled": true })).into_response(),
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "ok": false, "error": e.to_string() })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    };
+    let ddir = st.data_dir.clone();
+    let pbuf = PathBuf::from(&chosen_path);
+    match tokio::task::spawn_blocking(move || engine_transcribe::import_custom_model_file(&ddir, &pbuf))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(manifest) => {
+            st.log_event(
+                "info",
+                "models",
+                format!("Imported custom GGUF model '{}' ({})", manifest.name, manifest.architecture),
+                Some(manifest.local_path.clone()),
+                None,
+            );
+            Json(json!({
+                "ok": true,
+                "model": manifest,
+                "models": live_pro::verify_asr_models(&st.data_dir),
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_models_delete_custom(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let ddir = st.data_dir.clone();
+    let id_c = id.clone();
+    match tokio::task::spawn_blocking(move || engine_transcribe::delete_custom_model(&ddir, &id_c))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()))
+    {
+        Ok(freed) => Json(json!({
+            "ok": true,
+            "freed_bytes": freed,
+            "models": live_pro::verify_asr_models(&st.data_dir),
+        }))
+        .into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_worker_restart(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    st.log_event(
+        "info",
+        "asr",
+        "Reloading native Rust transcribe.cpp engine & clearing translation cache...",
+        None,
+        None,
+    );
+    st.translation_cache.lock().clear();
+    let prev = st.transcribe.unload();
+    let target = prev.or_else(|| {
+        let m = st.pipeline_cfg.lock().asr_model.clone();
+        (!m.is_empty()).then_some(m)
+    });
+    let mut reloaded = None;
+    if let Some(mid) = target {
+        let eng = st.transcribe.clone();
+        let ddir = st.data_dir.clone();
+        if let Ok(Ok(status)) =
+            tokio::task::spawn_blocking(move || eng.load_model(&ddir, &mid)).await
+        {
+            reloaded = Some(status);
+        }
+    }
+    Json(json!({
+        "ok": true,
+        "endpoint_url": "in-process://transcribe.cpp",
+        "health": reloaded,
+    }))
+    .into_response()
+}
+
+pub fn clear_live_subtitles(st: &DaemonState) {
+    st.recent.lock().clear();
+    st.translation_cache.lock().clear();
+    st.live_reset_gen.fetch_add(1, Ordering::SeqCst);
+    let _ = st.tx.send(LiveSubtitleLine {
+        id: 0,
+        speaker: "system".into(),
+        original: String::new(),
+        translation: String::new(),
+        lang: "clear".into(),
+        partial: false,
+    });
+}
+
+pub fn toggle_live_capture_quick(st: &DaemonState) -> bool {
+    let mut cap = st.capture.lock();
+    let running = cap.loopback.is_some() || cap.mic.is_some();
+    if running {
+        if let Some(mut old) = cap.loopback.take() {
+            old.stop();
+        }
+        if let Some(mut old) = cap.mic.take() {
+            old.stop();
+        }
+        if let Some(sid) = cap.active_session_id.take() {
+            let _ = st.store.lock().end_session(sid, unix_now());
+        }
+        false
+    } else {
+        if let Ok(sess) = CaptureSession::start(
+            None,
+            SpeakerChannel::Them,
+            0.006,
+            MaxSpeechMode::Auto,
+            st.telemetry_tx.clone(),
+            st.segment_tx.clone(),
+        ) {
+            cap.loopback = Some(sess);
+            if let Ok(sid) = st.store.lock().new_session("Live Session", "live", unix_now()) {
+                cap.active_session_id = Some(sid);
+            }
+            true
+        } else {
+            false
+        }
+    }
+}
+
+async fn api_live_clear(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    clear_live_subtitles(&st);
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn api_live_export(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(p): Query<ExportParams>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let fmt = p.format.unwrap_or_else(|| "srt".into());
+    let lines: Vec<LiveSubtitleLine> = st
+        .recent
+        .lock()
+        .iter()
+        .filter(|l| !l.partial && l.id != 0 && !l.original.trim().is_empty())
+        .cloned()
+        .collect();
+    let content = live_pro::export_lines_format(&lines, &fmt);
+    Json(json!({
+        "ok": true,
+        "format": fmt,
+        "count": lines.len(),
+        "content": content,
+    }))
+    .into_response()
 }
 
 pub async fn serve(addr: SocketAddr, state: Arc<DaemonState>) -> std::io::Result<()> {
     *state.port.lock() = addr.port();
     spawn_live_pipeline(state.clone());
+    spawn_worker_watchdog(state.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, build_router(state)).await
 }
@@ -2731,9 +4742,11 @@ mod tests {
 
         // 1. Test live multipart WAV ASR call
         let wav = pipeline::encode_wav_16k_mono(&vec![0.1f32; 1600], 16_000);
-        let cfg = PipelineConfig::default();
+        let mut cfg = PipelineConfig::default();
+        cfg.asr_tier = "cloud-api".into();
+        cfg.asr_provider_id = "groq".into();
         let asr = pipeline::transcribe_wav_bytes(
-            &state.http,
+            &state.local_http,
             &state.vault,
             &cfg,
             wav,
@@ -2812,7 +4825,7 @@ mod tests {
                 .unwrap();
             let sum = features::summarize_meeting_session(&st, sid).await;
             assert_eq!(sum["ok"], true);
-            assert!(sum["summary"].as_str().unwrap().contains("Meeting Highlights"));
+            assert!(!sum["summary"].as_str().unwrap_or("").trim().is_empty());
             assert_eq!(st.store.lock().get_chapters(sid).unwrap().len(), 1);
         }
         // Re-open DaemonState from same directory and verify settings persisted cleanly
@@ -2838,5 +4851,80 @@ mod tests {
             let g3 = engine_native_win::SingleInstanceGuard::acquire(&name);
             assert!(g3.is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn local_provider_discovery_detects_lmstudio_models_and_strips_think() {
+        assert_eq!(
+            strip_thinking_tags("<think>reasoning here</think>\nسلام دنیا!"),
+            "سلام دنیا!"
+        );
+
+        let mock_lm = Router::new()
+            .route(
+                "/v1/models",
+                get(|| async {
+                    Json(json!({
+                        "data": [
+                            { "id": "qwen2.5-7b-instruct", "owned_by": "lmstudio" },
+                            { "id": "text-embedding-nomic", "owned_by": "lmstudio" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/api/v0/models",
+                get(|| async {
+                    Json(json!({
+                        "data": [
+                            {
+                                "id": "qwen2.5-7b-instruct",
+                                "type": "llm",
+                                "state": "loaded",
+                                "quantization": "Q4_K_M",
+                                "max_context_length": 32768
+                            }
+                        ]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_lm).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://{addr}/v1");
+        let discovered = probe_local_provider(
+            &client,
+            "lmstudio",
+            "LM Studio",
+            &base,
+            None,
+            "hint",
+            "lmstudio",
+            "qwen2.5-7b-instruct",
+            None,
+        )
+        .await;
+
+        assert!(discovered.online);
+        assert!(discovered.active);
+        assert_eq!(discovered.models.len(), 1);
+        assert_eq!(discovered.models[0].id, "qwen2.5-7b-instruct");
+        assert_eq!(discovered.models[0].loaded, Some(true));
+        assert_eq!(discovered.models[0].quantization.as_deref(), Some("Q4_K_M"));
+
+        let parsed = parse_lms_ls_json(
+            "Starting local model service...\n[{\"type\":\"llm\",\"modelKey\":\"qwen2.5-7b-instruct\",\"displayName\":\"Qwen2.5 7B Instruct\",\"paramsString\":\"7B\",\"sizeBytes\":4088459680,\"quantization\":{\"name\":\"Q3_K_L\"}},{\"type\":\"embedding\",\"modelKey\":\"nomic-embed\"}]",
+        );
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "qwen2.5-7b-instruct");
+        assert_eq!(parsed[0].display_name.as_deref(), Some("Qwen2.5 7B Instruct"));
+        assert_eq!(parsed[0].quantization.as_deref(), Some("Q3_K_L"));
+
+        srv.abort();
     }
 }

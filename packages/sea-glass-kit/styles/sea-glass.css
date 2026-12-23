@@ -366,6 +366,8 @@
 
 /* Dusk: the room gets warmer and the shadows deeper */
 [data-sg-mode="dusk"] .sg {
+  --sg-sx: 2.07;
+  --sg-sy: 11.27;
   --sg-sh: color-mix(in srgb, var(--sg-ink) 46%, #1c1410);
 }
 

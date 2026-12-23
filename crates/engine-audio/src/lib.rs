@@ -40,9 +40,12 @@ pub struct AudioTelemetry {
     pub channel: SpeakerChannel,
     pub rms: f32,
     pub peak: f32,
+    pub dbfs: f32,
+    pub peak_dbfs: f32,
     pub speaking: bool,
     pub buffer_sec: f32,
     pub max_speech_sec: f32,
+    pub device_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -144,18 +147,31 @@ pub fn compute_rms_peak(samples: &[f32]) -> (f32, f32) {
     ((sum_sq / samples.len() as f32).sqrt(), peak)
 }
 
-/// Stateful speech segmenter combining energy VAD + `AdaptiveMaxSpeech` (3–8s auto or fixed).
+pub fn rms_to_dbfs(rms: f32) -> f32 {
+    if rms <= 1e-6 {
+        -60.0
+    } else {
+        (20.0 * rms.log10()).clamp(-60.0, 0.0)
+    }
+}
+
+/// Stateful speech segmenter combining energy VAD + LiveTranslate's Progressive Silence,
+/// Adaptive Silence (P75), Backtrack Valley Split, and Short-Segment Soft-Merge.
 pub struct SpeechSegmenter {
     pub channel: SpeakerChannel,
     pub energy_threshold: f32,
     pub silence_limit_sec: f32,
     pub partial_interval_sec: f32,
     pub adaptive: AdaptiveMaxSpeech,
+    pub device_name: String,
     buffer: Vec<f32>,
+    chunk_rms_history: Vec<(usize, f32)>,
+    pause_history_sec: Vec<f32>,
     speaking: bool,
     silence_samples: usize,
     utterance_id: u64,
     last_partial_samples: usize,
+    peak_hold_dbfs: f32,
 }
 
 impl SpeechSegmenter {
@@ -163,38 +179,85 @@ impl SpeechSegmenter {
         Self {
             channel,
             energy_threshold,
-            silence_limit_sec: 0.75,
+            silence_limit_sec: 0.70,
             partial_interval_sec: 1.2,
-            adaptive: AdaptiveMaxSpeech::new(mode, 0.6, 8.0),
+            adaptive: AdaptiveMaxSpeech::new(mode, 0.5, 6.5),
+            device_name: String::new(),
             buffer: Vec::new(),
+            chunk_rms_history: Vec::new(),
+            pause_history_sec: Vec::new(),
             speaking: false,
             silence_samples: 0,
             utterance_id: 1,
             last_partial_samples: 0,
+            peak_hold_dbfs: -60.0,
+        }
+    }
+
+    pub fn is_speaking(&self) -> bool {
+        self.speaking
+    }
+
+    /// Progressive & adaptive silence threshold (ported from LiveTranslate vad_processor.py):
+    /// Longer speech buffers accept progressively shorter pauses for snappy low-latency cuts.
+    fn effective_silence_limit(&self, buf_sec: f32) -> f32 {
+        let base = if self.pause_history_sec.len() >= 4 {
+            let mut sorted = self.pause_history_sec.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let p75 = sorted[((sorted.len() as f32 * 0.75) as usize).min(sorted.len() - 1)];
+            (p75 * 1.2).clamp(0.32, 1.4)
+        } else {
+            self.silence_limit_sec
+        };
+        if buf_sec >= 6.0 {
+            (base * 0.35).max(0.22)
+        } else if buf_sec >= 3.0 {
+            (base * 0.55).max(0.28)
+        } else {
+            base
         }
     }
 
     pub fn push_16k(&mut self, chunk: &[f32]) -> (AudioTelemetry, Option<CapturedSegment>) {
         let (rms, peak) = compute_rms_peak(chunk);
+        let dbfs = rms_to_dbfs(rms);
+        if dbfs >= self.peak_hold_dbfs {
+            self.peak_hold_dbfs = dbfs;
+        } else {
+            self.peak_hold_dbfs = (self.peak_hold_dbfs - 0.6).max(dbfs);
+        }
+
         let is_speech = rms >= self.energy_threshold;
         let mut emitted = None;
 
         if is_speech {
+            if self.speaking && self.silence_samples > 0 {
+                let pause_sec = self.silence_samples as f32 / TARGET_SAMPLE_RATE as f32;
+                if pause_sec >= 0.12 {
+                    self.pause_history_sec.push(pause_sec);
+                    if self.pause_history_sec.len() > 16 {
+                        self.pause_history_sec.remove(0);
+                    }
+                }
+            }
             self.speaking = true;
             self.silence_samples = 0;
             self.buffer.extend_from_slice(chunk);
+            self.chunk_rms_history.push((self.buffer.len(), rms));
         } else if self.speaking {
             self.buffer.extend_from_slice(chunk);
+            self.chunk_rms_history.push((self.buffer.len(), rms));
             self.silence_samples += chunk.len();
+            let buf_sec = self.buffer.len() as f32 / TARGET_SAMPLE_RATE as f32;
             let silence_sec = self.silence_samples as f32 / TARGET_SAMPLE_RATE as f32;
-            if silence_sec >= self.silence_limit_sec {
+            if silence_sec >= self.effective_silence_limit(buf_sec) {
                 emitted = self.flush(false);
             }
         }
 
         let buf_sec = self.buffer.len() as f32 / TARGET_SAMPLE_RATE as f32;
         if emitted.is_none() && self.speaking && buf_sec >= self.adaptive.current_max_sec {
-            emitted = self.flush(true);
+            emitted = self.flush_with_backtrack();
         }
 
         // Emit streaming partial snapshots during ongoing speech for live LocalAgreement-2
@@ -217,19 +280,68 @@ impl SpeechSegmenter {
             channel: self.channel,
             rms,
             peak,
+            dbfs,
+            peak_dbfs: self.peak_hold_dbfs,
             speaking: self.speaking,
             buffer_sec: self.buffer.len() as f32 / TARGET_SAMPLE_RATE as f32,
             max_speech_sec: self.adaptive.current_max_sec,
+            device_name: self.device_name.clone(),
         };
         (telemetry, emitted)
+    }
+
+    /// Backtrack split (ported from LiveTranslate): finds the lowest-energy valley in the last 2s
+    /// so forced max-duration cuts happen between words, preserving the tail for the next sentence!
+    fn flush_with_backtrack(&mut self) -> Option<CapturedSegment> {
+        let total = self.buffer.len();
+        let min_cut = (total / 2).max((self.adaptive.min_speech_sec * TARGET_SAMPLE_RATE as f32) as usize);
+        let search_start = total.saturating_sub((2.0 * TARGET_SAMPLE_RATE as f32) as usize).max(min_cut);
+        let best_cut = self
+            .chunk_rms_history
+            .iter()
+            .filter(|(pos, _)| *pos >= search_start && *pos < total)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(pos, _)| *pos);
+
+        if let Some(cut) = best_cut {
+            if cut > min_cut && cut + 1600 < total {
+                let tail = self.buffer.split_off(cut);
+                let head = std::mem::replace(&mut self.buffer, tail);
+                self.chunk_rms_history.clear();
+                self.silence_samples = 0;
+                self.last_partial_samples = 0;
+                let dur = head.len() as f32 / TARGET_SAMPLE_RATE as f32;
+                let uid = self.utterance_id;
+                self.utterance_id = self.utterance_id.wrapping_add(1).max(1);
+                self.adaptive.record_utterance(dur, true);
+                return Some(CapturedSegment {
+                    utterance_id: uid,
+                    partial: false,
+                    channel: self.channel,
+                    sample_rate: TARGET_SAMPLE_RATE,
+                    samples: head,
+                    duration_sec: dur,
+                });
+            }
+        }
+        self.flush(true)
     }
 
     pub fn flush(&mut self, forced: bool) -> Option<CapturedSegment> {
         self.speaking = false;
         self.silence_samples = 0;
         self.last_partial_samples = 0;
+        let dur = self.buffer.len() as f32 / TARGET_SAMPLE_RATE as f32;
+        // Short-segment soft merge (LiveTranslate pattern): keep brief onset in buffer instead of discarding
+        if !forced && dur < self.adaptive.min_speech_sec {
+            if self.buffer.len() > TARGET_SAMPLE_RATE as usize {
+                self.buffer.clear();
+                self.chunk_rms_history.clear();
+            }
+            return None;
+        }
         let samples = std::mem::take(&mut self.buffer);
-        let dur = samples.len() as f32 / TARGET_SAMPLE_RATE as f32;
+        self.chunk_rms_history.clear();
         if dur < self.adaptive.min_speech_sec {
             return None;
         }
@@ -267,54 +379,211 @@ impl CaptureSession {
 
         // Validate device existence synchronously so errors surface cleanly to HTTP API
         let host = cpal::default_host();
-        let dev = select_device(&host, channel, device_name.as_deref())?;
-        let cfg = match channel {
-            SpeakerChannel::Them => dev.default_output_config()?,
-            SpeakerChannel::You => dev.default_input_config()?,
-        };
-        let src_rate = cfg.sample_rate().0;
-        let channels = cfg.channels() as usize;
-        let stream_cfg: cpal::StreamConfig = cfg.into();
+        let initial_dev = select_device(&host, channel, device_name.as_deref())?;
+        let initial_dev_name = initial_dev.name().unwrap_or_else(|_| "Default Audio".into());
+        let follow_default = device_name
+            .as_deref()
+            .map(|s| s.trim().is_empty() || s == "default")
+            .unwrap_or(true);
+        drop(initial_dev);
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
 
         let join = std::thread::Builder::new()
             .name(format!("seavoice-audio-{channel:?}"))
             .spawn(move || {
-                let mut seg = SpeechSegmenter::new(channel, energy_threshold, vad_mode);
-                let stop_cb = stop_clone.clone();
-                let stream_res = dev.build_input_stream(
-                    &stream_cfg,
-                    move |data: &[f32], _: &cpal::InputCallbackInfo| {
+                let seg = Arc::new(std::sync::Mutex::new(SpeechSegmenter::new(
+                    channel,
+                    energy_threshold,
+                    vad_mode,
+                )));
+                let last_cb_at = Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+                let mut first_notify = Some(ready_tx);
+                let mut current_dev_name = initial_dev_name;
+
+                // Outer hot-swap loop: automatically reconnects WASAPI loopback if Windows default
+                // output device changes (e.g., plugging in headphones or switching speakers mid-movie!)
+                while !stop_clone.load(Ordering::Relaxed) {
+                    let host = cpal::default_host();
+                    let dev = match select_device(&host, channel, device_name.as_deref()) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            if let Some(tx) = first_notify.take() {
+                                let _ = tx.send(Err(e.to_string()));
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(800));
+                            continue;
+                        }
+                    };
+                    current_dev_name = dev.name().unwrap_or_else(|_| current_dev_name.clone());
+                    if let Ok(mut s) = seg.lock() {
+                        s.device_name = current_dev_name.clone();
+                    }
+                    let cfg_res = match channel {
+                        SpeakerChannel::Them => dev.default_output_config(),
+                        SpeakerChannel::You => dev.default_input_config(),
+                    };
+                    let cfg = match cfg_res {
+                        Ok(c) => c,
+                        Err(e) => {
+                            if let Some(tx) = first_notify.take() {
+                                let _ = tx.send(Err(e.to_string()));
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(800));
+                            continue;
+                        }
+                    };
+                    let sample_format = cfg.sample_format();
+                    let src_rate = cfg.sample_rate().0;
+                    let channels = cfg.channels() as usize;
+                    let stream_cfg: cpal::StreamConfig = cfg.into();
+
+                    let seg_cb = seg.clone();
+                    let last_cb_ref = last_cb_at.clone();
+                    let tel_cb = telemetry_tx.clone();
+                    let emit_cb = segment_tx.clone();
+                    let stop_cb = stop_clone.clone();
+                    let handle_f32 = move |samples: &[f32]| {
                         if stop_cb.load(Ordering::Relaxed) {
                             return;
                         }
-                        let pcm16k = downmix_and_resample_16k(data, channels, src_rate);
-                        let (tel, maybe_seg) = seg.push_16k(&pcm16k);
-                        let _ = telemetry_tx.send(tel);
-                        if let Some(captured) = maybe_seg {
-                            let _ = segment_tx.send(captured);
+                        if let Ok(mut t) = last_cb_ref.lock() {
+                            *t = std::time::Instant::now();
                         }
-                    },
-                    |err| tracing::warn!("WASAPI stream callback error: {err}"),
-                    None,
-                );
-
-                match stream_res {
-                    Ok(stream) => {
-                        if let Err(e) = stream.play() {
-                            tracing::error!("Failed to start WASAPI stream: {e}");
+                        let pcm16k = downmix_and_resample_16k(samples, channels, src_rate);
+                        if let Ok(mut s) = seg_cb.lock() {
+                            let (tel, maybe_seg) = s.push_16k(&pcm16k);
+                            let _ = tel_cb.send(tel);
+                            if let Some(captured) = maybe_seg {
+                                let _ = emit_cb.send(captured);
+                            }
+                        }
+                    };
+                    let stream_res = match sample_format {
+                        cpal::SampleFormat::F32 => dev.build_input_stream(
+                            &stream_cfg,
+                            move |data: &[f32], _: &cpal::InputCallbackInfo| handle_f32(data),
+                            |err| tracing::warn!("WASAPI stream callback error: {err}"),
+                            None,
+                        ),
+                        cpal::SampleFormat::I16 => dev.build_input_stream(
+                            &stream_cfg,
+                            move |data: &[i16], _: &cpal::InputCallbackInfo| {
+                                let converted: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
+                                handle_f32(&converted);
+                            },
+                            |err| tracing::warn!("WASAPI stream callback error: {err}"),
+                            None,
+                        ),
+                        cpal::SampleFormat::U16 => dev.build_input_stream(
+                            &stream_cfg,
+                            move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                                let converted: Vec<f32> =
+                                    data.iter().map(|&s| (s as f32 - 32768.0) / 32768.0).collect();
+                                handle_f32(&converted);
+                            },
+                            |err| tracing::warn!("WASAPI stream callback error: {err}"),
+                            None,
+                        ),
+                        other => {
+                            if let Some(tx) = first_notify.take() {
+                                let _ = tx.send(Err(format!("Unsupported WASAPI sample format: {other:?}")));
+                            }
                             return;
                         }
-                        while !stop_clone.load(Ordering::Relaxed) {
-                            std::thread::sleep(std::time::Duration::from_millis(40));
+                    };
+
+                    match stream_res {
+                        Ok(stream) => {
+                            if let Err(e) = stream.play() {
+                                if let Some(tx) = first_notify.take() {
+                                    let _ = tx.send(Err(format!("Failed to start WASAPI stream: {e}")));
+                                    return;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(800));
+                                continue;
+                            }
+                            if let Some(tx) = first_notify.take() {
+                                let _ = tx.send(Ok(()));
+                            }
+                            let mut last_dev_check = std::time::Instant::now();
+                            // Watchdog loop:
+                            // 1. Flush any in-progress utterance after 650ms of WASAPI digital silence
+                            // 2. Check every 2s for Windows default audio device hot-swap!
+                            while !stop_clone.load(Ordering::Relaxed) {
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                                let idle_ms = last_cb_at
+                                    .lock()
+                                    .map(|t| t.elapsed().as_millis())
+                                    .unwrap_or(0);
+                                if idle_ms >= 650 {
+                                    if let Ok(mut s) = seg.lock() {
+                                        if s.is_speaking() {
+                                            if let Some(captured) = s.flush(false) {
+                                                let _ = segment_tx.send(captured);
+                                            }
+                                            let _ = telemetry_tx.send(AudioTelemetry {
+                                                channel,
+                                                rms: 0.0,
+                                                peak: 0.0,
+                                                dbfs: -60.0,
+                                                peak_dbfs: -60.0,
+                                                speaking: false,
+                                                buffer_sec: 0.0,
+                                                max_speech_sec: s.adaptive.current_max_sec,
+                                                device_name: s.device_name.clone(),
+                                            });
+                                        }
+                                    }
+                                }
+                                if follow_default && last_dev_check.elapsed().as_secs() >= 2 {
+                                    last_dev_check = std::time::Instant::now();
+                                    let fresh_host = cpal::default_host();
+                                    let fresh_name = match channel {
+                                        SpeakerChannel::Them => fresh_host
+                                            .default_output_device()
+                                            .and_then(|d| d.name().ok()),
+                                        SpeakerChannel::You => fresh_host
+                                            .default_input_device()
+                                            .and_then(|d| d.name().ok()),
+                                    };
+                                    if let Some(fnm) = fresh_name {
+                                        if fnm != current_dev_name {
+                                            tracing::info!(
+                                                "Audio device hot-swapped: '{}' -> '{}'",
+                                                current_dev_name,
+                                                fnm
+                                            );
+                                            break; // Drop stream & rebind seamlessly!
+                                        }
+                                    }
+                                }
+                            }
+                            drop(stream);
                         }
-                        drop(stream);
-                    }
-                    Err(e) => {
-                        tracing::error!("Failed to build WASAPI input/loopback stream: {e}");
+                        Err(e) => {
+                            if let Some(tx) = first_notify.take() {
+                                let _ = tx.send(Err(format!("Failed to build WASAPI loopback stream: {e}")));
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(800));
+                        }
                     }
                 }
             })
             .expect("spawn audio thread");
+
+        match ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                let _ = join.join();
+                return Err(AudioError::DeviceNotFound(msg));
+            }
+            Err(_) => {}
+        }
 
         Ok(Self {
             stop_flag,

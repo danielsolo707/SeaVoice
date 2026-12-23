@@ -137,6 +137,35 @@ pub fn discover_worker_dir() -> Option<PathBuf> {
         .find(|p| p.join("seavoice_worker").is_dir())
 }
 
+fn score_python_for_gpu_asr(python: &Path) -> u32 {
+    let mut cmd = std::process::Command::new(python);
+    cmd.args([
+        "-c",
+        "import importlib.util as u; s=(15 if u.find_spec('funasr') else 0)+(10 if u.find_spec('faster_whisper') else 0); t=__import__('torch') if u.find_spec('torch') else None; s+=(25 if (t and t.cuda.is_available()) else (5 if t else 0)); print(max(1, s))",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(1),
+        _ => 0,
+    }
+}
+
+fn strip_win_unc_prefix(p: PathBuf) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        p
+    }
+}
+
 pub fn discover_python_executable(worker_dir: &Path) -> Option<PathBuf> {
     if let Ok(env_py) = std::env::var("SEAVOICE_PYTHON") {
         let p = PathBuf::from(env_py);
@@ -144,8 +173,11 @@ pub fn discover_python_executable(worker_dir: &Path) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let mut candidates = vec![worker_dir.join(".venv").join("Scripts").join("python.exe")];
-    if let Some(repo_root) = worker_dir.parent().and_then(|p| p.parent()) {
+    let abs_worker = strip_win_unc_prefix(
+        std::fs::canonicalize(worker_dir).unwrap_or_else(|_| worker_dir.to_path_buf()),
+    );
+    let mut candidates = vec![abs_worker.join(".venv").join("Scripts").join("python.exe")];
+    if let Some(repo_root) = abs_worker.parent().and_then(|p| p.parent()) {
         candidates.push(repo_root.join(".venv").join("Scripts").join("python.exe"));
         if let Some(workspace_parent) = repo_root.parent() {
             candidates.push(
@@ -157,20 +189,23 @@ pub fn discover_python_executable(worker_dir: &Path) -> Option<PathBuf> {
             );
         }
     }
+    let mut best: Option<(u32, PathBuf)> = None;
     for c in candidates {
         if c.is_file() {
-            return Some(c);
-        }
-    }
-    // Fallback to system python on PATH
-    for name in ["python.exe", "python", "python3"] {
-        if let Ok(out) = std::process::Command::new(name).arg("--version").output() {
-            if out.status.success() {
-                return Some(PathBuf::from(name));
+            let score = score_python_for_gpu_asr(&c);
+            if best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
+                best = Some((score, c));
             }
         }
     }
-    None
+    for name in ["python.exe", "python", "python3"] {
+        let p = PathBuf::from(name);
+        let score = score_python_for_gpu_asr(&p);
+        if score > 0 && best.as_ref().map(|(bs, _)| score > *bs).unwrap_or(true) {
+            best = Some((score, p));
+        }
+    }
+    best.filter(|(s, _)| *s > 0).map(|(_, p)| p)
 }
 
 pub async fn probe_worker_health(
@@ -178,8 +213,18 @@ pub async fn probe_worker_health(
     endpoint_url: &str,
     auth_token: &str,
 ) -> Option<Value> {
-    let url = format!("{}/health", endpoint_url.trim_end_matches('/'));
-    let mut req = http.get(&url).timeout(Duration::from_secs(3));
+    let trimmed = endpoint_url.trim_end_matches('/');
+    let url = format!("{trimmed}/health");
+    let lower = trimmed.to_ascii_lowercase();
+    let is_loopback = lower.contains("://127.0.0.1")
+        || lower.contains("://localhost")
+        || lower.contains("://[::1]");
+    let timeout = if is_loopback {
+        Duration::from_millis(350)
+    } else {
+        Duration::from_secs(3)
+    };
+    let mut req = http.get(&url).timeout(timeout);
     if !auth_token.is_empty() {
         req = req.bearer_auth(auth_token);
     }

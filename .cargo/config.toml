@@ -1,0 +1,4 @@
+# Matches Hex's ggml-vulkan shader subset (f32, f16, q8_0, q5_0; no MUL_MAT_ID) and ensures
+# transcribe.cpp builds optimized Release kernels with MSVC dynamic CRT (/MD) matching Rust.
+[env]
+TRANSCRIBE_CMAKE_ARGS = "-DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN_SHADER_TYPES=f32,f16,q8_0,q5_0 -DGGML_VULKAN_MUL_MAT_ID=OFF"

@@ -107,13 +107,18 @@ class ComputeWorkerServer:
                     return
                 if self.path == "/health":
                     worker.last_activity = time.monotonic()
+                    gpu = probe_gpu_telemetry()
+                    v_tot = gpu.get("vram_total_mb", 0)
+                    v_free = gpu.get("vram_free_mb", 0)
                     self._json(
                         200,
                         {
                             "ok": True,
-                            **probe_gpu_telemetry(),
+                            **gpu,
+                            "vram_used_mb": max(0, v_tot - v_free),
                             "asr_backends": worker.asr.available_backends(),
                             "loaded_models": worker.asr.loaded_models(),
+                            "last_error": worker.asr.last_error(),
                             "ffmpeg": bool(ffmpeg_path),
                             "ffprobe": bool(ffprobe_path),
                             "neural": probe_neural_capabilities(),
@@ -156,6 +161,37 @@ class ComputeWorkerServer:
                 job_id = str(uuid.uuid4())
 
                 try:
+                    if kind == "asr_load":
+                        out = worker.asr.load_model(model_id)
+                        gpu = probe_gpu_telemetry()
+                        v_tot = gpu.get("vram_total_mb", 0)
+                        v_free = gpu.get("vram_free_mb", 0)
+                        out["vram_total_mb"] = v_tot
+                        out["vram_free_mb"] = v_free
+                        out["vram_used_mb"] = max(0, v_tot - v_free)
+                        self._json(200, {"job_id": job_id, "status": "done", "outputs": out})
+                        return
+                    if kind == "asr_unload":
+                        removed = worker.asr.unload_model(params.get("model_id"))
+                        gpu = probe_gpu_telemetry()
+                        v_tot = gpu.get("vram_total_mb", 0)
+                        v_free = gpu.get("vram_free_mb", 0)
+                        self._json(
+                            200,
+                            {
+                                "job_id": job_id,
+                                "status": "done",
+                                "outputs": {
+                                    "ok": True,
+                                    "unloaded": removed,
+                                    "loaded_models": worker.asr.loaded_models(),
+                                    "vram_total_mb": v_tot,
+                                    "vram_free_mb": v_free,
+                                    "vram_used_mb": max(0, v_tot - v_free),
+                                },
+                            },
+                        )
+                        return
                     if kind == "asr":
                         b64 = params.get("audio_wav_b64", "")
                         out = worker.asr.transcribe_wav_b64(

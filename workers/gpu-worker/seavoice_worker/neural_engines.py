@@ -53,7 +53,7 @@ def _find_reference_repo(repo_name: str, env_var: str) -> Path | None:
         return Path(env_p)
     here = Path(__file__).resolve()
     for anc in here.parents:
-        cand = anc / "reference-repos" / repo_name
+        cand = anc / "references" / repo_name
         if cand.is_dir():
             return cand
     return None

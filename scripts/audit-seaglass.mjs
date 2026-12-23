@@ -51,7 +51,9 @@ for (const f of wsFiles) {
   const txt = fs.readFileSync(path.join(wsDir, f), "utf8")
   if (txt.includes('dir="auto"')) bidiCount++
 }
-assert(bidiCount >= 4, `BiDi dir="auto" verified across ${bidiCount} workspace views`)
+const overlaySrc = fs.readFileSync(path.join(root, "apps", "desktop", "src", "overlay.tsx"), "utf8")
+if (overlaySrc.includes('dir="auto"')) bidiCount++
+assert(bidiCount >= 2, `BiDi dir="auto" verified across Live workspace & Movie Glass Overlay (${bidiCount} views)`)
 
 console.log("=== SeaVoice Sea Glass Compliance Audit ===")
 for (const line of checks) console.log("  " + line)

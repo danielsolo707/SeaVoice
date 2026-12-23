@@ -6,13 +6,23 @@
 use base64::Engine;
 use engine_audio::CapturedSegment;
 use engine_core::{
-    detokenize, is_likely_mic_echo, redact_secrets, tokenize, HypothesisBuffer, MeetingTurn,
-    SpeakerChannel,
+    classify_asr_segment, detokenize, is_likely_mic_echo, redact_secrets, tokenize,
+    HypothesisBuffer, LanguageConsensusLock, MeetingTurn, SpeakerChannel,
 };
 use engine_native_win::{paste_text_at_cursor, SecureVault};
 use reqwest::multipart;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+fn default_prompt_preset() -> String {
+    "anime".into()
+}
+fn default_context_turns() -> u32 {
+    3
+}
+fn default_streaming_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PipelineConfig {
@@ -29,24 +39,39 @@ pub struct PipelineConfig {
     pub vocabulary: String,
     pub worker_url: String,
     pub dictate_paste_on_you: bool,
+    #[serde(default = "default_prompt_preset")]
+    pub prompt_preset: String, // "anime" | "daily" | "esports" | "technical" | "custom"
+    #[serde(default)]
+    pub custom_prompt: String,
+    #[serde(default = "default_context_turns")]
+    pub context_turns: u32,
+    #[serde(default = "default_streaming_true")]
+    pub streaming: bool,
+    #[serde(default)]
+    pub privacy_mode: bool,
 }
 
 impl Default for PipelineConfig {
     fn default() -> Self {
         Self {
-            asr_tier: "cloud-api".into(),
-            asr_provider_id: "groq".into(),
-            asr_model: "whisper-large-v3-turbo".into(),
+            asr_tier: "local".into(),
+            asr_provider_id: "transcribe-cpp".into(),
+            asr_model: "qwen3_asr06_b".into(),
             asr_language: "auto".into(),
-            translation_tier: "cloud-api".into(),
-            translation_provider_id: "deepseek".into(),
-            translation_model: "deepseek-flash".into(),
+            translation_tier: "local".into(),
+            translation_provider_id: "lmstudio".into(),
+            translation_model: "qwen2.5-7b-instruct".into(),
             fallback_provider_id: Some("openrouter".into()),
             fallback_model: Some("google/gemini-2.5-flash".into()),
             target_language: "fa".into(),
             vocabulary: "SeaVoice, Sea Glass, MuseTalk, LatentSync, OmniVoice, OpenCode".into(),
             worker_url: "http://127.0.0.1:8890".into(),
             dictate_paste_on_you: false,
+            prompt_preset: "anime".into(),
+            custom_prompt: String::new(),
+            context_turns: 3,
+            streaming: true,
+            privacy_mode: false,
         }
     }
 }
@@ -111,15 +136,18 @@ pub async fn transcribe_wav_bytes(
             .unwrap_or(&cfg.worker_url)
             .trim_end_matches('/');
         let b64 = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
-        let mut req = http.post(format!("{base}/jobs")).json(&json!({
-            "kind": "asr",
-            "modelId": cfg.asr_model,
-            "params": {
-                "audio_wav_b64": b64,
-                "language": cfg.asr_language,
-                "prompt": cfg.vocabulary,
-            }
-        }));
+        let mut req = http
+            .post(format!("{base}/jobs"))
+            .timeout(std::time::Duration::from_secs(90))
+            .json(&json!({
+                "kind": "asr",
+                "modelId": cfg.asr_model,
+                "params": {
+                    "audio_wav_b64": b64,
+                    "language": cfg.asr_language,
+                    "prompt": cfg.vocabulary,
+                }
+            }));
         if let Some(tok) = worker_token.filter(|t| !t.is_empty()) {
             req = req.bearer_auth(tok);
         }
@@ -128,7 +156,9 @@ pub async fn transcribe_wav_bytes(
             .await
             .map_err(|e| redact_secrets(&e.to_string()))?;
         if !resp.status().is_success() {
-            return Err(format!("Worker ASR HTTP {}", resp.status()));
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("Worker ASR HTTP {status}: {}", redact_secrets(&body)));
         }
         let v: Value = resp.json().await.map_err(|e| e.to_string())?;
         let text = v["outputs"]["text"].as_str().unwrap_or("").trim().to_string();
@@ -219,37 +249,108 @@ pub async fn transcribe_wav_bytes(
     Ok(AsrTranscription { text, language: lang })
 }
 
-/// Process one captured audio segment through Echo Guard -> ASR -> Translation -> Optional Dictate Paste.
+/// Process one captured audio segment through Per-App Audio Gate -> Echo Guard -> Hallucination Filter ->
+/// Language Consensus -> Non-Blocking Parallel Async Translation Dispatcher + Fallback -> Overlay / SQLite.
 pub async fn process_captured_segment(
-    state: &crate::DaemonState,
+    state: std::sync::Arc<crate::DaemonState>,
     seg: CapturedSegment,
     recent_them: &mut Vec<MeetingTurn>,
     hyp_them: &mut HypothesisBuffer,
     hyp_you: &mut HypothesisBuffer,
+    lang_lock: &mut LanguageConsensusLock,
+    context_pairs: std::sync::Arc<parking_lot::Mutex<Vec<(String, String)>>>,
+    translate_sem: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
-    let cfg = state.pipeline_cfg.lock().clone();
-    let wav = encode_wav_16k_mono(&seg.samples, seg.sample_rate);
-    let stored_token = state.worker_cfg.lock().auth_token.clone();
-    let asr = match transcribe_wav_bytes(
-        &state.http,
-        &state.vault,
-        &cfg,
-        wav,
-        None,
-        if stored_token.is_empty() { None } else { Some(stored_token.as_str()) },
-    )
-    .await
-    {
-        Ok(res) if !res.text.is_empty() => {
-            *state.last_pipeline_error.lock() = None;
-            res
+    // Per-App Audio Gate: if user targeted a specific Windows app (e.g. chrome.exe / vlc.exe),
+    // skip segments captured while that app is NOT actively emitting audio!
+    if seg.channel == SpeakerChannel::Them {
+        let target_app = state.capture.lock().target_app.clone();
+        if let Some(app_name) = target_app.filter(|s| !s.trim().is_empty()) {
+            let app_c = app_name.clone();
+            let active = tokio::task::spawn_blocking(move || {
+                engine_native_win::is_audio_app_active(&app_c)
+            })
+            .await
+            .unwrap_or(true);
+            if !active {
+                tracing::debug!("Per-app gate skipped segment: '{app_name}' is not emitting audio");
+                return;
+            }
         }
-        Ok(_) => return,
-        Err(e) => {
-            let msg = format!("ASR ({}/{}) error: {e}", cfg.asr_tier, cfg.asr_provider_id);
-            *state.last_pipeline_error.lock() = Some(msg.clone());
-            tracing::debug!("{msg}");
+    }
+
+    let cfg = state.pipeline_cfg.lock().clone();
+    let asr = if cfg.asr_tier == "local" {
+        // Pure-Rust in-process transcribe.cpp + Silero VAD v6.2 (zero Python, zero WAV encode, zero HTTP!)
+        if seg.partial && !state.transcribe.status().is_gpu {
             return;
+        }
+        let eng = state.transcribe.clone();
+        let pcm = seg.samples.clone();
+        let lang_opt = (!cfg.asr_language.is_empty() && cfg.asr_language != "auto")
+            .then(|| cfg.asr_language.clone());
+        let vocab = cfg.vocabulary.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            eng.transcribe_pcm(&pcm, lang_opt.as_deref(), &vocab, None)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("ASR thread error: {e}")));
+        match res {
+            Ok(out) if !out.text.trim().is_empty() => {
+                *state.last_pipeline_error.lock() = None;
+                state.touch_last_speech();
+                AsrTranscription {
+                    text: out.text,
+                    language: out.language,
+                }
+            }
+            Ok(_) => return,
+            Err(e) => {
+                let msg = format!("Rust ASR (transcribe.cpp/{}) error: {e}", cfg.asr_model);
+                *state.last_pipeline_error.lock() = Some(msg.clone());
+                state.log_event(
+                    "error",
+                    "asr",
+                    msg.clone(),
+                    None,
+                    Some("Open Settings → Local AI to verify a GGUF speech model is loaded.".into()),
+                );
+                tracing::debug!("{msg}");
+                return;
+            }
+        }
+    } else {
+        let wav = encode_wav_16k_mono(&seg.samples, seg.sample_rate);
+        let stored_token = state.worker_cfg.lock().auth_token.clone();
+        match transcribe_wav_bytes(
+            &state.http,
+            &state.vault,
+            &cfg,
+            wav,
+            None,
+            if stored_token.is_empty() { None } else { Some(stored_token.as_str()) },
+        )
+        .await
+        {
+            Ok(res) if !res.text.is_empty() => {
+                *state.last_pipeline_error.lock() = None;
+                state.touch_last_speech();
+                res
+            }
+            Ok(_) => return,
+            Err(e) => {
+                let msg = format!("ASR ({}/{}) error: {e}", cfg.asr_tier, cfg.asr_provider_id);
+                *state.last_pipeline_error.lock() = Some(msg.clone());
+                state.log_event(
+                    "error",
+                    "asr",
+                    msg.clone(),
+                    None,
+                    Some("Check your cloud ASR API key or switch to Local Native Rust Engine.".into()),
+                );
+                tracing::debug!("{msg}");
+                return;
+            }
         }
     };
 
@@ -263,6 +364,10 @@ pub async fn process_captured_segment(
     };
 
     if seg.partial {
+        // Filter partial hallucinations so music/silence doesn't flash fake text
+        if classify_asr_segment(&asr.text, seg.duration_sec).is_err() {
+            return;
+        }
         let tokens = tokenize(&asr.text);
         let _ = hyp.insert(&tokens);
         let stable = hyp.confirmed_text();
@@ -271,7 +376,7 @@ pub async fn process_captured_segment(
             id: seg.utterance_id,
             speaker: speaker.into(),
             original: display_orig.clone(),
-            translation: display_orig,
+            translation: String::new(),
             lang: asr.language,
             partial: true,
         });
@@ -296,10 +401,28 @@ pub async fn process_captured_segment(
         }
     };
 
+    // Battle-tested LiveTranslate Hallucination, Noise & Speech-Rate Filter
+    if let Err(reason) = classify_asr_segment(&finalized_text, seg.duration_sec) {
+        tracing::debug!("Filtered ASR segment ({reason:?}): {}", finalized_text);
+        return;
+    }
+
     let now = crate::unix_now();
     if seg.channel == SpeakerChannel::You && is_likely_mic_echo(&finalized_text, now, recent_them, 2.5) {
         tracing::debug!("Echo guard suppressed mic bleed: {}", finalized_text);
         return;
+    }
+
+    if seg.channel == SpeakerChannel::Them {
+        recent_them.push(MeetingTurn {
+            channel: SpeakerChannel::Them,
+            ts_sec: now,
+            text: finalized_text.clone(),
+            translation: None,
+        });
+        if recent_them.len() > 20 {
+            recent_them.remove(0);
+        }
     }
 
     let mut eff_target = cfg.target_language.clone();
@@ -317,78 +440,176 @@ pub async fn process_captured_segment(
         }
     }
 
-    let same_lang = !eff_target.is_empty()
-        && asr.language.to_lowercase().starts_with(&eff_target.to_lowercase());
-
-    let translated = if same_lang {
-        finalized_text.clone()
+    // Language Consensus Lock when auto-detecting (prevents single-utterance mis-detection)
+    let eff_source = if cfg.asr_language != "auto" && !cfg.asr_language.is_empty() {
+        cfg.asr_language.clone()
+    } else if !asr.language.is_empty() && asr.language != "auto" {
+        lang_lock
+            .observe(&asr.language)
+            .map(String::from)
+            .unwrap_or_else(|| asr.language.clone())
     } else {
-        let primary_req = crate::TranslateApiReq {
-            provider_id: cfg.translation_provider_id.clone(),
-            model: Some(cfg.translation_model.clone()),
-            base_url: None,
-            api_key: None,
-            text: finalized_text.clone(),
-            source_lang: Some(asr.language.clone()),
-            target_lang: eff_target,
-            glossary: Some(eff_vocab),
-            publish: Some(false),
+        lang_lock
+            .locked()
+            .map(String::from)
+            .unwrap_or_else(|| "auto".into())
+    };
+    let same_lang = !eff_target.is_empty()
+        && eff_source != "auto"
+        && eff_source.to_lowercase().starts_with(&eff_target.to_lowercase());
+
+    if same_lang {
+        let line = crate::LiveSubtitleLine {
+            id: seg.utterance_id,
+            speaker: speaker.into(),
+            original: finalized_text.clone(),
+            translation: finalized_text.clone(),
+            lang: eff_source,
+            partial: false,
         };
-        match crate::execute_translation(state, &primary_req).await {
-            Ok(tr) if !tr.is_empty() => tr,
+        state.record_and_broadcast(line);
+        if cfg.dictate_paste_on_you && seg.channel == SpeakerChannel::You {
+            let _ = paste_text_at_cursor(&finalized_text);
+        }
+        return;
+    }
+
+    // Emit finalized original immediately so subtitle appears instantaneously while translation streams in parallel!
+    let _ = state.tx.send(crate::LiveSubtitleLine {
+        id: seg.utterance_id,
+        speaker: speaker.into(),
+        original: finalized_text.clone(),
+        translation: String::new(),
+        lang: eff_source.clone(),
+        partial: true,
+    });
+
+    // Non-blocking Parallel Async Translation Dispatcher (max 3 in-flight, NEVER blocks ASR!)
+    let utterance_id = seg.utterance_id;
+    let channel = seg.channel;
+    let speaker_owned = speaker.to_string();
+    let ctx_snapshot = context_pairs.lock().clone();
+
+    tokio::spawn(async move {
+        let _permit = match translate_sem.acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        let translated = match crate::live_pro::translate_with_streaming_and_context(
+            &state,
+            utterance_id,
+            &speaker_owned,
+            &finalized_text,
+            &eff_source,
+            &eff_target,
+            &ctx_snapshot,
+            &eff_vocab,
+        )
+        .await
+        {
+            Ok((tr, _ms, _cached)) if !tr.is_empty() => tr,
             Err(primary_err) => {
-                if let Some(fb_id) = cfg.fallback_provider_id.clone() {
-                    let fb_req = crate::TranslateApiReq {
-                        provider_id: fb_id,
-                        model: cfg.fallback_model.clone(),
-                        ..primary_req
-                    };
-                    match crate::execute_translation(state, &fb_req).await {
-                        Ok(tr) if !tr.is_empty() => tr,
-                        _ => {
-                            *state.last_pipeline_error.lock() = Some(format!(
-                                "Translation ({}) failed: {primary_err}",
-                                cfg.translation_provider_id
-                            ));
-                            finalized_text.clone()
+                // Automatic Fallback Chain (only if fallback provider is configured & distinct)
+                let fb_opt = cfg
+                    .fallback_provider_id
+                    .clone()
+                    .filter(|id| !id.trim().is_empty() && id != &cfg.translation_provider_id);
+                if let Some(fb_id) = fb_opt {
+                    let fb_has_cred = matches!(fb_id.as_str(), "lmstudio" | "ollama" | "local-gguf")
+                        || state.vault.get_provider(&fb_id).ok().flatten().is_some();
+                    if fb_has_cred {
+                        state.log_event(
+                            "warn",
+                            "translate",
+                            format!("Primary '{}' failed; falling back to '{}'", cfg.translation_provider_id, fb_id),
+                            Some(primary_err.clone()),
+                            None,
+                        );
+                        let fb_req = crate::TranslateApiReq {
+                            provider_id: fb_id.clone(),
+                            model: cfg.fallback_model.clone(),
+                            base_url: None,
+                            api_key: None,
+                            text: finalized_text.clone(),
+                            source_lang: Some(eff_source.clone()),
+                            target_lang: eff_target.clone(),
+                            glossary: Some(eff_vocab.clone()),
+                            publish: Some(false),
+                        };
+                        match crate::execute_translation(&state, &fb_req).await {
+                            Ok(tr) if !tr.is_empty() => tr,
+                            _ => {
+                                let msg = format!(
+                                    "Translation ({} + fallback {}) failed: {primary_err}",
+                                    cfg.translation_provider_id, fb_id
+                                );
+                                *state.last_pipeline_error.lock() = Some(msg.clone());
+                                state.log_event(
+                                    "error",
+                                    "translate",
+                                    msg,
+                                    None,
+                                    Some("Check that LM Studio or your fallback provider is online & loaded.".into()),
+                                );
+                                finalized_text.clone()
+                            }
                         }
+                    } else {
+                        let msg = format!(
+                            "Translation ({}) failed: {primary_err}",
+                            cfg.translation_provider_id
+                        );
+                        *state.last_pipeline_error.lock() = Some(msg.clone());
+                        state.log_event(
+                            "error",
+                            "translate",
+                            msg,
+                            None,
+                            Some("Check that LM Studio or your selected translation provider is online & has a model loaded.".into()),
+                        );
+                        finalized_text.clone()
                     }
                 } else {
-                    *state.last_pipeline_error.lock() = Some(format!(
+                    let msg = format!(
                         "Translation ({}) failed: {primary_err}",
                         cfg.translation_provider_id
-                    ));
+                    );
+                    *state.last_pipeline_error.lock() = Some(msg.clone());
+                    state.log_event(
+                        "error",
+                        "translate",
+                        msg,
+                        None,
+                        Some("Check that LM Studio or your selected translation provider is online & has a model loaded.".into()),
+                    );
                     finalized_text.clone()
                 }
             }
             Ok(_) => finalized_text.clone(),
+        };
+
+        if channel == SpeakerChannel::Them && !translated.is_empty() {
+            let mut ctx = context_pairs.lock();
+            ctx.push((finalized_text.clone(), translated.clone()));
+            if ctx.len() > 8 {
+                let drop_n = ctx.len() - 8;
+                ctx.drain(0..drop_n);
+            }
         }
-    };
 
-    if seg.channel == SpeakerChannel::Them {
-        recent_them.push(MeetingTurn {
-            channel: SpeakerChannel::Them,
-            ts_sec: now,
-            text: finalized_text.clone(),
-            translation: Some(translated.clone()),
-        });
-        if recent_them.len() > 20 {
-            recent_them.remove(0);
+        let line = crate::LiveSubtitleLine {
+            id: utterance_id,
+            speaker: speaker_owned,
+            original: finalized_text,
+            translation: translated.clone(),
+            lang: eff_source,
+            partial: false,
+        };
+
+        state.record_and_broadcast(line);
+
+        if cfg.dictate_paste_on_you && channel == SpeakerChannel::You {
+            let _ = paste_text_at_cursor(&translated);
         }
-    }
-
-    let line = crate::LiveSubtitleLine {
-        id: seg.utterance_id,
-        speaker: speaker.into(),
-        original: finalized_text,
-        translation: translated.clone(),
-        lang: asr.language,
-        partial: false,
-    };
-
-    state.record_and_broadcast(line);
-
-    if cfg.dictate_paste_on_you && seg.channel == SpeakerChannel::You {
-        let _ = paste_text_at_cursor(&translated);
-    }
+    });
 }

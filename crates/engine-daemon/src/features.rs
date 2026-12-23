@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use crate::pipeline::PipelineConfig;
 use crate::worker_supervisor::WorkerRuntimeConfig;
-use crate::{DaemonState, LiveSubtitleLine, TranslateApiReq};
+use crate::{DaemonState, LiveSubtitleLine, OverlayPrefs, TranslateApiReq};
 
 // ── 1. Persistent Settings ──
 
@@ -29,6 +29,8 @@ use crate::{DaemonState, LiveSubtitleLine, TranslateApiReq};
 pub struct PersistedSettings {
     pub pipeline: PipelineConfig,
     pub worker: WorkerRuntimeConfig,
+    #[serde(default)]
+    pub overlay: OverlayPrefs,
 }
 
 pub fn load_persisted_settings(data_dir: &Path) -> Option<PersistedSettings> {
@@ -41,6 +43,7 @@ pub fn save_persisted_settings(state: &DaemonState) {
     let settings = PersistedSettings {
         pipeline: state.pipeline_cfg.lock().clone(),
         worker: state.worker_cfg.lock().clone(),
+        overlay: state.overlay_prefs.lock().clone(),
     };
     let p = state.data_dir.join("settings.json");
     if let Some(parent) = p.parent() {

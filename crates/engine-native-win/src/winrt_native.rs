@@ -159,6 +159,90 @@ pub fn set_coreaudio_ducking(duck: bool) -> Result<(), NativeError> {
     Ok(())
 }
 
+/// Enumerate active Windows audio sessions (Chrome, VLC, MPV, Spotify, Games, etc.) via COM `IAudioSessionManager2`.
+pub fn list_coreaudio_app_sessions() -> Vec<crate::AudioAppSession> {
+    use windows::Win32::Media::Audio::AudioSessionStateActive;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let self_pid = std::process::id();
+    let mut out: Vec<crate::AudioAppSession> = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return out;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return out;
+        };
+        let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
+            return out;
+        };
+        let Ok(senum) = mgr.GetSessionEnumerator() else {
+            return out;
+        };
+        let count = senum.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctl) = senum.GetSession(i) else {
+                continue;
+            };
+            let is_active = ctl
+                .GetState()
+                .map(|st| st == AudioSessionStateActive)
+                .unwrap_or(false);
+            let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
+                continue;
+            };
+            let pid = ctl2.GetProcessId().unwrap_or(0);
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            let mut proc_name = String::new();
+            let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if !hproc.is_null() {
+                let mut pbuf = [0u16; 512];
+                let mut plen = pbuf.len() as u32;
+                if QueryFullProcessImageNameW(hproc, 0, pbuf.as_mut_ptr(), &mut plen) != 0 {
+                    let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
+                    proc_name = Path::new(&full)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&full)
+                        .to_string();
+                }
+                CloseHandle(hproc);
+            }
+            if proc_name.is_empty() {
+                continue;
+            }
+            let friendly = proc_name
+                .strip_suffix(".exe")
+                .or_else(|| proc_name.strip_suffix(".EXE"))
+                .unwrap_or(&proc_name)
+                .to_string();
+            if let Some(existing) = out
+                .iter_mut()
+                .find(|a| a.process_name.eq_ignore_ascii_case(&proc_name))
+            {
+                existing.is_active = existing.is_active || is_active;
+            } else {
+                out.push(crate::AudioAppSession {
+                    pid,
+                    process_name: proc_name,
+                    display_name: friendly,
+                    is_active,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| b.is_active.cmp(&a.is_active).then_with(|| a.display_name.cmp(&b.display_name)));
+    out
+}
+
 /// Direct Win32 Registry Autostart (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SeaVoice`).
 pub fn reg_get_autostart() -> bool {
     use windows_sys::Win32::System::Registry::{
@@ -240,6 +324,40 @@ pub fn pick_media_file_dialog() -> Result<Option<String>, NativeError> {
         .encode_utf16()
         .collect();
     let title: Vec<u16> = "Select Video or Audio for SeaVoice Dubbing Studio\0"
+        .encode_utf16()
+        .collect();
+
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = file_buf.as_mut_ptr();
+    ofn.nMaxFile = file_buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Ok(None);
+    }
+    let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path = String::from_utf16_lossy(&file_buf[..end]);
+    if path.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(path))
+    }
+}
+
+/// Native Win32 Open File Dialog (`GetOpenFileNameW`) for importing custom `.gguf` speech models.
+pub fn pick_gguf_file_dialog() -> Result<Option<String>, NativeError> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut file_buf = vec![0u16; 4096];
+    let filter: Vec<u16> = "GGUF Speech Models\0*.gguf\0All Files\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title: Vec<u16> = "Add GGUF Speech Model File for SeaVoice\0"
         .encode_utf16()
         .collect();
 

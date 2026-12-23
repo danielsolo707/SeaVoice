@@ -33,12 +33,11 @@ bun run build:ui
 # 2. Automated Sea Glass UI Compliance Audit
 node scripts/audit-seaglass.mjs
 
-# 3. Rust workspace tests
-cargo test --workspace --exclude seavoice-desktop
+# 3. Rust workspace tests (including pure-Rust transcribe.cpp engine)
+cargo test -p engine-core -p engine-audio -p engine-native-win -p engine-transcribe -p engine-daemon
 
-# 4. Python GPU Worker tests (if modifying workers/gpu-worker)
-$env:PYTHONPATH = "$PWD\workers\gpu-worker"
-.\workers\gpu-worker\.venv\Scripts\python.exe -m pytest -v workers/gpu-worker/tests/test_worker_pipelines.py
+# 4. Build desktop app (optional: add --features engine-transcribe/vulkan when Vulkan SDK is installed)
+cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml
 ```
 
 ## Non-Negotiable Engineering Rules

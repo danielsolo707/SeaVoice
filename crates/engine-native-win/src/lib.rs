@@ -445,12 +445,17 @@ pub fn probe_local_hardware() -> HardwareProfile {
     let mut vram_free_mb = 0u64;
     let mut has_cuda = false;
 
-    if let Ok(out) = std::process::Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total,memory.free",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
+    let mut nvidia_cmd = std::process::Command::new("nvidia-smi");
+    nvidia_cmd.args([
+        "--query-gpu=name,memory.total,memory.free",
+        "--format=csv,noheader,nounits",
+    ]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        nvidia_cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    if let Ok(out) = nvidia_cmd.output()
     {
         if out.status.success() {
             let line = String::from_utf8_lossy(&out.stdout)
@@ -709,6 +714,98 @@ impl Drop for GlobalHotkeyHandle {
     }
 }
 
+// ── 6b. Global Movie Subtitle Hotkeys (Ctrl+Alt+P/L/H/M/C) ──
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveMovieHotkeyAction {
+    TogglePause,   // Ctrl+Alt+P
+    ToggleLock,    // Ctrl+Alt+L
+    ToggleOverlay, // Ctrl+Alt+H
+    ToggleStyle,   // Ctrl+Alt+M
+    ClearSubtitles,// Ctrl+Alt+C
+}
+
+pub struct LiveMovieHotkeysHandle {
+    #[cfg(windows)]
+    thread_id: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveMovieHotkeysHandle {
+    #[cfg(windows)]
+    pub fn start(
+        on_action: std::sync::Arc<dyn Fn(LiveMovieHotkeyAction) + Send + Sync + 'static>,
+    ) -> Self {
+        use std::sync::mpsc;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+
+        let (tx, rx) = mpsc::channel::<u32>();
+        let join = std::thread::spawn(move || unsafe {
+            let tid = GetCurrentThreadId();
+            let mods = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+            let specs: &[(i32, u32, LiveMovieHotkeyAction)] = &[
+                (101, b'P' as u32, LiveMovieHotkeyAction::TogglePause),
+                (102, b'L' as u32, LiveMovieHotkeyAction::ToggleLock),
+                (103, b'H' as u32, LiveMovieHotkeyAction::ToggleOverlay),
+                (104, b'M' as u32, LiveMovieHotkeyAction::ToggleStyle),
+                (105, b'C' as u32, LiveMovieHotkeyAction::ClearSubtitles),
+            ];
+            for &(id, vk, _) in specs {
+                let _ = RegisterHotKey(std::ptr::null_mut(), id, mods, vk);
+            }
+            let _ = tx.send(tid);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == WM_HOTKEY {
+                    let wid = msg.wParam as i32;
+                    if let Some(&(_, _, action)) = specs.iter().find(|&&(id, _, _)| id == wid) {
+                        on_action(action);
+                    }
+                }
+            }
+            for &(id, _, _) in specs {
+                let _ = UnregisterHotKey(std::ptr::null_mut(), id);
+            }
+        });
+        let thread_id = rx.recv().unwrap_or(0);
+        Self {
+            thread_id,
+            join: Some(join),
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn start(
+        _on_action: std::sync::Arc<dyn Fn(LiveMovieHotkeyAction) + Send + Sync + 'static>,
+    ) -> Self {
+        Self { join: None }
+    }
+
+    pub fn stop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+            if self.thread_id != 0 {
+                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+                self.thread_id = 0;
+            }
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for LiveMovieHotkeysHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 // ── 7. Zero-Download Local Windows SAPI Speech Synthesis (Live Voice Dubbing Fallback) ──
 
 #[cfg(windows)]
@@ -747,6 +844,16 @@ pub fn pick_media_file_interactive() -> Result<Option<String>, NativeError> {
 
 #[cfg(not(windows))]
 pub fn pick_media_file_interactive() -> Result<Option<String>, NativeError> {
+    Ok(None)
+}
+
+#[cfg(windows)]
+pub fn pick_gguf_file_interactive() -> Result<Option<String>, NativeError> {
+    winrt_native::pick_gguf_file_dialog()
+}
+
+#[cfg(not(windows))]
+pub fn pick_gguf_file_interactive() -> Result<Option<String>, NativeError> {
     Ok(None)
 }
 
@@ -849,7 +956,38 @@ impl Drop for HoldToSpeakHandle {
     }
 }
 
-// ── 11. Windows System Audio Ducking (CoreAudio ISimpleAudioVolume for other apps) ──
+// ── 11. Windows System Audio Ducking & Per-App Audio Session Discovery (CoreAudio) ──
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioAppSession {
+    pub pid: u32,
+    pub process_name: String,
+    pub display_name: String,
+    pub is_active: bool,
+}
+
+#[cfg(windows)]
+pub fn list_active_audio_apps() -> Vec<AudioAppSession> {
+    winrt_native::list_coreaudio_app_sessions()
+}
+
+#[cfg(not(windows))]
+pub fn list_active_audio_apps() -> Vec<AudioAppSession> {
+    Vec::new()
+}
+
+pub fn is_audio_app_active(target_process: &str) -> bool {
+    let needle = target_process.trim();
+    if needle.is_empty() {
+        return true;
+    }
+    let apps = list_active_audio_apps();
+    apps.iter().any(|a| {
+        a.is_active
+            && (a.process_name.eq_ignore_ascii_case(needle)
+                || a.display_name.eq_ignore_ascii_case(needle))
+    })
+}
 
 #[cfg(windows)]
 pub fn set_system_audio_ducking(duck: bool) -> Result<(), NativeError> {

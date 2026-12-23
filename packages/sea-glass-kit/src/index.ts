@@ -225,48 +225,219 @@ export function restoreSavedTheme(): { theme: ThemeId; mode: ModeId } {
   return { theme, mode }
 }
 
+let bakedGrainUrl: string | null = null
+let grainBakeStarted = false
+
+function extractCssUrl(raw: string): string | null {
+  const m = raw.trim().match(/^url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)$/i)
+  return m ? (m[1] ?? m[2] ?? m[3] ?? null) : null
+}
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    img.decoding = "async"
+    img.onload = () => resolve(img)
+    img.onerror = () => reject(new Error("grain load failed"))
+    img.src = src
+  })
+}
+
+/**
+ * Pre-bake the 3 stacked procedural SVG feTurbulence frost layers into one
+ * static 520×520 PNG tile (260 divides 520 exactly, so tiling w & d 2×2 over m
+ * matches CSS painter's order pixel-for-pixel with zero ongoing filter cost).
+ */
+function ensureBakedGrainTexture(): void {
+  if (typeof window === "undefined" || typeof document === "undefined") return
+  const root = document.documentElement
+  const applyBaked = (url: string) => {
+    root.style.setProperty("--sg-grain-w", `url("${url}")`)
+    root.style.setProperty("--sg-grain-d", "none")
+    root.style.setProperty("--sg-grain-m", "none")
+  }
+  if (bakedGrainUrl) {
+    applyBaked(bakedGrainUrl)
+    return
+  }
+  if (grainBakeStarted) return
+  grainBakeStarted = true
+
+  const styles = getComputedStyle(root)
+  const wUrl = extractCssUrl(styles.getPropertyValue("--sg-grain-w"))
+  const dUrl = extractCssUrl(styles.getPropertyValue("--sg-grain-d"))
+  const mUrl = extractCssUrl(styles.getPropertyValue("--sg-grain-m"))
+  if (!wUrl || !dUrl || !mUrl || !wUrl.includes("feTurbulence")) return
+
+  window.setTimeout(() => {
+    Promise.all([loadImage(mUrl), loadImage(dUrl), loadImage(wUrl)])
+      .then(([imgM, imgD, imgW]) => {
+        const canvas = document.createElement("canvas")
+        canvas.width = 520
+        canvas.height = 520
+        const ctx = canvas.getContext("2d")
+        if (!ctx) return
+        // CSS background-image order: first layer (w) on top, last (m) on bottom
+        ctx.drawImage(imgM, 0, 0, 520, 520)
+        for (const ox of [0, 260]) {
+          for (const oy of [0, 260]) {
+            ctx.drawImage(imgD, ox, oy, 260, 260)
+          }
+        }
+        for (const ox of [0, 260]) {
+          for (const oy of [0, 260]) {
+            ctx.drawImage(imgW, ox, oy, 260, 260)
+          }
+        }
+        if (typeof canvas.toBlob === "function") {
+          canvas.toBlob((blob) => {
+            if (!blob) return
+            bakedGrainUrl = URL.createObjectURL(blob)
+            applyBaked(bakedGrainUrl)
+          }, "image/png")
+        } else {
+          bakedGrainUrl = canvas.toDataURL("image/png")
+          applyBaked(bakedGrainUrl)
+        }
+      })
+      .catch(() => {
+        grainBakeStarted = false
+      })
+  }, 16)
+}
+
 /** Single directional light source tracking cursor across all `.sg` surfaces + pointer ripples. */
 export function initSeaGlassRuntime(): () => void {
   if (typeof window === "undefined") return () => {}
 
-  type Piece = { el: HTMLElement; cx: number; cy: number; sx: number; sy: number; tx: number; ty: number; visible: boolean }
+  ensureBakedGrainTexture()
+
+  type Piece = {
+    el: HTMLElement
+    cx: number
+    cy: number
+    sx: number
+    sy: number
+    tx: number
+    ty: number
+    wsx: number
+    wsy: number
+    visible: boolean
+  }
   const pieces = new Map<HTMLElement, Piece>()
   const root = document.documentElement
   const reduce = prefersReducedMotion()
+  const MIN_FRAME_MS = 33
+  const STEP_SNAP = 0.22
 
   let pointerX: number | null = null
   let pointerY: number | null = null
   let aiming = false
   let measureTimer = 0
   let rafId = 0
+  let lastFrameMs = 0
+
+  const shouldTrack = (el: HTMLElement) =>
+    !el.classList.contains("sg--still") && !el.classList.contains("sv-badge")
+
+  const io =
+    typeof IntersectionObserver !== "undefined"
+      ? new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              const p = pieces.get(entry.target as HTMLElement)
+              if (!p) continue
+              p.visible = entry.isIntersecting
+              if (p.visible) {
+                const box = entry.boundingClientRect
+                p.cx = box.left + box.width / 2
+                p.cy = box.top + box.height / 2
+              }
+            }
+          },
+          { rootMargin: "120px" },
+        )
+      : null
+
+  const registerEl = (el: HTMLElement): boolean => {
+    if (!shouldTrack(el) || pieces.has(el)) return false
+    const box = el.getBoundingClientRect()
+    const visible =
+      (box.width > 0 || box.height > 0) &&
+      box.bottom > -120 &&
+      box.top < window.innerHeight + 120
+    pieces.set(el, {
+      el,
+      cx: box.left + box.width / 2,
+      cy: box.top + box.height / 2,
+      sx: 6,
+      sy: 10,
+      tx: 6,
+      ty: 10,
+      wsx: Number.NaN,
+      wsy: Number.NaN,
+      visible,
+    })
+    io?.observe(el)
+    return true
+  }
 
   const collect = () => {
     document.querySelectorAll<HTMLElement>(".sg").forEach((el) => {
-      if (el.classList.contains("sg--still") || pieces.has(el)) return
-      pieces.set(el, { el, cx: 0, cy: 0, sx: 6, sy: 10, tx: 6, ty: 10, visible: true })
+      registerEl(el)
     })
   }
 
   const defaults = (): [number, number] => (root.dataset.sgMode === "dusk" ? [0.18, 0.98] : [0.51, 0.86])
 
-  const frame = () => {
+  const quantize = (v: number) => Math.round(v * 4) / 4
+
+  const frame = (nowMs: number) => {
+    if (document.hidden) {
+      aiming = false
+      rafId = 0
+      return
+    }
+    if (nowMs - lastFrameMs < MIN_FRAME_MS) {
+      rafId = requestAnimationFrame(frame)
+      return
+    }
+    lastFrameMs = nowMs
+
     let moving = false
     for (const p of pieces.values()) {
       if (!p.visible) continue
-      p.sx += (p.tx - p.sx) * 0.14
-      p.sy += (p.ty - p.sy) * 0.14
-      if (Math.abs(p.tx - p.sx) > 0.02 || Math.abs(p.ty - p.sy) > 0.02) moving = true
-      p.el.style.setProperty("--sg-sx", p.sx.toFixed(2))
-      p.el.style.setProperty("--sg-sy", p.sy.toFixed(2))
+      const dx = p.tx - p.sx
+      const dy = p.ty - p.sy
+      if (Math.abs(dx) <= STEP_SNAP && Math.abs(dy) <= STEP_SNAP) {
+        p.sx = p.tx
+        p.sy = p.ty
+      } else {
+        p.sx += dx * 0.28
+        p.sy += dy * 0.28
+        moving = true
+      }
+      const qx = quantize(p.sx)
+      const qy = quantize(p.sy)
+      if (qx !== p.wsx) {
+        p.wsx = qx
+        p.el.style.setProperty("--sg-sx", String(qx))
+      }
+      if (qy !== p.wsy) {
+        p.wsy = qy
+        p.el.style.setProperty("--sg-sy", String(qy))
+      }
     }
     aiming = moving
     if (moving) rafId = requestAnimationFrame(frame)
+    else rafId = 0
   }
 
   const aim = () => {
-    if (reduce) return
+    if (reduce || document.hidden) return
     const [ddx, ddy] = defaults()
     const torch = root.dataset.sgTorch === "on"
+    let anyChange = false
     for (const p of pieces.values()) {
       if (!p.visible) continue
       let dx = ddx
@@ -289,27 +460,40 @@ export function initSeaGlassRuntime(): () => void {
       } else if (torch) {
         p.el.style.removeProperty("--sg-glow")
       }
-      p.tx = dx * mag
-      p.ty = dy * mag
+      const nextTx = dx * mag
+      const nextTy = dy * mag
+      if (Math.abs(nextTx - p.tx) > STEP_SNAP || Math.abs(nextTy - p.ty) > STEP_SNAP) {
+        p.tx = nextTx
+        p.ty = nextTy
+        anyChange = true
+      } else if (Math.abs(nextTx - p.sx) > STEP_SNAP || Math.abs(nextTy - p.sy) > STEP_SNAP) {
+        anyChange = true
+      }
     }
-    if (!aiming) {
+    if (anyChange && !aiming) {
       aiming = true
       rafId = requestAnimationFrame(frame)
     }
   }
 
   const measure = () => {
-    collect()
-    for (const p of pieces.values()) {
-      if (!p.el.isConnected) {
-        pieces.delete(p.el)
+    for (const [el, p] of pieces) {
+      if (!el.isConnected) {
+        io?.unobserve(el)
+        pieces.delete(el)
         continue
       }
-      const box = p.el.getBoundingClientRect()
+      const box = el.getBoundingClientRect()
       p.cx = box.left + box.width / 2
       p.cy = box.top + box.height / 2
-      p.visible = (box.width > 0 || box.height > 0) && box.bottom > -120 && box.top < window.innerHeight + 120
+      if (!io) {
+        p.visible =
+          (box.width > 0 || box.height > 0) &&
+          box.bottom > -120 &&
+          box.top < window.innerHeight + 120
+      }
     }
+    collect()
     if (pointerX !== null) aim()
   }
 
@@ -320,12 +504,16 @@ export function initSeaGlassRuntime(): () => void {
 
   let pending = false
   const onPointerMove = (e: PointerEvent) => {
+    if (document.hidden) return
+    const torch = root.dataset.sgTorch === "on"
+    // Ambient directional light stays at the authentic room vector (--sg-sx / --sg-sy in CSS)
+    // to avoid repainting 8-layer box-shadows across every .sg surface on every cursor pixel.
+    // Full real-time light aiming runs whenever interactive Torch mode is explicitly enabled.
+    if (!torch) return
     pointerX = e.clientX
     pointerY = e.clientY
-    if (root.dataset.sgTorch === "on") {
-      root.style.setProperty("--sg-fx", `${Math.round(e.clientX)}px`)
-      root.style.setProperty("--sg-fy", `${Math.round(e.clientY)}px`)
-    }
+    root.style.setProperty("--sg-fx", `${Math.round(e.clientX)}px`)
+    root.style.setProperty("--sg-fy", `${Math.round(e.clientY)}px`)
     if (reduce || pending) return
     pending = true
     requestAnimationFrame(() => {
@@ -335,7 +523,6 @@ export function initSeaGlassRuntime(): () => void {
   }
 
   const onPointerDown = (e: PointerEvent) => {
-    onPointerMove(e)
     if (reduce) return
     const surface = (e.target as Element | null)?.closest<HTMLElement>(".sg--ripple")
     if (!surface || surface.matches(":disabled") || surface.getAttribute("aria-disabled") === "true") return
@@ -354,37 +541,80 @@ export function initSeaGlassRuntime(): () => void {
   }
 
   const onLeave = () => {
+    if (root.dataset.sgTorch !== "on") return
     pointerX = null
     pointerY = null
     aim()
   }
 
-  const onLayout = () => scheduleMeasure(80)
+  const onLayout = () => {
+    if (root.dataset.sgTorch !== "on") return
+    scheduleMeasure(120)
+  }
 
-  const observer = new MutationObserver(() => scheduleMeasure(100))
+  const onVisibility = () => {
+    if (document.hidden && rafId) {
+      cancelAnimationFrame(rafId)
+      rafId = 0
+      aiming = false
+    } else if (!document.hidden && root.dataset.sgTorch === "on") {
+      scheduleMeasure(80)
+    }
+  }
+
+  const hasGlassNode = (nodes: NodeList): boolean => {
+    for (let i = 0; i < nodes.length; i++) {
+      const node = nodes[i]
+      if (node.nodeType !== 1) continue
+      const el = node as HTMLElement
+      if (el.classList.contains("sg-ripple")) continue
+      if (el.classList.contains("sg") || el.querySelector(".sg") !== null) return true
+    }
+    return false
+  }
+
+  const observer = new MutationObserver((mutations) => {
+    if (root.dataset.sgTorch !== "on") return
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i]
+      if (hasGlassNode(m.addedNodes) || hasGlassNode(m.removedNodes)) {
+        scheduleMeasure(100)
+        return
+      }
+    }
+  })
   observer.observe(document.body, { childList: true, subtree: true })
 
   window.addEventListener("pointermove", onPointerMove, { passive: true })
   document.addEventListener("pointerdown", onPointerDown, { passive: true })
   document.documentElement.addEventListener("pointerleave", onLeave)
+  document.addEventListener("visibilitychange", onVisibility)
+  const onMode = () => {
+    if (root.dataset.sgTorch === "on") aim()
+  }
+
   window.addEventListener("scroll", onLayout, { passive: true })
   window.addEventListener("resize", onLayout)
-  window.addEventListener("sg:mode", aim)
+  window.addEventListener("sg:mode", onMode)
   window.addEventListener("sg:layout", onLayout)
 
-  measure()
-  aim()
+  if (root.dataset.sgTorch === "on") {
+    measure()
+    aim()
+  }
 
   return () => {
     observer.disconnect()
-    cancelAnimationFrame(rafId)
+    io?.disconnect()
+    if (rafId) cancelAnimationFrame(rafId)
     window.clearTimeout(measureTimer)
     window.removeEventListener("pointermove", onPointerMove)
     document.removeEventListener("pointerdown", onPointerDown)
     document.documentElement.removeEventListener("pointerleave", onLeave)
+    document.removeEventListener("visibilitychange", onVisibility)
     window.removeEventListener("scroll", onLayout)
     window.removeEventListener("resize", onLayout)
-    window.removeEventListener("sg:mode", aim)
+    window.removeEventListener("sg:mode", onMode)
     window.removeEventListener("sg:layout", onLayout)
   }
 }

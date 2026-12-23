@@ -6,20 +6,18 @@ import {
   glassClass,
   initSeaGlassRuntime,
   restoreSavedTheme,
-  THEME_LIST,
   type ModeId,
   type ThemeId,
 } from "@seavoice/sea-glass-kit"
 import type { ComputeTier } from "@seavoice/protocol"
 import { isRtl, STRINGS, type LangCode } from "./i18n/index.js"
+import { daemon, type PipelineConfig } from "./lib/daemon.js"
+import { SettingsModal, type SettingsTab } from "./components/SettingsModal.js"
+import { StartupSplash, type BootStep } from "./components/StartupSplash.js"
 import { LiveWorkspace } from "./workspaces/LiveWorkspace.js"
-import { DictateWorkspace } from "./workspaces/DictateWorkspace.js"
-import { MeetingsWorkspace } from "./workspaces/MeetingsWorkspace.js"
-import { OcrWorkspace } from "./workspaces/OcrWorkspace.js"
-import { DubbingWorkspace } from "./workspaces/DubbingWorkspace.js"
 import { ComputeHubWorkspace } from "./workspaces/ComputeHubWorkspace.js"
 
-type WorkspaceId = "live" | "dictate" | "meetings" | "ocr" | "dubbing" | "hub"
+type WorkspaceId = "live" | "hub"
 
 export function App() {
   const params = new URLSearchParams(window.location.search)
@@ -33,10 +31,8 @@ export function App() {
   const initTheme: ThemeId = qRoom === "sea" || qRoom === "dune" || qRoom === "mineral" ? qRoom : saved.theme
   const initMode: ModeId = qMode === "day" || qMode === "dusk" ? qMode : saved.mode
   const initLang: LangCode = qLang === "en" || qLang === "fa" || qLang === "zh" ? qLang : "en"
-  const validWs: WorkspaceId[] = ["live", "dictate", "meetings", "ocr", "dubbing", "hub"]
-  const initWs: WorkspaceId = validWs.includes(qWs as WorkspaceId) ? (qWs as WorkspaceId) : "live"
-  const initTier: ComputeTier =
-    qTier === "local" || qTier === "cloud-api" || qTier === "cloud-gpu" ? qTier : "local"
+  const initWs: WorkspaceId = qWs === "hub" ? "hub" : "live"
+  const initTier: ComputeTier = qTier === "cloud-api" ? "cloud-api" : "local"
 
   const [theme, setTheme] = createSignal<ThemeId>(initTheme)
   const [mode, setMode] = createSignal<ModeId>(initMode)
@@ -44,6 +40,18 @@ export function App() {
   const [soundOn, setSoundOn] = createSignal(foley.isEnabled())
   const [workspace, setWorkspace] = createSignal<WorkspaceId>(initWs)
   const [activeTier, setActiveTier] = createSignal<ComputeTier>(initTier)
+  const [settingsOpen, setSettingsOpen] = createSignal(false)
+  const [settingsTab, setSettingsTab] = createSignal<SettingsTab>("appearance")
+  const [pipeSummary, setPipeSummary] = createSignal<PipelineConfig | null>(null)
+  const [localOnline, setLocalOnline] = createSignal(false)
+  const [localStarting, setLocalStarting] = createSignal(false)
+  const [splashVisible, setSplashVisible] = createSignal(true)
+  const [splashError, setSplashError] = createSignal<string | null>(null)
+  const [bootSteps, setBootSteps] = createSignal<BootStep[]>([
+    { id: "daemon", label: "SeaVoice Engine", detail: "Connecting to local daemon...", state: "loading" },
+    { id: "asr", label: "GPU Speech Recognition", detail: "Waiting for engine...", state: "pending" },
+    { id: "llm", label: "LM Studio Translator", detail: "Waiting for engine...", state: "pending" },
+  ])
   const [toast, setToast] = createSignal<string | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -58,200 +66,324 @@ export function App() {
     toastTimer = setTimeout(() => setToast(null), 3600)
   }
 
+  const openSettings = (initial: SettingsTab = "appearance") => {
+    setSettingsTab(initial)
+    setSettingsOpen(true)
+    foley.glassTap()
+  }
+
   createEffect(() => {
     const rtl = isRtl(lang())
     document.documentElement.lang = lang()
     document.documentElement.dir = rtl ? "rtl" : "ltr"
   })
 
+  const setStep = (id: string, patch: Partial<BootStep>) => {
+    setBootSteps((prev) => prev.map((s) => (s.id === id ? { ...s, ...patch } : s)))
+  }
+
+  const runStartupSequence = async () => {
+    setSplashVisible(true)
+    setSplashError(null)
+    setBootSteps([
+      { id: "daemon", label: "SeaVoice Engine", detail: "Connecting to local daemon (127.0.0.1:8787)...", state: "loading" },
+      { id: "asr", label: "GPU Speech Recognition", detail: "Preparing CUDA speech model...", state: "pending" },
+      { id: "llm", label: "LM Studio Translator", detail: "Preparing local translation model...", state: "pending" },
+    ])
+
+    let daemonOk = false
+    for (let i = 0; i < 20; i++) {
+      const h = await daemon.health()
+      if (h?.ok) {
+        daemonOk = true
+        break
+      }
+      await new Promise((r) => setTimeout(r, 300))
+    }
+    if (!daemonOk) {
+      setStep("daemon", { state: "error", detail: "Daemon offline (UI preview mode)" })
+      setSplashVisible(false)
+      return
+    }
+    setStep("daemon", { state: "done", detail: "Connected · 127.0.0.1:8787" })
+
+    const [cfg, provRes, wRes] = await Promise.all([
+      daemon.pipelineGet(),
+      daemon.localProviders(),
+      daemon.workerStatus(),
+    ])
+    if (cfg) {
+      setPipeSummary(cfg)
+      setActiveTier(cfg.translation_tier === "cloud-api" ? "cloud-api" : "local")
+    }
+
+    const useLocal = (cfg?.asr_tier ?? "local") === "local" || (cfg?.translation_tier ?? "local") === "local"
+    if (!useLocal) {
+      setStep("asr", { state: "done", detail: `Cloud ASR (${cfg?.asr_provider_id})` })
+      setStep("llm", { state: "done", detail: `Cloud MT (${cfg?.translation_provider_id})` })
+      setTimeout(() => setSplashVisible(false), 350)
+      return
+    }
+
+    const lm = provRes?.providers?.find((p) => p.id === "lmstudio")
+    const asrAlreadyLoaded = (wRes?.health?.loaded_models?.length ?? 0) > 0
+    const lmAlreadyLoaded = Boolean(lm?.online && lm.models.some((m) => m.loaded))
+
+    if (asrAlreadyLoaded && lmAlreadyLoaded) {
+      setStep("asr", {
+        state: "done",
+        detail: `${wRes?.health?.gpu_name ?? "GPU"} · ${wRes?.health?.loaded_models?.join(", ")}`,
+      })
+      setStep("llm", {
+        state: "done",
+        detail: `LM Studio · ${cfg?.translation_model || lm?.models[0]?.id || "ready"}`,
+      })
+      setLocalOnline(true)
+      setTimeout(() => setSplashVisible(false), 350)
+      return
+    }
+
+    setStep("asr", {
+      state: asrAlreadyLoaded ? "done" : "loading",
+      detail: asrAlreadyLoaded
+        ? `${wRes?.health?.gpu_name ?? "GPU"} · ${wRes?.health?.loaded_models?.join(", ")}`
+        : "Loading Native Rust engine (transcribe.cpp + Silero VAD v6.2)...",
+    })
+    setStep("llm", {
+      state: lmAlreadyLoaded ? "done" : "loading",
+      detail: lmAlreadyLoaded
+        ? `LM Studio · ${cfg?.translation_model || "ready"}`
+        : "Starting LM Studio headless server & loading translation model...",
+    })
+
+    setLocalStarting(true)
+    try {
+      const boot = await daemon.localBootstrap({ start_gpu_worker: true, start_lmstudio: true })
+      if (boot.ok && boot.data) {
+        if (boot.data.config) setPipeSummary(boot.data.config)
+        const wh = boot.data.worker_health
+        const loadedAsr = wh?.loaded_models?.join(", ") || boot.data.config?.asr_model || "ready"
+        setStep("asr", {
+          state: boot.data.gpu_worker_ready ? "done" : "error",
+          detail: boot.data.gpu_worker_ready
+            ? `${wh?.gpu_name ?? "CUDA GPU"} · ${loadedAsr}`
+            : "Local GPU worker did not start (check Settings → Logs)",
+        })
+        setStep("llm", {
+          state: boot.data.lmstudio_ready ? "done" : "error",
+          detail: boot.data.lmstudio_ready
+            ? `LM Studio · ${boot.data.lmstudio_model || "loaded"}`
+            : "LM Studio offline (open Settings → Local AI to inspect)",
+        })
+        setLocalOnline(Boolean(boot.data.lmstudio_ready))
+        if (boot.data.warnings && boot.data.warnings.length > 0) {
+          setSplashError(boot.data.warnings.join(" | "))
+        } else {
+          setTimeout(() => setSplashVisible(false), 450)
+        }
+      } else {
+        setSplashError("Local AI bootstrap returned an error.")
+      }
+    } finally {
+      setLocalStarting(false)
+    }
+  }
+
+  const syncLocalStatus = async () => {
+    const [cfg, provRes] = await Promise.all([daemon.pipelineGet(), daemon.localProviders()])
+    if (cfg) {
+      setPipeSummary(cfg)
+      setActiveTier(cfg.translation_tier === "cloud-api" ? "cloud-api" : "local")
+    }
+    const pid = cfg?.translation_provider_id ?? "lmstudio"
+    const activeProv = provRes?.providers?.find((p) => p.id === pid)
+    setLocalOnline(Boolean(activeProv?.online))
+  }
+
   onMount(() => {
     const teardown = initSeaGlassRuntime()
     onCleanup(teardown)
+    void runStartupSequence()
+    const statusPoll = setInterval(() => void syncLocalStatus(), 10000)
+    onCleanup(() => clearInterval(statusPoll))
   })
 
-  const syncOverlayTheme = (nextTheme: ThemeId, nextMode: ModeId) => {
-    void import("./lib/daemon.js").then(async ({ daemon }) => {
-      const cur = await daemon.overlayPrefsGet()
-      await daemon.overlayPrefsSet({
-        layout_mode: cur?.layout_mode ?? "rollup",
-        font_size: cur?.font_size ?? 17,
-        opacity: cur?.opacity ?? 0.94,
-        theme: nextTheme,
-        mode: nextMode,
-      })
-    })
-  }
-
-  const navItems: ReadonlyArray<{ id: WorkspaceId; labelKey: string; slot: "mint" | "blue" | "teal" | "amber" | "magenta" | "green" }> = [
+  const navItems: ReadonlyArray<{
+    id: WorkspaceId
+    labelKey: string
+    slot: "mint" | "blue"
+  }> = [
     { id: "live", labelKey: "ws_live", slot: "mint" },
-    { id: "dictate", labelKey: "ws_dictate", slot: "blue" },
-    { id: "meetings", labelKey: "ws_meetings", slot: "teal" },
-    { id: "ocr", labelKey: "ws_ocr", slot: "amber" },
-    { id: "dubbing", labelKey: "ws_dubbing", slot: "magenta" },
-    { id: "hub", labelKey: "ws_hub", slot: "green" },
+    { id: "hub", labelKey: "ws_hub", slot: "blue" },
   ]
+
+  const engineChipLabel = () => {
+    if (localStarting()) return "Local AI · Starting..."
+    const cfg = pipeSummary()
+    if (cfg?.translation_provider_id === "lmstudio") {
+      if (!localOnline()) return "LM Studio · Offline"
+      return `LM Studio${cfg.translation_model ? ` · ${cfg.translation_model}` : ""}`
+    }
+    if (cfg?.translation_provider_id === "ollama") {
+      if (!localOnline()) return "Ollama · Offline"
+      return `Ollama${cfg.translation_model ? ` · ${cfg.translation_model}` : ""}`
+    }
+    return activeTier() === "local" ? t("tier_local") : t("tier_cloud_api")
+  }
 
   return (
     <div class="sv-shell">
+      {/* Focused Sea Glass topbar — strictly Live Translate + Models & Settings */}
       <header class="sv-topbar">
         <div class="sv-brand">
           <div class={`${glassClass("mint", { still: true })} sv-brand__mark`} aria-hidden="true">
             SV
           </div>
-          <div>
-            <h1 class="sv-brand__title">SeaVoice</h1>
-            <p class="sv-brand__sub">{t("app_sub")}</p>
-          </div>
+          <h1 class="sv-brand__title">SeaVoice</h1>
         </div>
 
-        <div class="sv-controls-row">
-          {/* Authentic Sea Glass 3-room theme switcher */}
-          <div class={`${glassClass("white")} g-theme-pill`} role="group" aria-label="Sea Glass Room">
-            <For each={THEME_LIST}>
-              {(item) => (
-                <button
-                  type="button"
-                  class="g-theme-pill__swatch"
-                  aria-pressed={theme() === item.id}
-                  aria-label={item.label}
-                  title={item.label}
-                  style={{ "--a": item.swatchA, "--b": item.swatchB }}
-                  onClick={(e) => {
-                    setTheme(item.id)
-                    applyTheme(item.id, { x: e.clientX, y: e.clientY })
-                    syncOverlayTheme(item.id, mode())
-                  }}
-                />
-              )}
+        <nav class="sv-nav-center" aria-label="Primary Views">
+          <div class={`${glassClass("white")} sv-nav-pills`}>
+            <For each={navItems}>
+              {(item) => {
+                const active = () => workspace() === item.id
+                return (
+                  <button
+                    type="button"
+                    aria-current={active() ? "page" : undefined}
+                    class={`sv-nav-btn ${
+                      active() ? `${glassClass(item.slot, { button: true, ripple: true })} is-active` : ""
+                    }`}
+                    onClick={() => {
+                      setWorkspace(item.id)
+                      foley.puckGlide()
+                    }}
+                  >
+                    {t(item.labelKey)}
+                  </button>
+                )
+              }}
             </For>
           </div>
+        </nav>
 
-          {/* Day / Dusk toggle (Sea Glass Dusk keeps glass pastel + dark ink) */}
+        <div class="sv-controls-row">
           <button
             type="button"
-            class={`${glassClass(mode() === "dusk" ? "blue" : "amber", { button: true, ripple: true })} g-btn g-btn--sm`}
-            aria-pressed={mode() === "dusk"}
-            onClick={(e) => {
-              const next: ModeId = mode() === "day" ? "dusk" : "day"
-              setMode(next)
-              applyMode(next, { x: e.clientX, y: e.clientY })
-              syncOverlayTheme(theme(), next)
-            }}
+            class={`${glassClass(
+              localStarting()
+                ? "amber"
+                : activeTier() === "local"
+                  ? localOnline()
+                    ? "mint"
+                    : "gray"
+                  : "blue",
+              { button: true, ripple: true },
+            )} g-btn g-btn--sm sv-status-chip`}
+            title={t("set_tab_local")}
+            onClick={() => openSettings("local")}
           >
-            {mode() === "day" ? t("mode_day") : t("mode_dusk")}
+            <span
+              class={`sv-status-dot ${
+                localStarting()
+                  ? "is-booting"
+                  : activeTier() !== "local" || localOnline()
+                    ? "is-live"
+                    : ""
+              }`}
+            />
+            <span>{engineChipLabel()}</span>
           </button>
 
-          {/* Opt-in Web Audio Foley toggle (off by default per SKILL.md) */}
           <button
             type="button"
-            class={`${glassClass(soundOn() ? "teal" : "gray", { button: true, ripple: true })} g-btn g-btn--sm`}
-            aria-pressed={soundOn()}
-            onClick={() => {
-              const next = !soundOn()
-              setSoundOn(next)
-              foley.setEnabled(next)
-              if (next) foley.glassTap()
-            }}
+            class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+            aria-label={t("settings")}
+            title={t("settings")}
+            onClick={() => openSettings("appearance")}
           >
-            {t("foley_sound")}
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" />
+            </svg>
+            <span>{t("settings")}</span>
           </button>
-
-          {/* Language switcher (EN / FA RTL / ZH) */}
-          <div class="sv-row" role="radiogroup" aria-label="Interface Language">
-            {(["en", "fa", "zh"] as const).map((code) => (
-              <button
-                type="button"
-                role="radio"
-                aria-checked={lang() === code}
-                class={`${glassClass(lang() === code ? "mint" : "white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                onClick={() => setLang(code)}
-              >
-                {code === "fa" ? "فارسی" : code === "zh" ? "中文" : "EN"}
-              </button>
-            ))}
-          </div>
         </div>
       </header>
-
-      {/* Primary Workspace Navigation Bar */}
-      <nav class="sv-nav-strip" aria-label="Primary Workspaces">
-        <div class={`${glassClass("white")} sv-nav-pills`}>
-          <For each={navItems}>
-            {(item) => {
-              const active = () => workspace() === item.id
-              return (
-                <button
-                  type="button"
-                  aria-current={active() ? "page" : undefined}
-                  class={`sv-nav-btn ${active() ? `${glassClass(item.slot, { button: true, ripple: true })} is-active` : ""}`}
-                  onClick={() => {
-                    setWorkspace(item.id)
-                    foley.puckGlide()
-                  }}
-                >
-                  {t(item.labelKey)}
-                </button>
-              )
-            }}
-          </For>
-        </div>
-
-        {/* Always-visible 3-Tier Compute Quick Pill */}
-        <button
-          type="button"
-          class={`${glassClass(
-            activeTier() === "local" ? "mint" : activeTier() === "cloud-api" ? "blue" : "magenta",
-            { button: true, ripple: true },
-          )} g-btn g-btn--sm`}
-          onClick={() => setWorkspace("hub")}
-        >
-          Compute:{" "}
-          {activeTier() === "local"
-            ? t("tier_local")
-            : activeTier() === "cloud-api"
-              ? t("tier_cloud_api")
-              : t("tier_cloud_gpu")}
-        </button>
-      </nav>
 
       <main class="sv-main">
         <Show when={workspace() === "live"}>
           <LiveWorkspace
             t={t}
             activeTier={activeTier()}
+            pipeSummary={pipeSummary()}
+            onPipelineChanged={setPipeSummary}
+            onOpenSettings={openSettings}
             onOpenHub={(tier) => {
-              setActiveTier(tier)
+              setActiveTier(tier === "cloud-api" ? "cloud-api" : "local")
               setWorkspace("hub")
             }}
             onToast={showToast}
           />
-        </Show>
-        <Show when={workspace() === "dictate"}>
-          <DictateWorkspace t={t} onToast={showToast} />
-        </Show>
-        <Show when={workspace() === "meetings"}>
-          <MeetingsWorkspace t={t} onToast={showToast} />
-        </Show>
-        <Show when={workspace() === "ocr"}>
-          <OcrWorkspace t={t} onToast={showToast} />
-        </Show>
-        <Show when={workspace() === "dubbing"}>
-          <DubbingWorkspace t={t} onToast={showToast} />
         </Show>
         <Show when={workspace() === "hub"}>
           <ComputeHubWorkspace
             t={t}
             activeTier={activeTier()}
             setActiveTier={setActiveTier}
+            onPipelineChanged={setPipeSummary}
+            onLocalStatusChanged={(st) => {
+              setLocalOnline(st.online)
+              setLocalStarting(st.starting)
+            }}
             onToast={showToast}
           />
         </Show>
       </main>
 
+      <Show when={settingsOpen()}>
+        <SettingsModal
+          open={settingsOpen()}
+          initialTab={settingsTab()}
+          onClose={() => setSettingsOpen(false)}
+          t={t}
+          theme={theme()}
+          setTheme={setTheme}
+          mode={mode()}
+          setMode={setMode}
+          lang={lang()}
+          setLang={setLang}
+          soundOn={soundOn()}
+          setSoundOn={setSoundOn}
+          activeTier={activeTier()}
+          setActiveTier={setActiveTier}
+          onOpenHub={(tier) => {
+            setActiveTier(tier === "cloud-api" ? "cloud-api" : "local")
+            setWorkspace("hub")
+          }}
+          onPipelineChanged={setPipeSummary}
+          onLocalStatusChanged={(st) => {
+            setLocalOnline(st.online)
+            setLocalStarting(st.starting)
+          }}
+          onToast={showToast}
+        />
+      </Show>
+
+      <Show when={splashVisible()}>
+        <StartupSplash
+          t={t}
+          steps={bootSteps()}
+          error={splashError()}
+          onSkip={() => setSplashVisible(false)}
+          onRetry={() => void runStartupSequence()}
+        />
+      </Show>
+
       <div class="sv-toast-region" aria-live="polite" aria-atomic="true">
         <Show when={toast()}>
           {(msg) => (
-            <div class={`${glassClass("gray")} g-toast`} role="status">
+            <div class={`${glassClass("gray")} g-toast is-visible`} role="status">
               <span>{msg()}</span>
             </div>
           )}

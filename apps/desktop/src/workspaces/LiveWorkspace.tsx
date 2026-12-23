@@ -1,20 +1,27 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import type { ComputeTier } from "@seavoice/protocol"
+import type { SettingsTab } from "../components/SettingsModal.js"
 import {
   DAEMON_BASE,
+  DEFAULT_OVERLAY_PREFS,
   daemon,
   setTauriOverlayClickthrough,
   toggleTauriOverlay,
-  type AudioDevice,
+  type AudioAppSession,
   type AudioTelemetry,
   type LiveCue,
   type PipelineConfig,
+  type SessionSummary,
 } from "../lib/daemon.js"
 
 interface Props {
   t: (k: string) => string
   activeTier: ComputeTier
+  pipeSummary?: PipelineConfig | null
+  onPipelineChanged?: (cfg: PipelineConfig) => void
+  onOpenSettings?: (tab: SettingsTab) => void
   onOpenHub?: (tier: ComputeTier) => void
   onToast: (msg: string) => void
 }
@@ -22,41 +29,42 @@ interface Props {
 export function LiveWorkspace(props: Props) {
   const [listening, setListening] = createSignal(false)
   const [daemonOnline, setDaemonOnline] = createSignal(false)
-  const [clickThrough, setClickThrough] = createSignal(false)
-  const [autostart, setAutostart] = createSignal(false)
   const [diagHint, setDiagHint] = createSignal("")
   const [diagErr, setDiagErr] = createSignal("")
-  const [startingWorker, setStartingWorker] = createSignal(false)
-
-  const refreshDiagnostics = async () => {
-    const d = await daemon.pipelineDiagnostics()
-    if (d) {
-      setDiagHint(d.hint || "")
-      setDiagErr(d.last_error || "")
-    }
-  }
-  const [liveDubbing, setLiveDubbing] = createSignal(false)
-  const [layoutMode, setLayoutMode] = createSignal<"wrap" | "ellipsis" | "shrink" | "rollup">("rollup")
-  const [vadMode, setVadMode] = createSignal<"auto" | "fixed">("auto")
-  const [localAgreement, setLocalAgreement] = createSignal(true)
-  const [devices, setDevices] = createSignal<AudioDevice[]>([])
-  const [selectedLoopback, setSelectedLoopback] = createSignal("default")
+  const [dismissedDiag, setDismissedDiag] = createSignal("")
+  const [overlayLocked, setOverlayLocked] = createSignal(false)
   const [rmsLevel, setRmsLevel] = createSignal(0)
+  const [dbfs, setDbfs] = createSignal(-60)
+  const [peakDbfs, setPeakDbfs] = createSignal(-60)
+  const [activeDeviceName, setActiveDeviceName] = createSignal("")
   const [speaking, setSpeaking] = createSignal(false)
-  const [qrUrl, setQrUrl] = createSignal("http://127.0.0.1:8787/")
-  const [qrSvg, setQrSvg] = createSignal("")
+  const [searchQuery, setSearchQuery] = createSignal("")
+  const [onlyFavorites, setOnlyFavorites] = createSignal(false)
+  const [favorites, setFavorites] = createSignal<Record<number, boolean>>({})
+  const [audioApps, setAudioApps] = createSignal<AudioAppSession[]>([])
+  const [targetApp, setTargetApp] = createSignal<string>("all")
+  const [summaryOpen, setSummaryOpen] = createSignal(false)
+  const [summaryBusy, setSummaryBusy] = createSignal(false)
+  const [summaryText, setSummaryText] = createSignal("")
+  const [historyOpen, setHistoryOpen] = createSignal(false)
+  const [historySessions, setHistorySessions] = createSignal<SessionSummary[]>([])
+  const [historyQuery, setHistoryQuery] = createSignal("")
+  const [selectedHistoryLines, setSelectedHistoryLines] = createSignal<
+    Array<{ id: number; lang: string; original: string; translation: string }>
+  >([])
+  const [selectedHistoryId, setSelectedHistoryId] = createSignal<number | null>(null)
   const [pipeCfg, setPipeCfg] = createSignal<PipelineConfig>({
     asr_tier: "cloud-api",
     asr_provider_id: "groq",
     asr_model: "whisper-large-v3-turbo",
     asr_language: "auto",
-    translation_tier: "cloud-api",
-    translation_provider_id: "deepseek",
-    translation_model: "deepseek-flash",
+    translation_tier: "local",
+    translation_provider_id: "lmstudio",
+    translation_model: "qwen2.5-7b-instruct",
     fallback_provider_id: "openrouter",
     fallback_model: "google/gemini-2.5-flash",
     target_language: "fa",
-    vocabulary: "SeaVoice, Sea Glass, MuseTalk, LatentSync, OmniVoice, OpenCode",
+    vocabulary: "SeaVoice, Sea Glass, LM Studio, Qwen3-ASR, Parakeet, Whisper",
     worker_url: "http://127.0.0.1:8890",
     dictate_paste_on_you: false,
   })
@@ -80,66 +88,61 @@ export function LiveWorkspace(props: Props) {
     },
   ])
 
+  const refreshDiagnostics = async () => {
+    const [d, ov] = await Promise.all([daemon.pipelineDiagnostics(), daemon.overlayPrefsGet()])
+    if (d) {
+      setDiagHint(d.hint || "")
+      setDiagErr(d.last_error || "")
+    }
+    if (ov) {
+      setOverlayLocked(Boolean(ov.click_through))
+    }
+  }
+
   onMount(async () => {
     const h = await daemon.health()
     if (h?.ok) {
       setDaemonOnline(true)
-      const [devRes, stRes, qrRes, stateRes, cfgRes, autoRes] = await Promise.all([
-        daemon.devices(),
+      const [stRes, stateRes, cfgRes, appsRes] = await Promise.all([
         daemon.liveStatus(),
-        daemon.qr(),
         daemon.state(),
         daemon.pipelineGet(),
-        daemon.autostartGet(),
+        daemon.audioApps(),
       ])
-      if (autoRes?.ok) setAutostart(autoRes.enabled)
       await refreshDiagnostics()
-      const diagTimer = setInterval(() => void refreshDiagnostics(), 4000)
+      const diagTimer = setInterval(() => void refreshDiagnostics(), 5000)
       onCleanup(() => clearInterval(diagTimer))
-      if (devRes?.devices) setDevices(devRes.devices)
-      if (stRes) setListening(stRes.running)
-      if (qrRes) {
-        setQrUrl(qrRes.url)
-        setQrSvg(qrRes.svg)
+
+      if (stRes) {
+        setListening(stRes.running)
+        if (stRes.target_app) setTargetApp(stRes.target_app)
       }
       if (stateRes?.lines?.length) setFeed(stateRes.lines)
-      if (cfgRes) setPipeCfg(cfgRes)
+      if (cfgRes) {
+        setPipeCfg(cfgRes)
+        props.onPipelineChanged?.(cfgRes)
+      }
+      if (appsRes?.apps) setAudioApps(appsRes.apps)
 
       const telEs = new EventSource(`${DAEMON_BASE}/api/telemetry`)
       telEs.onmessage = (ev) => {
-        const t = JSON.parse(ev.data) as AudioTelemetry
-        setRmsLevel(Math.min(100, Math.round(t.rms * 350)))
-        setSpeaking(t.speaking)
-      }
-      const speakQueue: string[] = []
-      let speakingNow = false
-      const drainSpeakQueue = async () => {
-        if (speakingNow) return
-        speakingNow = true
-        void daemon.audioDuck(true)
-        try {
-          while (speakQueue.length > 0 && liveDubbing()) {
-            const txt = speakQueue.shift()
-            if (!txt) continue
-            const res = await daemon.ttsSpeak({ text: txt })
-            if (res.ok && res.data?.audio_b64 && res.data.mime) {
-              await new Promise<void>((resolve) => {
-                const audio = new Audio(`data:${res.data!.mime};base64,${res.data!.audio_b64}`)
-                audio.onended = () => resolve()
-                audio.onerror = () => resolve()
-                audio.play().catch(() => resolve())
-              })
-            }
-          }
-        } finally {
-          void daemon.audioDuck(false)
-          speakingNow = false
+        const tel = JSON.parse(ev.data) as AudioTelemetry
+        setRmsLevel(Math.min(100, Math.round(tel.rms * 350)))
+        if (typeof tel.dbfs === "number") setDbfs(Math.round(tel.dbfs))
+        if (typeof tel.peak_dbfs === "number") {
+          setPeakDbfs((prev) => Math.max(Math.round(tel.peak_dbfs!), prev - 1))
         }
+        if (tel.device_name) setActiveDeviceName(tel.device_name)
+        setSpeaking(tel.speaking)
       }
 
       const evEs = new EventSource(`${DAEMON_BASE}/api/events`)
       evEs.onmessage = (ev) => {
         const line = JSON.parse(ev.data) as LiveCue
+        if (line.id === 0 && line.lang === "clear") {
+          setFeed([])
+          return
+        }
         setFeed((prev) => {
           const idx = prev.findIndex((x) => x.id === line.id)
           if (idx >= 0) {
@@ -147,19 +150,34 @@ export function LiveWorkspace(props: Props) {
             copy[idx] = line
             return copy
           }
-          return [...prev, line].slice(-30)
+          return [...prev, line].slice(-120)
         })
-        if (liveDubbing() && !line.partial && line.translation.trim()) {
-          speakQueue.push(line.translation.trim())
-          void drainSpeakQueue()
-        }
       }
+
       onCleanup(() => {
         telEs.close()
         evEs.close()
       })
     }
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (summaryOpen()) {
+          e.preventDefault()
+          e.stopPropagation()
+          setSummaryOpen(false)
+        } else if (historyOpen()) {
+          e.preventDefault()
+          e.stopPropagation()
+          setHistoryOpen(false)
+        }
+      }
+    }
+    window.addEventListener("keydown", onKey)
+    onCleanup(() => window.removeEventListener("keydown", onKey))
   })
+
+  const effectivePipe = () => props.pipeSummary ?? pipeCfg()
 
   const toggleCapture = async () => {
     if (!daemonOnline()) {
@@ -168,59 +186,62 @@ export function LiveWorkspace(props: Props) {
       return
     }
     if (listening()) {
-      await daemon.liveStop()
+      const stopRes = await daemon.liveStop()
       setListening(false)
       setRmsLevel(0)
       setSpeaking(false)
-      props.onToast("WASAPI loopback stopped & session saved")
+      props.onToast(
+        stopRes.data?.transcript_saved
+          ? "Stopped & saved transcript bundle cleanly"
+          : "Audio capture stopped & session saved",
+      )
     } else {
+      const appVal = targetApp()
       const res = await daemon.liveStart({
-        loopback_device: selectedLoopback(),
-        vad_mode: vadMode(),
+        loopback_device: localStorage.getItem("seavoice_audio_device") || "default",
+        vad_mode: localStorage.getItem("seavoice_vad_mode") || "auto",
         mode: "live",
+        target_app: appVal !== "all" ? appVal : undefined,
       })
       setListening(Boolean(res.data?.running))
       props.onToast(
         res.data?.running
-          ? "Live WASAPI loopback capture active!"
+          ? appVal !== "all"
+            ? `Listening exclusively to ${appVal}`
+            : "Live system audio capture active"
           : `Capture warning: ${(res.data?.warnings ?? ["no audio device"]).join(", ")}`,
       )
     }
   }
 
-  const pushTestCue = async () => {
-    const cue: LiveCue = {
-      id: Date.now(),
-      speaker: "them",
-      lang: "EN",
-      original: "SeaVoice live subtitle pushed over Rust Axum SSE & saved to SQLite FTS5.",
-      translation: "زیرنویس زنده SeaVoice روی سرور Rust SSE ارسال و در دیتابیس SQLite ذخیره شد.",
-      partial: false,
-    }
+  const updateLanguages = async (patch: { asr_language?: string; target_language?: string }) => {
+    const next = { ...effectivePipe(), ...patch }
+    setPipeCfg(next)
+    props.onPipelineChanged?.(next)
     if (daemonOnline()) {
-      await daemon.publishCue(cue)
-    } else {
-      setFeed((prev) => [...prev, cue])
+      await daemon.pipelineSet(next)
+      const src = (next.asr_language || "auto").toUpperCase()
+      const tgt = (next.target_language || "en").toUpperCase()
+      props.onToast(`Translation: ${src} → ${tgt}`)
     }
-    props.onToast("Broadcasted cue to OBS, Overlay & SQLite")
+  }
+
+  const swapLanguages = () => {
+    const cur = effectivePipe()
+    if (!cur.asr_language || cur.asr_language === "auto") return
+    void updateLanguages({
+      asr_language: cur.target_language,
+      target_language: cur.asr_language,
+    })
   }
 
   const sendToAnki = async (item: LiveCue) => {
     if (!daemonOnline()) {
-      props.onToast("Start daemon to push directly to AnkiConnect (127.0.0.1:8765)")
+      props.onToast("Start daemon to push directly to AnkiConnect")
       return
     }
     const res = await daemon.ankiAdd({ original: item.original, translation: item.translation })
     props.onToast(res.ok ? `Added Anki card #${res.data?.note_id}` : `Anki: ${res.data?.error ?? "unreachable"}`)
-  }
-
-  const updatePipe = async (patch: Partial<PipelineConfig>) => {
-    const next = { ...pipeCfg(), ...patch }
-    setPipeCfg(next)
-    if (daemonOnline()) {
-      await daemon.pipelineSet(next)
-      props.onToast(`Pipeline updated: ASR=${next.asr_provider_id} · MT=${next.translation_provider_id} -> ${next.target_language}`)
-    }
   }
 
   const copy = async (text: string, label: string) => {
@@ -232,39 +253,121 @@ export function LiveWorkspace(props: Props) {
     props.onToast(`${label} copied`)
   }
 
+  const activeDiagText = () => diagErr() || diagHint()
+
+  const unlockOverlayNow = async () => {
+    setOverlayLocked(false)
+    await setTauriOverlayClickthrough(false)
+    const cur = await daemon.overlayPrefsGet()
+    await daemon.overlayPrefsSet({ ...(cur ?? DEFAULT_OVERLAY_PREFS), click_through: false })
+    props.onToast("Overlay unlocked")
+  }
+
+  const toggleFavorite = (id: number) => {
+    setFavorites((prev) => ({ ...prev, [id]: !prev[id] }))
+  }
+
+  const clearFeed = async () => {
+    setFeed([])
+    if (daemonOnline()) {
+      await daemon.liveClear()
+    }
+    props.onToast("Live subtitles cleared")
+  }
+
+  const exportLive = async (fmt: "srt" | "vtt" | "jsonl" | "txt") => {
+    let content = ""
+    if (daemonOnline()) {
+      const res = await daemon.liveExport(fmt)
+      content = res?.content ?? ""
+    }
+    if (!content) {
+      content = feed()
+        .map((it) => `[${it.lang}] ${it.original}\n${it.translation}`)
+        .join("\n\n")
+    }
+    const blob = new Blob([content], { type: "text/plain;charset=utf-8" })
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement("a")
+    a.href = url
+    a.download = `seavoice-live-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.${fmt}`
+    a.click()
+    URL.revokeObjectURL(url)
+    props.onToast(`Exported live subtitles (.${fmt.toUpperCase()})`)
+  }
+
+  const filteredFeed = () => {
+    const q = searchQuery().trim().toLowerCase()
+    const favOnly = onlyFavorites()
+    const favs = favorites()
+    return feed().filter((item) => {
+      if (favOnly && !favs[item.id]) return false
+      if (!q) return true
+      return item.original.toLowerCase().includes(q) || item.translation.toLowerCase().includes(q)
+    })
+  }
+
+  const dbfsPercent = () => Math.max(0, Math.min(100, Math.round(((dbfs() + 60) / 60) * 100)))
+  const peakPercent = () => Math.max(0, Math.min(100, Math.round(((peakDbfs() + 60) / 60) * 100)))
+
+  const refreshAudioApps = async () => {
+    const res = await daemon.audioApps()
+    if (res?.apps) setAudioApps(res.apps)
+  }
+
+  const runLiveSummary = async () => {
+    setSummaryOpen(true)
+    setSummaryBusy(true)
+    setSummaryText("")
+    try {
+      const r = await daemon.liveSummarize(effectivePipe().target_language)
+      if (r.ok && r.data?.summary) {
+        setSummaryText(r.data.summary)
+      } else {
+        setSummaryText(r.data?.error ?? "No finalized live subtitles to summarize yet.")
+      }
+    } finally {
+      setSummaryBusy(false)
+    }
+  }
+
+  const openHistoryModal = async () => {
+    setHistoryOpen(true)
+    setSelectedHistoryId(null)
+    setSelectedHistoryLines([])
+    const res = await daemon.sessions()
+    if (res?.sessions) setHistorySessions(res.sessions)
+  }
+
+  const loadHistorySession = async (id: number) => {
+    setSelectedHistoryId(id)
+    const res = await daemon.sessionEntries(id)
+    if (res?.entries) setSelectedHistoryLines(res.entries)
+  }
+
+  const filteredHistorySessions = () => {
+    const q = historyQuery().trim().toLowerCase()
+    return historySessions().filter(
+      (s) => !q || s.title.toLowerCase().includes(q) || s.mode.toLowerCase().includes(q) || String(s.id).includes(q),
+    )
+  }
+
   return (
     <div class="sv-main">
-      <Show when={daemonOnline() && (diagHint() || diagErr())}>
-        <section class={`${glassClass(diagErr() ? "coral" : "amber")} sv-panel`}>
+      {/* Compact Setup Assistant / Error Banner (dismissible with ×) */}
+      <Show when={daemonOnline() && activeDiagText() && activeDiagText() !== dismissedDiag()}>
+        <section class={`${glassClass(diagErr() ? "coral" : "amber")} sv-panel sv-panel--slim`}>
           <div class="sv-panel__head">
-            <div>
-              <strong class="sv-panel__title">{props.t("live_setup_ready")}</strong>
-              <p class="sv-muted" style={{ margin: "2px 0 0 0" }}>
-                {diagErr() || diagHint()}
-              </p>
-            </div>
-            <div class="sv-row">
+            <p class="sv-muted" style={{ margin: 0, "font-weight": "600", flex: "1", "min-width": "220px" }}>
+              {activeDiagText()}
+            </p>
+            <div class="sv-row" style={{ gap: "8px" }}>
               <button
                 type="button"
-                disabled={startingWorker()}
                 class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
-                onClick={async () => {
-                  setStartingWorker(true)
-                  try {
-                    const r = await daemon.workerStart()
-                    if (r.ok && r.data?.ok) {
-                      await updatePipe({ asr_tier: "local", asr_provider_id: "local-worker" })
-                      await refreshDiagnostics()
-                      props.onToast(`RTX 4070 Local CUDA Worker ready (${r.data.health?.gpu_name ?? "CUDA"})!`)
-                    } else {
-                      props.onToast(r.data?.error ?? "Could not start local GPU worker")
-                    }
-                  } finally {
-                    setStartingWorker(false)
-                  }
-                }}
+                onClick={() => props.onOpenSettings?.("local")}
               >
-                {startingWorker() ? "..." : props.t("live_btn_start_cuda")}
+                {props.t("set_tab_local")}
               </button>
               <button
                 type="button"
@@ -273,22 +376,128 @@ export function LiveWorkspace(props: Props) {
               >
                 {props.t("live_btn_open_vault")}
               </button>
+              <button
+                type="button"
+                class="sv-banner-close"
+                aria-label="Dismiss alert"
+                title="Dismiss"
+                onClick={() => setDismissedDiag(activeDiagText())}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+                  <path d="M18 6 6 18M6 6l12 12" />
+                </svg>
+              </button>
             </div>
           </div>
         </section>
       </Show>
 
+      {/* Calm, focused Hero Bar: Start Listening + Movie Glass Overlay + Quick Target Language */}
       <section class={`${glassClass("card")} sv-panel`}>
         <div class="sv-panel__head">
           <div>
-            <h2 class="sv-panel__title">{props.t("live_title")}</h2>
-            <p class="sv-muted">{props.t("live_desc")}</p>
+            <div class="sv-row" style={{ gap: "8px" }}>
+              <span class={`sv-status-dot ${listening() ? "is-live" : daemonOnline() ? "is-ready" : ""}`} />
+              <h2 class="sv-panel__title">{props.t("ws_live")}</h2>
+            </div>
+            <p class="sv-muted">{props.t("live_quiet_desc")}</p>
           </div>
-          <div class="sv-row">
-            <span class={`${glassClass(daemonOnline() ? "green" : "amber", { still: true })} sv-badge`}>
-              {daemonOnline() ? "Rust Engine Live" : "UI Preview"}
-            </span>
-            <span class={`${glassClass("teal", { still: true })} sv-badge`}>Tier: {props.activeTier}</span>
+
+          <div class="sv-row sv-live-hero-actions">
+            {/* Per-App Audio Isolation Selector (All System Audio vs Specific App like Chrome / VLC) */}
+            <select
+              aria-label="Target audio app"
+              title="Capture all system audio or filter to one specific app"
+              class="sv-select sv-select--mini"
+              style={{ "max-width": "165px" }}
+              value={targetApp()}
+              onFocus={() => void refreshAudioApps()}
+              onChange={(e) => setTargetApp(e.currentTarget.value)}
+            >
+              <option value="all">All System Audio</option>
+              <For each={audioApps()}>
+                {(a) => (
+                  <option value={a.process_name}>
+                    {a.is_active ? "● " : ""}
+                    {a.display_name}
+                  </option>
+                )}
+              </For>
+            </select>
+
+            {/* Source → Target Language Pair Pill */}
+            <div class="sv-lang-pair" role="group" aria-label={props.t("live_lang_pair")}>
+              <select
+                aria-label={props.t("live_source_lang")}
+                title={props.t("live_source_lang")}
+                class="sv-select sv-select--compact sv-lang-pair__sel"
+                value={effectivePipe().asr_language || "auto"}
+                onChange={(e) => void updateLanguages({ asr_language: e.currentTarget.value })}
+              >
+                <option value="auto">{props.t("lang_auto")}</option>
+                <option value="zh">中文 (Chinese)</option>
+                <option value="en">English</option>
+                <option value="ja">日本語</option>
+                <option value="fa">فارسی</option>
+                <option value="ko">한국어</option>
+                <option value="de">Deutsch</option>
+                <option value="fr">Français</option>
+                <option value="es">Español</option>
+                <option value="ar">العربية</option>
+                <option value="ru">Русский</option>
+              </select>
+
+              <button
+                type="button"
+                class="sv-lang-swap"
+                title={props.t("live_swap_lang")}
+                disabled={!effectivePipe().asr_language || effectivePipe().asr_language === "auto"}
+                onClick={swapLanguages}
+              >
+                →
+              </button>
+
+              <select
+                aria-label={props.t("live_target_lang")}
+                title={props.t("live_target_lang")}
+                class="sv-select sv-select--compact sv-lang-pair__sel"
+                value={effectivePipe().target_language || "en"}
+                onChange={(e) => void updateLanguages({ target_language: e.currentTarget.value })}
+              >
+                <option value="en">English</option>
+                <option value="fa">فارسی</option>
+                <option value="zh">中文 (Chinese)</option>
+                <option value="ja">日本語</option>
+                <option value="ko">한국어</option>
+                <option value="de">Deutsch</option>
+                <option value="fr">Français</option>
+                <option value="es">Español</option>
+                <option value="ar">العربية</option>
+                <option value="ru">Русский</option>
+              </select>
+            </div>
+
+            <Show when={overlayLocked()}>
+              <button
+                type="button"
+                class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => void unlockOverlayNow()}
+              >
+                Unlock Overlay
+              </button>
+            </Show>
+
+            <button
+              type="button"
+              class={`${glassClass("teal", { button: true, ripple: true })} g-btn`}
+              onClick={async () => {
+                await toggleTauriOverlay()
+                props.onToast("Movie Glass Overlay toggled")
+              }}
+            >
+              {props.t("btn_movie_overlay")}
+            </button>
+
             <button
               type="button"
               class={`${glassClass(listening() ? "coral" : "mint", { button: true, ripple: true })} g-btn`}
@@ -296,209 +505,126 @@ export function LiveWorkspace(props: Props) {
             >
               {listening() ? props.t("btn_stop_live") : props.t("btn_start_live")}
             </button>
-            <button
-              type="button"
-              class={`${glassClass("white", { button: true, ripple: true })} g-btn`}
-              onClick={async () => {
-                await toggleTauriOverlay()
-                props.onToast("Floating Sea Glass overlay toggled")
-              }}
-            >
-              {props.t("btn_open_overlay")}
-            </button>
-            <button
-              type="button"
-              class={`${glassClass(clickThrough() ? "blue" : "gray", { button: true, ripple: true })} g-btn g-btn--sm`}
-              aria-pressed={clickThrough()}
-              onClick={async () => {
-                const next = !clickThrough()
-                setClickThrough(next)
-                await setTauriOverlayClickthrough(next)
-                props.onToast(`Overlay Click-Through: ${next ? "ON (WS_EX_TRANSPARENT)" : "OFF"}`)
-              }}
-            >
-              {props.t("live_clickthrough")}: {clickThrough() ? "ON" : "OFF"}
-            </button>
-            <button
-              type="button"
-              class={`${glassClass(autostart() ? "green" : "gray", { button: true, ripple: true })} g-btn g-btn--sm`}
-              aria-pressed={autostart()}
-              onClick={async () => {
-                const next = !autostart()
-                const r = await daemon.autostartSet(next)
-                if (r.ok) {
-                  setAutostart(Boolean(r.data?.enabled))
-                  props.onToast(`Windows Autostart: ${next ? "Enabled" : "Disabled"}`)
-                }
-              }}
-            >
-              {props.t("live_autostart")}: {autostart() ? "ON" : "OFF"}
-            </button>
           </div>
         </div>
 
-        {/* Live Audio Device + Real-Time WASAPI RMS & VAD Meter */}
-        <div class="sv-row">
-          <div class="sv-field">
-            <label for="loopback-dev">{props.t("live_device")}</label>
-            <select
-              id="loopback-dev"
-              class="sv-select"
-              value={selectedLoopback()}
-              onChange={(e) => setSelectedLoopback(e.currentTarget.value)}
-            >
-              <option value="default">System Default Output (WASAPI Loopback)</option>
-              <For each={devices().filter((d) => d.kind === "loopback")}>
-                {(d) => <option value={d.name}>{d.name}{d.is_default ? " (Default)" : ""}</option>}
-              </For>
-            </select>
+        {/* Real dBFS + Peak-Hold Audio Level Strip + Hot-Swapped Device Name */}
+        <div class="sv-audio-strip">
+          <div class="sv-meter sv-meter--slim sv-meter--peak">
+            <div class="sv-meter__fill" style={{ width: `${Math.max(rmsLevel(), dbfsPercent())}%` }} />
+            <Show when={listening() && peakPercent() > 4}>
+              <div class="sv-meter__peak" style={{ "inset-inline-start": `${peakPercent()}%` }} />
+            </Show>
           </div>
-          <div class="sv-field">
-            <label>{props.t("live_level")} · {speaking() ? "SPEECH DETECTED" : "Idle"}</label>
-            <div class="sv-meter">
-              <div class="sv-meter__fill" style={{ width: `${rmsLevel()}%` }} />
-            </div>
-          </div>
-        </div>
-
-        {/* Live ASR + Translation Routing */}
-        <div class="sv-row">
-          <div class="sv-field">
-            <label for="pipe-asr">{props.t("live_asr_backend")}</label>
-            <select
-              id="pipe-asr"
-              class="sv-select"
-              value={`${pipeCfg().asr_tier}:${pipeCfg().asr_provider_id}`}
-              onChange={(e) => {
-                const [tier, prov] = e.currentTarget.value.split(":")
-                void updatePipe({
-                  asr_tier: tier,
-                  asr_provider_id: prov,
-                  asr_model: prov === "deepgram" ? "nova-3" : prov === "openai" ? "gpt-4o-mini-transcribe" : "whisper-large-v3-turbo",
-                })
-              }}
-            >
-              <option value="cloud-api:groq">Groq Whisper Turbo (Ultra-Fast Cloud)</option>
-              <option value="cloud-api:openai">OpenAI gpt-4o-mini-transcribe</option>
-              <option value="cloud-api:deepgram">Deepgram Nova-3</option>
-              <option value="local:local-worker">Local GPU / transcribe-cpp Worker</option>
-              <option value="cloud-gpu:cloud-worker">Tier-3 Cloud GPU Worker</option>
-            </select>
-          </div>
-          <div class="sv-field">
-            <label for="pipe-mt">{props.t("live_translator")}</label>
-            <select
-              id="pipe-mt"
-              class="sv-select"
-              value={pipeCfg().translation_provider_id}
-              onChange={(e) => {
-                const prov = e.currentTarget.value
-                void updatePipe({
-                  translation_provider_id: prov,
-                  translation_model:
-                    prov === "openai"
-                      ? "gpt-5-mini"
-                      : prov === "anthropic"
-                        ? "claude-sonnet-4-5"
-                        : prov === "google"
-                          ? "gemini-2.5-flash"
-                          : "deepseek-flash",
-                })
-              }}
-            >
-              <option value="deepseek">DeepSeek Flash (Fastest)</option>
-              <option value="openai">OpenAI GPT-5 Mini</option>
-              <option value="google">Google Gemini 2.5 Flash</option>
-              <option value="anthropic">Anthropic Claude Sonnet 4.5</option>
-              <option value="openrouter">OpenRouter</option>
-              <option value="local-gguf">Local GGUF (Supervised llama-server)</option>
-              <option value="openai-compatible">Custom Local / Ollama</option>
-            </select>
-          </div>
-          <div class="sv-field">
-            <label for="pipe-tgt">{props.t("live_target_lang")}</label>
-            <select
-              id="pipe-tgt"
-              class="sv-select"
-              value={pipeCfg().target_language}
-              onChange={(e) => void updatePipe({ target_language: e.currentTarget.value })}
-            >
-              <option value="fa">Persian (فارسی)</option>
-              <option value="en">English</option>
-              <option value="zh">Chinese (中文)</option>
-              <option value="ja">Japanese (日本語)</option>
-              <option value="de">German</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="sv-row">
-          <button
-            type="button"
-            class={`${glassClass(localAgreement() ? "green" : "gray", { button: true, ripple: true })} g-btn g-btn--sm`}
-            aria-pressed={localAgreement()}
-            onClick={() => setLocalAgreement(!localAgreement())}
-          >
-            LocalAgreement-2: {localAgreement() ? "ON" : "OFF"}
-          </button>
-          <button
-            type="button"
-            class={`${glassClass(vadMode() === "auto" ? "blue" : "gray", { button: true, ripple: true })} g-btn g-btn--sm`}
-            aria-pressed={vadMode() === "auto"}
-            onClick={() => setVadMode(vadMode() === "auto" ? "fixed" : "auto")}
-          >
-            Adaptive VAD: {vadMode() === "auto" ? "Auto (3–8s)" : "Fixed"}
-          </button>
-          <button
-            type="button"
-            class={`${glassClass(liveDubbing() ? "amber" : "gray", { button: true, ripple: true })} g-btn g-btn--sm`}
-            aria-pressed={liveDubbing()}
-            onClick={() => setLiveDubbing(!liveDubbing())}
-          >
-            Live Voice Dubbing + Ducking: {liveDubbing() ? "ON" : "OFF"}
-          </button>
-          <div class="sv-row" role="radiogroup" aria-label="Long-text subtitle layout">
-            <For each={["wrap", "ellipsis", "shrink", "rollup"] as const}>
-              {(mode) => (
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={layoutMode() === mode}
-                  class={`${glassClass(layoutMode() === mode ? "mint" : "white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                  onClick={() => {
-                    setLayoutMode(mode)
-                    void daemon.overlayPrefsGet().then((cur) =>
-                      daemon.overlayPrefsSet({
-                        layout_mode: mode,
-                        font_size: cur?.font_size ?? 17,
-                        opacity: cur?.opacity ?? 0.94,
-                        theme: cur?.theme ?? "sea",
-                        mode: cur?.mode ?? "day",
-                      }),
-                    )
-                  }}
-                >
-                  {mode}
-                </button>
-              )}
-            </For>
-          </div>
+          <span class="sv-muted sv-mono" style={{ "white-space": "nowrap", "font-size": "11.5px" }}>
+            {listening() ? `${dbfs()} dBFS · ` : ""}
+            {speaking() ? "SPEECH" : listening() ? "LISTENING" : "IDLE"}
+            {activeDeviceName() ? ` · ${activeDeviceName()}` : ""}
+          </span>
         </div>
       </section>
 
-      <div class="sv-grid-2">
-        <section class={`${glassClass("white")} sv-panel`}>
-          <div class="sv-panel__head">
+      {/* Full-width, distraction-free Live Transcript Stream with Search, Favorites & Quick Export */}
+      <section class={`${glassClass("white")} sv-panel`}>
+        <div class="sv-panel__head">
+          <div class="sv-row" style={{ gap: "10px" }}>
             <h3 class="sv-panel__title">{props.t("live_stream_title")}</h3>
-            <span class={`${glassClass("blue", { still: true })} sv-badge`}>BiDi / RTL Verified</span>
+            <button
+              type="button"
+              class={`${glassClass("gray", { button: true, ripple: true })} sv-badge sv-badge--btn`}
+              onClick={() => props.onOpenSettings?.("pipeline")}
+              title={props.t("set_tab_pipeline")}
+            >
+              {props.t("live_active_engine")}: {effectivePipe().translation_provider_id} · {effectivePipe().translation_model}
+            </button>
           </div>
-          <div class="sv-list sv-selectable">
-            <For each={feed()}>
-              {(item) => (
-                <article class={`${glassClass("gray", { still: true })} sv-item-card`}>
+
+          <div class="sv-row sv-live-toolbar" style={{ gap: "6px" }}>
+            <input
+              type="search"
+              class="sv-input sv-input--compact"
+              placeholder="Search live subtitles..."
+              aria-label="Search live subtitles"
+              value={searchQuery()}
+              onInput={(e) => setSearchQuery(e.currentTarget.value)}
+            />
+            <button
+              type="button"
+              class={`${glassClass(onlyFavorites() ? "amber" : "white", { button: true, ripple: true })} g-btn g-btn--sm`}
+              title="Show bookmarked sentences only"
+              onClick={() => setOnlyFavorites((v) => !v)}
+            >
+              ★ {Object.values(favorites()).filter(Boolean).length || ""}
+            </button>
+            <button
+              type="button"
+              class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
+              title="Summarize this live session with AI"
+              onClick={() => void runLiveSummary()}
+            >
+              AI Summary
+            </button>
+            <button
+              type="button"
+              class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+              title="Browse past recorded live sessions"
+              onClick={() => void openHistoryModal()}
+            >
+              History
+            </button>
+            <select
+              aria-label="Export live subtitles"
+              class="sv-select sv-select--mini"
+              value=""
+              onChange={(e) => {
+                const v = e.currentTarget.value as "srt" | "vtt" | "jsonl" | "txt" | ""
+                if (v) {
+                  void exportLive(v)
+                  e.currentTarget.value = ""
+                }
+              }}
+            >
+              <option value="">Export</option>
+              <option value="srt">SRT Subtitles</option>
+              <option value="vtt">WebVTT (.vtt)</option>
+              <option value="jsonl">JSONL (.jsonl)</option>
+              <option value="txt">Plain Text (.txt)</option>
+            </select>
+            <button
+              type="button"
+              class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={() => void clearFeed()}
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+
+        <div class="sv-list sv-selectable">
+          <For
+            each={filteredFeed()}
+            fallback={<p class="sv-muted">{searchQuery() || onlyFavorites() ? "No matching subtitles." : props.t("live_empty_hint")}</p>}
+          >
+            {(item) => {
+              const isFav = () => Boolean(favorites()[item.id])
+              return (
+                <article class={`${glassClass(isFav() ? "amber" : "gray", { still: true })} sv-item-card sv-cue-card`}>
                   <div class="sv-row sv-space">
-                    <span class="sv-muted sv-mono">[{item.lang.toUpperCase()}] · {item.speaker}</span>
-                    <div class="sv-row">
+                    <div class="sv-row" style={{ gap: "6px" }}>
+                      <span class="sv-muted sv-mono">[{item.lang.toUpperCase()}]</span>
+                      <Show when={item.partial}>
+                        <span class="sv-mini-tag">Streaming...</span>
+                      </Show>
+                    </div>
+                    <div class="sv-row sv-cue-actions">
+                      <button
+                        type="button"
+                        class={`${glassClass(isFav() ? "amber" : "white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        title="Bookmark sentence"
+                        onClick={() => toggleFavorite(item.id)}
+                      >
+                        {isFav() ? "★" : "☆"}
+                      </button>
                       <button
                         type="button"
                         class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
@@ -515,53 +641,199 @@ export function LiveWorkspace(props: Props) {
                       </button>
                     </div>
                   </div>
-                  <div class="sv-bidi" dir="auto">
+                  <div class="sv-muted sv-bidi" dir="auto">
                     {item.original}
                   </div>
-                  <div class="sv-bidi" dir="auto" style={{ "font-weight": "700", "font-size": "15px" }}>
+                  <div
+                    class="sv-bidi"
+                    dir="auto"
+                    style={{
+                      "font-weight": item.partial ? "500" : "700",
+                      "font-style": item.partial ? "italic" : "normal",
+                      "font-size": "16px",
+                    }}
+                  >
                     {item.translation}
                   </div>
                 </article>
-              )}
-            </For>
-          </div>
-        </section>
+              )
+            }}
+          </For>
+        </div>
+      </section>
 
-        <section class={`${glassClass("white")} sv-panel`}>
-          <div class="sv-panel__head">
-            <h3 class="sv-panel__title">{props.t("obs_title")}</h3>
-            <span class={`${glassClass("green", { still: true })} sv-badge`}>SSE Live · DNS Guarded</span>
-          </div>
-          <p class="sv-muted">
-            Add this transparent RTL-ready Browser Source URL in OBS Studio, or scan the QR code from your phone/tablet on the same Wi-Fi.
-          </p>
-          <div class="sv-row">
-            <div class="sv-field">
-              <label for="obs-url">OBS / LAN Companion URL</label>
-              <input id="obs-url" class="sv-input sv-mono" type="text" readOnly value={qrUrl()} />
+      {/* LIVE AI SUMMARY MODAL */}
+      <Show when={summaryOpen()}>
+        <Portal>
+        <div
+          class="sv-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Live Session AI Summary"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setSummaryOpen(false)
+          }}
+        >
+          <div class={`${glassClass("white", { still: true })} sv-picker-modal`} style={{ width: "min(620px, calc(100vw - 32px))" }}>
+            <header class="sv-settings-head">
+              <div>
+                <h2 class="sv-settings-head__title" style={{ "font-size": "17px" }}>
+                  Live Session AI Summary
+                </h2>
+                <p class="sv-muted">Generated with {effectivePipe().translation_model}</p>
+              </div>
+              <button type="button" class="g-dialog__close" aria-label="Close" onClick={() => setSummaryOpen(false)}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                  <path d="M18 6 6 18M6 6l12 12" />
+                </svg>
+              </button>
+            </header>
+            <div class="sv-picker-list sv-selectable">
+              <Show when={!summaryBusy()} fallback={<p class="sv-muted">Summarizing live transcript...</p>}>
+                <div class="sv-summary-box sv-bidi" dir="auto">
+                  {summaryText()}
+                </div>
+              </Show>
+            </div>
+            <div class="sv-row sv-space">
+              <button
+                type="button"
+                class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => void runLiveSummary()}
+              >
+                Regenerate
+              </button>
+              <button
+                type="button"
+                class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => copy(summaryText(), "AI Summary")}
+              >
+                Copy Summary
+              </button>
             </div>
           </div>
-          <Show when={qrSvg()}>
-            <div class="sv-row" style={{ "justify-content": "center", padding: "6px 0" }} innerHTML={qrSvg()} />
-          </Show>
-          <div class="sv-row">
-            <button
-              type="button"
-              class={`${glassClass("mint", { button: true, ripple: true })} g-btn`}
-              onClick={() => copy(qrUrl(), "OBS URL")}
-            >
-              {props.t("live_copy_obs")}
-            </button>
-            <button
-              type="button"
-              class={`${glassClass("teal", { button: true, ripple: true })} g-btn`}
-              onClick={pushTestCue}
-            >
-              {props.t("live_push_test")}
-            </button>
+        </div>
+        </Portal>
+      </Show>
+
+      {/* LIVE SESSION HISTORY MODAL */}
+      <Show when={historyOpen()}>
+        <Portal>
+        <div
+          class="sv-modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Past Live Sessions History"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setHistoryOpen(false)
+          }}
+        >
+          <div class={`${glassClass("white", { still: true })} sv-picker-modal`}>
+            <header class="sv-settings-head">
+              <div class="sv-row" style={{ gap: "10px" }}>
+                <h2 class="sv-settings-head__title" style={{ "font-size": "17px" }}>
+                  Live Transcript History
+                </h2>
+                <input
+                  type="search"
+                  class="sv-input sv-input--compact"
+                  placeholder="Filter sessions..."
+                  value={historyQuery()}
+                  onInput={(e) => setHistoryQuery(e.currentTarget.value)}
+                />
+              </div>
+              <button type="button" class="g-dialog__close" aria-label="Close" onClick={() => setHistoryOpen(false)}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                  <path d="M18 6 6 18M6 6l12 12" />
+                </svg>
+              </button>
+            </header>
+
+            <div class="sv-history-split">
+              <div class="sv-group-card sv-history-list">
+                <For
+                  each={filteredHistorySessions()}
+                  fallback={<div class="sv-list-row"><span class="sv-muted">No recorded sessions yet.</span></div>}
+                >
+                  {(s) => (
+                    <div
+                      class={`sv-list-row sv-list-row--interactive ${selectedHistoryId() === s.id ? "is-selected" : ""}`}
+                      onClick={() => void loadHistorySession(s.id)}
+                    >
+                      <div class="sv-list-row__main">
+                        <strong>
+                          #{s.id} · {s.title}
+                        </strong>
+                        <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
+                          {s.mode} · {s.entry_count} lines · {new Date(s.started * 1000).toLocaleString()}
+                        </span>
+                      </div>
+                      <span class="sv-chevron">›</span>
+                    </div>
+                  )}
+                </For>
+              </div>
+
+              <div class="sv-picker-list sv-selectable">
+                <Show
+                  when={selectedHistoryId() !== null}
+                  fallback={<p class="sv-muted">Select a past session on the left to inspect or export its subtitles.</p>}
+                >
+                  <div class="sv-row sv-space" style={{ "margin-bottom": "6px" }}>
+                    <strong>Session #{selectedHistoryId()} ({selectedHistoryLines().length} lines)</strong>
+                    <div class="sv-row" style={{ gap: "6px" }}>
+                      <button
+                        type="button"
+                        class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={async () => {
+                          const exp = await daemon.exportSession(selectedHistoryId()!, "srt")
+                          if (exp?.content) {
+                            const blob = new Blob([exp.content], { type: "text/plain;charset=utf-8" })
+                            const u = URL.createObjectURL(blob)
+                            const a = document.createElement("a")
+                            a.href = u
+                            a.download = `seavoice-session-${selectedHistoryId()}.srt`
+                            a.click()
+                            URL.revokeObjectURL(u)
+                            props.onToast("Exported SRT")
+                          }
+                        }}
+                      >
+                        Export SRT
+                      </button>
+                      <button
+                        type="button"
+                        class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={async () => {
+                          const exp = await daemon.exportSession(selectedHistoryId()!, "md")
+                          if (exp?.content) void copy(exp.content, "Markdown transcript")
+                        }}
+                      >
+                        Copy MD
+                      </button>
+                    </div>
+                  </div>
+                  <div class="sv-group-card">
+                    <For each={selectedHistoryLines()}>
+                      {(ln) => (
+                        <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "3px" }}>
+                          <span class="sv-muted sv-bidi" dir="auto" style={{ "font-size": "12px" }}>
+                            [{ln.lang.toUpperCase()}] {ln.original}
+                          </span>
+                          <span class="sv-bidi" dir="auto" style={{ "font-weight": "700", "font-size": "13.5px" }}>
+                            {ln.translation}
+                          </span>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+            </div>
           </div>
-        </section>
-      </div>
+        </div>
+        </Portal>
+      </Show>
     </div>
   )
 }
