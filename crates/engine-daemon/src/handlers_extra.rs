@@ -43,6 +43,170 @@ pub(crate) async fn api_live_summarize(
 }
 
 #[derive(Deserialize)]
+pub(crate) struct RetranslateReq {
+    pub(crate) id: u64,
+    #[serde(default)]
+    pub(crate) preset: Option<String>,
+    #[serde(default)]
+    pub(crate) target_lang: Option<String>,
+    #[serde(default)]
+    pub(crate) provider_id: Option<String>,
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+}
+
+/// Force-retranslate a finalized live cue (bypassing cache), update SQLite + in-memory feed,
+/// and broadcast the refreshed cue to Live Feed, Overlay, and OBS instantaneously.
+pub(crate) async fn api_live_retranslate(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<RetranslateReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let existing = st
+        .recent
+        .lock()
+        .iter()
+        .find(|l| l.id == req.id && !l.original.trim().is_empty())
+        .cloned()
+        .or_else(|| {
+            st.active_session_entries()
+                .into_iter()
+                .find(|e| e.id as u64 == req.id && !e.original.trim().is_empty())
+                .map(|e| LiveSubtitleLine {
+                    id: e.id as u64,
+                    speaker: e.speaker,
+                    original: e.original,
+                    translation: e.translation,
+                    lang: e.lang,
+                    partial: false,
+                })
+        });
+    let Some(mut line) = existing else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "subtitle line not found" })),
+        )
+            .into_response();
+    };
+
+    let cfg = st.pipeline_cfg.lock().clone();
+    let target_lang = req
+        .target_lang
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.target_language)
+        .to_string();
+    if target_lang.chars().count() > MAX_SUBTITLE_LANG_CHARS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "target_lang exceeds max length" })),
+        )
+            .into_response();
+    }
+    let preset_override = req.preset.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if let Some(p) = preset_override {
+        if !matches!(p.to_ascii_lowercase().as_str(), "anime" | "daily" | "esports" | "technical" | "custom") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": "invalid prompt preset" })),
+            )
+                .into_response();
+        }
+    }
+    let provider_id = req
+        .provider_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.translation_provider_id)
+        .to_string();
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&cfg.translation_model)
+        .to_string();
+
+    let src_lang = if !line.lang.trim().is_empty() {
+        line.lang.clone()
+    } else {
+        cfg.asr_language.clone()
+    };
+    let eff_preset = preset_override.unwrap_or(&cfg.prompt_preset);
+    let tr_req = TranslateApiReq {
+        provider_id: provider_id.clone(),
+        model: Some(model.clone()),
+        base_url: None,
+        api_key: None,
+        text: line.original.clone(),
+        source_lang: Some(src_lang.clone()),
+        target_lang: target_lang.clone(),
+        glossary: if eff_preset != cfg.prompt_preset {
+            let sys_hint = format!(
+                "{} | StylePreset: {}",
+                cfg.vocabulary,
+                eff_preset
+            );
+            Some(sys_hint)
+        } else {
+            Some(cfg.vocabulary.clone())
+        },
+        publish: Some(false),
+    };
+
+    let t0 = Instant::now();
+    match execute_translation_with_context(&st, &tr_req, None).await {
+        Ok(tr) if !tr.trim().is_empty() && !engine_core::detect_repetition_loop(&tr) => {
+            let elapsed = t0.elapsed().as_millis() as u64;
+            st.last_translate_ms.store(elapsed, Ordering::Relaxed);
+            st.last_translate_ttft_ms.store(elapsed, Ordering::Relaxed);
+            let cleaned = live_pro::clean_subtitle_translation(&line.original, &tr, &target_lang);
+            line.translation = cleaned.clone();
+            line.partial = false;
+            {
+                let mut recent = st.recent.lock();
+                if let Some(slot) = recent.iter_mut().find(|l| l.id == line.id) {
+                    slot.translation = cleaned.clone();
+                    slot.partial = false;
+                }
+            }
+            if let Some(sid) = st.capture.lock().active_session_id {
+                let _ = st
+                    .store
+                    .lock()
+                    .update_entry_translation_in_session(sid, &line.original, &cleaned);
+            }
+            let _ = st.tx.send(line.clone());
+            Json(json!({
+                "ok": true,
+                "id": line.id,
+                "translation": cleaned,
+                "elapsed_ms": elapsed,
+                "provider_id": provider_id,
+                "model": model,
+                "preset": eff_preset,
+            }))
+            .into_response()
+        }
+        Ok(_) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": "empty or repetitive re-translation output" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
 pub(crate) struct LookupReq {
     pub(crate) word: String,
     #[serde(default)]

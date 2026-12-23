@@ -506,6 +506,11 @@ export const daemon = {
       connected_providers: string[]
       last_error?: string | null
       hint: string
+      last_asr_elapsed_ms?: number
+      last_translate_ms?: number
+      last_translate_ttft_ms?: number
+      translate_cache_hits?: number
+      translate_cache_misses?: number
     }>("/api/pipeline/diagnostics"),
   localProviders: (opts?: { lmstudio_url?: string; ollama_url?: string; custom_url?: string; force?: boolean }) => {
     const qs = new URLSearchParams()
@@ -594,6 +599,23 @@ export const daemon = {
       {},
     ),
   liveClear: () => postJson<{ ok: boolean }>("/api/live/clear", {}),
+  retranslateLine: (req: {
+    id: number
+    preset?: "anime" | "daily" | "esports" | "technical" | "custom"
+    target_lang?: string
+    provider_id?: string
+    model?: string
+  }) =>
+    postJson<{
+      ok: boolean
+      id?: number
+      translation?: string
+      elapsed_ms?: number
+      provider_id?: string
+      model?: string
+      preset?: string
+      error?: string
+    }>("/api/live/retranslate", req),
   liveExport: (format: "srt" | "vtt" | "ass" | "jsonl" | "txt") =>
     getJson<{ ok: boolean; format: string; count: number; content: string }>(
       `/api/live/export?format=${encodeURIComponent(format)}`,

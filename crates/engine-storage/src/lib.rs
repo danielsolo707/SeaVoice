@@ -190,7 +190,17 @@ impl SeaVoiceStore {
                 |r| r.get(0),
             )
             .unwrap_or_default();
-        let fts_needs_rebuild = upgraded_fts || !has_trigram || !fts_sql.contains("original_norm");
+        let has_update_trigger: bool = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name='entries_au'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            > 0;
+        let fts_needs_rebuild =
+            upgraded_fts || !has_trigram || !fts_sql.contains("original_norm");
 
         if fts_needs_rebuild {
             // Backfill normalized columns for any existing rows.
@@ -210,6 +220,7 @@ impl SeaVoiceStore {
             self.conn.execute_batch(
                 "DROP TRIGGER IF EXISTS entries_ai;
                  DROP TRIGGER IF EXISTS entries_ad;
+                 DROP TRIGGER IF EXISTS entries_au;
                  DROP TABLE IF EXISTS entries_fts;
                  DROP TABLE IF EXISTS entries_fts_trigram;
                  CREATE VIRTUAL TABLE entries_fts USING fts5(
@@ -238,8 +249,31 @@ impl SeaVoiceStore {
                      INSERT INTO entries_fts_trigram(entries_fts_trigram, rowid, original_norm, translation_norm)
                      VALUES ('delete', old.id, old.original_norm, old.translation_norm);
                  END;
+                 CREATE TRIGGER entries_au AFTER UPDATE OF original_norm, translation_norm ON entries BEGIN
+                     INSERT INTO entries_fts(entries_fts, rowid, original_norm, translation_norm)
+                     VALUES ('delete', old.id, old.original_norm, old.translation_norm);
+                     INSERT INTO entries_fts_trigram(entries_fts_trigram, rowid, original_norm, translation_norm)
+                     VALUES ('delete', old.id, old.original_norm, old.translation_norm);
+                     INSERT INTO entries_fts(rowid, original_norm, translation_norm)
+                     VALUES (new.id, new.original_norm, new.translation_norm);
+                     INSERT INTO entries_fts_trigram(rowid, original_norm, translation_norm)
+                     VALUES (new.id, new.original_norm, new.translation_norm);
+                 END;
                  INSERT INTO entries_fts(entries_fts) VALUES('rebuild');
                  INSERT INTO entries_fts_trigram(entries_fts_trigram) VALUES('rebuild');",
+            )?;
+        } else if !has_update_trigger {
+            self.conn.execute_batch(
+                "CREATE TRIGGER entries_au AFTER UPDATE OF original_norm, translation_norm ON entries BEGIN
+                     INSERT INTO entries_fts(entries_fts, rowid, original_norm, translation_norm)
+                     VALUES ('delete', old.id, old.original_norm, old.translation_norm);
+                     INSERT INTO entries_fts_trigram(entries_fts_trigram, rowid, original_norm, translation_norm)
+                     VALUES ('delete', old.id, old.original_norm, old.translation_norm);
+                     INSERT INTO entries_fts(rowid, original_norm, translation_norm)
+                     VALUES (new.id, new.original_norm, new.translation_norm);
+                     INSERT INTO entries_fts_trigram(rowid, original_norm, translation_norm)
+                     VALUES (new.id, new.original_norm, new.translation_norm);
+                 END;",
             )?;
         }
         Ok(())
@@ -287,6 +321,40 @@ impl SeaVoiceStore {
             params![session_id, ts, dur, speaker, lang, original, translation, orig_norm, tr_norm],
         )?;
         Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn update_entry_translation(
+        &self,
+        entry_id: i64,
+        translation: &str,
+    ) -> Result<bool, StorageError> {
+        let tr_norm = normalize_search_text(translation);
+        let changed = self.conn.execute(
+            "UPDATE entries SET translation = ?1, translation_norm = ?2 WHERE id = ?3",
+            params![translation, tr_norm, entry_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Update the most recent matching cue inside `session_id` only, preventing cross-session
+    /// overwrites when in-memory utterance IDs overlap with older SQLite row IDs.
+    pub fn update_entry_translation_in_session(
+        &self,
+        session_id: i64,
+        original: &str,
+        translation: &str,
+    ) -> Result<bool, StorageError> {
+        let tr_norm = normalize_search_text(translation);
+        let changed = self.conn.execute(
+            "UPDATE entries SET translation = ?1, translation_norm = ?2
+             WHERE id = (
+                 SELECT id FROM entries
+                 WHERE session_id = ?3 AND original = ?4
+                 ORDER BY id DESC LIMIT 1
+             )",
+            params![translation, tr_norm, session_id, original],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn add_chapter(
@@ -682,5 +750,13 @@ mod tests {
         assert!(!ass.contains("{\\pos(0,0)}"));
         assert!(ass.contains("\u{202B}سلام دنیا!\u{202C}"));
         assert!(ass.contains("0:00:00.00,0:00:00.95"));
+
+        // Scoped re-translate update keeps FTS5 consistent and never touches other sessions.
+        let updated = store
+            .update_entry_translation_in_session(sid3, "Second", "ترجمه تازه شده")
+            .unwrap();
+        assert!(updated);
+        assert_eq!(store.search_bm25("تازه", 10).unwrap().len(), 1);
+        assert_eq!(store.search_bm25("خط دوم", 10).unwrap().len(), 1); // sid2 still intact
     }
 }

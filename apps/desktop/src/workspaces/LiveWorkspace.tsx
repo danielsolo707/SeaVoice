@@ -131,15 +131,58 @@ export function LiveWorkspace(props: Props) {
   })
 
   const [feed, setFeed] = createSignal<LiveCue[]>([])
+  const [retranslatingId, setRetranslatingId] = createSignal<number | null>(null)
+  const [liveMetrics, setLiveMetrics] = createSignal<{
+    asrMs: number
+    ttftMs: number
+    mtMs: number
+    hits: number
+    misses: number
+  }>({ asrMs: 0, ttftMs: 0, mtMs: 0, hits: 0, misses: 0 })
 
   const refreshDiagnostics = async () => {
     const [d, ov] = await Promise.all([daemon.pipelineDiagnostics(), daemon.overlayPrefsGet()])
     if (d) {
       setDiagHint(d.hint || "")
       setDiagErr(d.last_error || "")
+      setLiveMetrics({
+        asrMs: d.last_asr_elapsed_ms ?? 0,
+        ttftMs: d.last_translate_ttft_ms ?? 0,
+        mtMs: d.last_translate_ms ?? 0,
+        hits: d.translate_cache_hits ?? 0,
+        misses: d.translate_cache_misses ?? 0,
+      })
     }
     if (ov) {
       setOverlayLocked(Boolean(ov.click_through))
+    }
+  }
+
+  const cacheHitRate = () => {
+    const m = liveMetrics()
+    const total = m.hits + m.misses
+    return total > 0 ? Math.round((m.hits / total) * 100) : null
+  }
+
+  const hasLiveMetrics = () => {
+    const m = liveMetrics()
+    return m.asrMs > 0 || m.ttftMs > 0 || m.mtMs > 0 || m.hits + m.misses > 0
+  }
+
+  const retranslateCue = async (item: LiveCue) => {
+    if (!daemonOnline() || item.partial || retranslatingId() !== null) return
+    setRetranslatingId(item.id)
+    const res = await daemon.retranslateLine({ id: item.id })
+    setRetranslatingId(null)
+    if (res.ok && res.data?.ok && res.data.translation) {
+      const nextTr = res.data.translation
+      setFeed((prev) =>
+        prev.map((x) => (x.id === item.id ? { ...x, translation: nextTr, partial: false } : x)),
+      )
+      props.onToast(tf("live_retranslated", { ms: String(res.data.elapsed_ms ?? 0) }))
+      void refreshDiagnostics()
+    } else {
+      props.onToast(tf("live_retranslate_failed", { reason: res.data?.error || "unavailable" }))
     }
   }
 
@@ -740,6 +783,22 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
             >
               {props.t("live_active_engine")}: {effectivePipe().translation_provider_id} · {effectivePipe().translation_model}
             </button>
+            <Show when={hasLiveMetrics()}>
+              <span class="sv-metrics-pill sv-mono" title="Live translation latency & cache telemetry">
+                <Show when={liveMetrics().asrMs > 0}>
+                  <span>ASR {liveMetrics().asrMs}ms</span>
+                </Show>
+                <Show when={liveMetrics().ttftMs > 0}>
+                  <span>TTFT {liveMetrics().ttftMs}ms</span>
+                </Show>
+                <Show when={liveMetrics().mtMs > 0}>
+                  <span>MT {liveMetrics().mtMs}ms</span>
+                </Show>
+                <Show when={cacheHitRate() !== null}>
+                  <span>Cache {cacheHitRate()}%</span>
+                </Show>
+              </span>
+            </Show>
           </div>
 
           <Show when={feed().length > 0 || showMore()}>
@@ -847,6 +906,17 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                       >
                         {isFav() ? "★" : "☆"}
                       </button>
+                      <Show when={!item.partial && daemonOnline()}>
+                        <button
+                          type="button"
+                          class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          title={props.t("live_retranslate_hint")}
+                          disabled={retranslatingId() === item.id}
+                          onClick={() => void retranslateCue(item)}
+                        >
+                          {retranslatingId() === item.id ? props.t("live_retranslating") : props.t("live_retranslate")}
+                        </button>
+                      </Show>
                       <button
                         type="button"
                         class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}

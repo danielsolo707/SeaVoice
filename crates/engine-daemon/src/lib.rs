@@ -759,6 +759,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/system/memory", get(api_system_memory))
         .route("/api/worker/restart", post(api_worker_restart))
         .route("/api/live/clear", post(api_live_clear))
+        .route("/api/live/retranslate", post(api_live_retranslate))
         .route("/api/live/export", get(api_live_export))
         .route("/api/live/summarize", post(api_live_summarize))
         .route("/api/audio/apps", get(api_audio_apps))

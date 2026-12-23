@@ -207,6 +207,10 @@ pub fn sanitize_energy_threshold(raw: f32) -> f32 {
     }
 }
 
+/// Optional pluggable neural/spectral VAD callback for worker/offline callers.
+/// Never attach a blocking mutex/inference callback directly to the OS real-time `cpal` callback.
+pub type VadGate = Arc<dyn Fn(&[f32]) -> bool + Send + Sync>;
+
 /// Stateful speech segmenter combining energy VAD + LiveTranslate's Progressive Silence,
 /// Adaptive Silence (P75), Backtrack Valley Split, and Short-Segment Soft-Merge.
 pub struct SpeechSegmenter {
@@ -216,6 +220,7 @@ pub struct SpeechSegmenter {
     pub partial_interval_sec: f32,
     pub adaptive: AdaptiveMaxSpeech,
     pub device_name: String,
+    vad_gate: Option<VadGate>,
     buffer: Vec<f32>,
     chunk_rms_history: Vec<(usize, f32)>,
     pause_history_sec: Vec<f32>,
@@ -239,6 +244,7 @@ impl SpeechSegmenter {
             partial_interval_sec: 1.2,
             adaptive: AdaptiveMaxSpeech::new(mode, 0.5, 6.5),
             device_name: String::new(),
+            vad_gate: None,
             buffer: Vec::new(),
             chunk_rms_history: Vec::new(),
             pause_history_sec: Vec::new(),
@@ -249,6 +255,21 @@ impl SpeechSegmenter {
             utterance_id: 1,
             last_partial_samples: 0,
             peak_hold_dbfs: -60.0,
+        }
+    }
+
+    /// Attach an optional secondary speech predicate (e.g., Silero VAD on a non-realtime worker).
+    pub fn set_vad_gate(&mut self, gate: Option<VadGate>) {
+        self.vad_gate = gate;
+    }
+
+    /// Tune silence cut and live partial cadence safely within real-time bounds.
+    pub fn set_timing_profile(&mut self, silence_limit_sec: f32, partial_interval_sec: f32) {
+        if silence_limit_sec.is_finite() {
+            self.silence_limit_sec = silence_limit_sec.clamp(0.30, 1.80);
+        }
+        if partial_interval_sec.is_finite() {
+            self.partial_interval_sec = partial_interval_sec.clamp(0.45, 3.00);
         }
     }
 
@@ -285,7 +306,13 @@ impl SpeechSegmenter {
             self.peak_hold_dbfs = (self.peak_hold_dbfs - 0.6).max(dbfs);
         }
 
-        let is_speech = rms >= self.energy_threshold;
+        let energy_speech = rms >= self.energy_threshold;
+        let is_speech = energy_speech
+            && self
+                .vad_gate
+                .as_ref()
+                .map(|gate| gate(chunk))
+                .unwrap_or(true);
         let mut emitted = None;
 
         if is_speech {
@@ -884,6 +911,30 @@ mod tests {
         let mut zero_seg = SpeechSegmenter::new(SpeakerChannel::Them, 0.0, MaxSpeechMode::Auto);
         let (tel0, _) = zero_seg.push_16k(&vec![0.0f32; 1600]);
         assert!(!tel0.speaking);
+    }
+
+    #[test]
+    fn vad_gate_and_timing_profile_filter_non_speech_and_speed_partials() {
+        let mut seg = SpeechSegmenter::new(SpeakerChannel::Them, 0.05, MaxSpeechMode::Auto);
+        seg.set_timing_profile(0.55, 0.60);
+        // Reject loud chunks when secondary VAD gate says non-speech (e.g. music/SFX).
+        seg.set_vad_gate(Some(Arc::new(|_| false)));
+        let loud = vec![0.3f32; 1600];
+        for _ in 0..8 {
+            let (tel, out) = seg.push_16k(&loud);
+            assert!(!tel.speaking);
+            assert!(out.is_none());
+        }
+        // Accept loud chunks when gate reports speech; partial emits at 0.60s cadence.
+        seg.set_vad_gate(Some(Arc::new(|_| true)));
+        let mut saw_partial = false;
+        for _ in 0..7 {
+            let (_, out) = seg.push_16k(&loud);
+            if matches!(out, Some(ref c) if c.partial) {
+                saw_partial = true;
+            }
+        }
+        assert!(saw_partial, "expected partial under 0.60s cadence");
     }
 
     #[test]

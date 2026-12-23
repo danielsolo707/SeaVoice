@@ -180,6 +180,7 @@ fn default_asr_base_url(provider_id: &str) -> &'static str {
         "fireworks" => "https://api.fireworks.ai/inference/v1",
         "deepinfra" => "https://api.deepinfra.com/v1/openai",
         "deepgram" => "https://api.deepgram.com/v1",
+        "soniox" => "https://stt-rt.soniox.com",
         _ => "http://127.0.0.1:8890",
     }
 }
@@ -392,6 +393,12 @@ pub async fn process_captured_segment(
     }
 
     let cfg = state.pipeline_cfg.lock().clone();
+    // Run lightweight Silero VAD v6.2 pre-gate for ALL ASR tiers (local + cloud WS/REST)
+    // outside the OS audio callback so music/clicks/SFX never trigger partials or waste cloud quota.
+    // Fails open (`true`) whenever Silero VAD isn't loaded yet.
+    if !state.transcribe.contains_speech(&seg.samples) {
+        return;
+    }
     let asr = if cfg.asr_tier == "local" {
         // Pure-Rust in-process transcribe.cpp + Silero VAD v6.2 (zero Python, zero WAV encode, zero HTTP!)
         // Adaptive CPU partial gating: allow live partials on GPU or fast CPU models (<750ms last run),
@@ -399,10 +406,6 @@ pub async fn process_captured_segment(
         let status = state.transcribe.status();
         let last_ms = state.last_asr_elapsed_ms.load(std::sync::atomic::Ordering::Relaxed);
         if seg.partial && !status.is_gpu && last_ms >= 750 {
-            return;
-        }
-        // Lightweight Silero VAD v6.2 pre-gate before spinning up blocking ASR work.
-        if !state.transcribe.contains_speech(&seg.samples) {
             return;
         }
         let eng = state.transcribe.clone();
@@ -508,6 +511,68 @@ pub async fn process_captured_segment(
                         return;
                     }
                 }
+            }
+        }
+    } else if cfg.asr_tier == "cloud-api" && cfg.asr_provider_id == "soniox" && cfg.streaming {
+        // Low-latency Soniox Real-Time WebSocket streaming (`pcm_s16le` 16 kHz + context terms).
+        let stored = state.vault.get_provider("soniox").ok().flatten();
+        let api_key = stored.as_ref().map(|c| c.api_key.clone()).unwrap_or_default();
+        let base = stored
+            .as_ref()
+            .and_then(|c| c.base_url.clone())
+            .unwrap_or_else(|| default_asr_base_url("soniox").to_string());
+        let ws_url = crate::ws_asr::soniox_ws_url(&base);
+        let st_partial = state.clone();
+        let uid = seg.utterance_id;
+        let seg_dur = seg.duration_sec;
+        let ws_start_gen = state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
+        let spk = match seg.channel {
+            SpeakerChannel::You => "you",
+            SpeakerChannel::Them => "them",
+        };
+        match crate::ws_asr::stream_soniox_segment(
+            &ws_url,
+            &api_key,
+            &seg.samples,
+            &cfg.asr_model,
+            &cfg.asr_language,
+            &cfg.vocabulary,
+            move |text, lang| {
+                if st_partial.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != ws_start_gen {
+                    return;
+                }
+                if classify_asr_segment(&text, seg_dur).is_err() {
+                    return;
+                }
+                let _ = st_partial.tx.send(crate::LiveSubtitleLine {
+                    id: uid,
+                    speaker: spk.into(),
+                    original: text,
+                    translation: String::new(),
+                    lang,
+                    partial: true,
+                });
+            },
+        )
+        .await
+        {
+            Ok(res) if !res.text.is_empty() => {
+                *state.last_pipeline_error.lock() = None;
+                state.touch_last_speech();
+                res
+            }
+            Ok(_) => return,
+            Err(ws_err) => {
+                let msg = format!("ASR (soniox WS) error: {ws_err}");
+                *state.last_pipeline_error.lock() = Some(msg.clone());
+                state.log_event(
+                    "error",
+                    "asr",
+                    msg,
+                    None,
+                    Some("Verify your Soniox API key and stt-rt model in Cloud APIs Vault.".into()),
+                );
+                return;
             }
         }
     } else {

@@ -627,6 +627,34 @@ async function runLiveSuite() {
       typeof diagJson.translate_cache_misses === "number";
     record(diagRes.status === 200 && diagFieldsOk ? "PASS" : "FAIL", "live-metrics", "pipeline diagnostics exposes latency/TTFT/cache counters");
 
+    // End-to-end re-translate check: bypasses cache, updates feed + SQLite FTS5 index!
+    const callsBeforeRetr = mockCalls;
+    const retrRes = await fetch(`${base}/api/live/retranslate`, {
+      method: "POST",
+      headers: authJson,
+      body: JSON.stringify({ id: 1, preset: "technical" }),
+    });
+    const retrJson = (await retrRes.json()) as { ok?: boolean; translation?: string; elapsed_ms?: number };
+    const retrOk =
+      retrRes.status === 200 &&
+      Boolean(retrJson.ok) &&
+      mockCalls === callsBeforeRetr + 1 &&
+      Boolean(retrJson.translation?.includes("[mock-tr]"));
+    record(
+      retrOk ? "PASS" : "FAIL",
+      "retranslate",
+      "POST /api/live/retranslate bypasses cache and refreshes cue",
+      `status=${retrRes.status} callsDelta=${mockCalls - callsBeforeRetr} ms=${retrJson.elapsed_ms ?? -1}`
+    );
+    const ftsAfterRetr = await fetch(`${base}/api/search?q=${encodeURIComponent("mock-tr")}`, { headers: auth });
+    const ftsRetrJson = (await ftsAfterRetr.json()) as { hits?: unknown[] };
+    record(
+      (ftsRetrJson.hits?.length ?? 0) >= 1 ? "PASS" : "FAIL",
+      "retranslate",
+      "FTS5 index stays synced after cue re-translation",
+      `hits=${ftsRetrJson.hits?.length ?? 0}`
+    );
+
     // 6. Room Lang Allowlist + 100-viewer Cold Stampede Single-Flight Coalescing
     const badLang = await fetch(`${base}/api/room/translate?id=1&lang=xx-evil&token=${roomToken}`);
     record(badLang.status === 400 ? "PASS" : "FAIL", "room", "invalid lang -> 400", `status=${badLang.status}`);
