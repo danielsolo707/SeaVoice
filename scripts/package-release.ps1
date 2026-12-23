@@ -3,7 +3,9 @@
   Package SeaVoice optimized Windows x64 portable release bundle (desktop + CLI).
 #>
 param(
-  [string]$Version = "0.2.0"
+  [string]$Version = "0.2.0",
+  [string]$SignThumbprint = "",
+  [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,6 +14,7 @@ $DistRoot = Join-Path $Root "dist-release"
 $BundleName = "SeaVoice-v$Version-win64"
 $BundleDir = Join-Path $DistRoot $BundleName
 $ZipPath = Join-Path $DistRoot "$BundleName.zip"
+$ChecksumsPath = Join-Path $DistRoot "SHA256SUMS.txt"
 
 $DesktopExe = Join-Path $Root "target\release\seavoice-desktop.exe"
 $CliExe = Join-Path $Root "target\release\seavoice.exe"
@@ -21,10 +24,38 @@ if (-not (Test-Path $DesktopExe) -or -not (Test-Path $CliExe)) {
 
 if (Test-Path $BundleDir) { Remove-Item -Recurse -Force $BundleDir }
 if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+if (Test-Path $ChecksumsPath) { Remove-Item -Force $ChecksumsPath }
 New-Item -ItemType Directory -Force -Path $BundleDir | Out-Null
 
-Copy-Item $DesktopExe (Join-Path $BundleDir "SeaVoice.exe")
-Copy-Item $CliExe (Join-Path $BundleDir "seavoice-cli.exe")
+$OutDesktop = Join-Path $BundleDir "SeaVoice.exe"
+$OutCli = Join-Path $BundleDir "seavoice-cli.exe"
+Copy-Item $DesktopExe $OutDesktop
+Copy-Item $CliExe $OutCli
+
+if (-not [string]::IsNullOrWhiteSpace($SignThumbprint)) {
+  $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+  if (-not $signtool) {
+    $sdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+    if (Test-Path $sdkRoot) {
+      $signtool = Get-ChildItem -Path $sdkRoot -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -match '\\x64\\' } |
+        Sort-Object FullName -Descending |
+        Select-Object -First 1 -ExpandProperty FullName
+    }
+  }
+  if (-not $signtool) {
+    throw "signtool.exe not found while -SignThumbprint was specified."
+  }
+  foreach ($bin in @($OutDesktop, $OutCli)) {
+    & $signtool sign /sha1 $SignThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $bin
+    if ($LASTEXITCODE -ne 0) {
+      throw "Authenticode signing failed for $bin (exit $LASTEXITCODE)"
+    }
+  }
+  Write-Host "Signed binaries with thumbprint $SignThumbprint"
+} else {
+  Write-Warning "Unsigned build (-SignThumbprint not supplied). Pass -SignThumbprint for Authenticode release signing."
+}
 
 @"
 @echo off
@@ -45,4 +76,14 @@ start "" "%~dp0SeaVoice.exe"
 "@ | Set-Content -Encoding UTF8 (Join-Path $BundleDir "README-QUICKSTART.md")
 
 Compress-Archive -Path $BundleDir -DestinationPath $ZipPath -CompressionLevel Optimal
+
+$sumLines = @()
+foreach ($f in @($OutDesktop, $OutCli, $ZipPath)) {
+  $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+  $rel = Split-Path -Leaf $f
+  $sumLines += "$h  $rel"
+}
+$sumLines | Set-Content -Encoding ASCII $ChecksumsPath
+
 Write-Host ("Packaged: " + $ZipPath + " ({0:N2} MB)" -f ((Get-Item $ZipPath).Length / 1MB))
+Write-Host ("Checksums: " + $ChecksumsPath)

@@ -22,6 +22,8 @@
     "build:ui": "bun run --cwd apps/desktop build",
     "test:ts": "bun test packages/",
     "typecheck": "bunx tsc --noEmit",
+    "audit:seaglass": "node scripts/audit-seaglass.mjs",
+    "eval:golden": "bun run scripts/eval-golden.ts",
     "test:rust": "cargo test --workspace --exclude seavoice-desktop",
     "check:rust": "cargo check --workspace"
   },

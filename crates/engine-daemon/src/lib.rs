@@ -1325,4 +1325,106 @@ mod tests {
         assert_eq!(clean.overlay_x, Some(-8192));
         assert_eq!(clean.overlay_y, Some(16384));
     }
+
+    #[tokio::test]
+    async fn sensitive_gets_and_lan_companion_routes_enforce_tokens() {
+        let dir = std::env::temp_dir().join(format!("seavoice_p3_auth_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 1. Localhost mode: sensitive reads need daemon token; OBS live state stays open on loopback.
+        let local_st = DaemonState::new(Some(dir.join("local.db")), false).unwrap();
+        let local_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = local_listener.local_addr().unwrap();
+        let local_srv = tokio::spawn(async move {
+            let _ = axum::serve(local_listener, build_router(local_st)).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let local_tok = std::fs::read_to_string(dir.join("daemon-token.txt")).unwrap();
+        for path in [
+            "/api/qr",
+            "/api/sessions",
+            "/api/sessions/1/entries",
+            "/api/search?q=hi",
+            "/api/live/export?format=srt",
+            "/api/vault/providers",
+            "/api/diagnostics/logs",
+            "/api/pipeline/config",
+        ] {
+            let r = client.get(format!("http://{local_addr}{path}")).send().await.unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "expected 401 on local {path}");
+        }
+        assert_eq!(
+            client.get(format!("http://{local_addr}/api/state")).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{local_addr}/api/sessions"))
+                .header(DAEMON_TOKEN_HEADER, local_tok.trim())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        local_srv.abort();
+
+        // 2. LAN mode: /api/state requires daemon token or QR room_token; /api/qr never accepts room_token.
+        let lan_dir = dir.join("lan");
+        let lan_st = DaemonState::new(Some(lan_dir.join("lan.db")), true).unwrap();
+        let room_tok = lan_st.room_token.clone();
+        let daemon_tok = lan_st.auth_token.clone();
+        let lan_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lan_addr = lan_listener.local_addr().unwrap();
+        let lan_srv = tokio::spawn(async move {
+            let _ = axum::serve(lan_listener, build_router(lan_st)).await;
+        });
+        assert_eq!(
+            client.get(format!("http://{lan_addr}/api/health")).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.get(format!("http://{lan_addr}/api/state")).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{lan_addr}/api/state?token={room_tok}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{lan_addr}/api/qr?token={room_tok}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{lan_addr}/api/qr"))
+                .header(DAEMON_TOKEN_HEADER, daemon_tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .get(format!("http://{lan_addr}/api/hardware"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        lan_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

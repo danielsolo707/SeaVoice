@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-and-static:
+    name: Frontend, Sea Glass Audit & Static Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript tests
+        run: bun run test:ts
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Sea Glass design audit
+        run: bun run audit:seaglass
+
+      - name: OBS_HTML JS & golden static checks
+        run: bun run eval:golden --static-only
+
+      - name: Desktop UI production build
+        run: bun run build:ui
+
+  rust-and-golden-eval:
+    name: Rust Workspace Tests & Golden Eval (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Rust unit & integration tests
+        run: cargo test --workspace --exclude seavoice-desktop
+
+      - name: Build CLI daemon binary
+        run: cargo build -p seavoice-cli
+
+      - name: Run headless Golden Eval suite
+        run: bun run eval:golden --bin target/debug/seavoice.exe

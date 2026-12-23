@@ -44,6 +44,7 @@ const root = document.getElementById("subs");
 const langSel = document.getElementById("lang");
 const params = new URLSearchParams(window.location.search);
 const roomToken = params.get("token") || "";
+const tokQ = roomToken ? `?token=${encodeURIComponent(roomToken)}` : "";
 if (params.get("obs") === "1") document.getElementById("bar").style.display = "none";
 let targetLang = params.get("lang") || "";
 if (targetLang) langSel.value = targetLang;
@@ -74,12 +75,13 @@ langSel.addEventListener("change", () => {
   items.slice(-3).forEach(maybeTranslate);
   render();
 });
-fetch("/api/state").then(r => r.json()).then(d => {
+fetch("/api/state" + tokQ).then(r => r.ok ? r.json() : null).then(d => {
+  if (!d) return;
   items.push(...(d.lines || []));
   items.slice(-3).forEach(maybeTranslate);
   render();
 }).catch(() => {});
-const es = new EventSource("/api/events");
+const es = new EventSource("/api/events" + tokQ);
 es.onmessage = (e) => {
   let it;
   try { it = JSON.parse(e.data); } catch { return; }

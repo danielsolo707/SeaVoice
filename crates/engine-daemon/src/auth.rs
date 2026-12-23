@@ -168,6 +168,41 @@ pub(crate) fn is_mutating(method: &Method) -> bool {
     )
 }
 
+pub(crate) fn query_token_matches(uri: &axum::http::Uri, expected: &str) -> bool {
+    let Some(query) = uri.query() else {
+        return false;
+    };
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" && constant_time_eq(v.trim().as_bytes(), expected.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Read endpoints exposing personal transcripts, local paths, vault metadata,
+/// or the ephemeral LAN room token always require the per-install daemon token.
+fn is_sensitive_read_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/qr"
+            | "/api/sessions"
+            | "/api/search"
+            | "/api/live/export"
+            | "/api/vault/providers"
+            | "/api/diagnostics/logs"
+            | "/api/media/file"
+            | "/api/pipeline/config"
+            | "/api/models/found"
+    ) || path.starts_with("/api/sessions/")
+}
+
+fn is_companion_live_path(path: &str) -> bool {
+    matches!(path, "/api/state" | "/api/events" | "/api/room/translate")
+}
+
 /// Router-wide guard; see the threat-model comment above.
 pub(crate) async fn daemon_guard(
     State(st): State<Arc<DaemonState>>,
@@ -198,10 +233,11 @@ pub(crate) async fn daemon_guard(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "ok": false, "error": "cross-site request blocked" })),
-            )
+        )
             .into_response();
     }
-    if is_mutating(req.method()) && !request_has_valid_token(headers, &st.auth_token) {
+    let has_daemon_token = request_has_valid_token(headers, &st.auth_token);
+    if is_mutating(req.method()) && !has_daemon_token {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({
@@ -210,6 +246,31 @@ pub(crate) async fn daemon_guard(
             })),
         )
             .into_response();
+    }
+    let path = req.uri().path();
+    if is_sensitive_read_path(path) && !has_daemon_token {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "daemon token required for sensitive read endpoint"
+            })),
+        )
+            .into_response();
+    }
+    if st.allow_lan && !matches!(path, "/" | "/api/health") && !has_daemon_token {
+        let allowed_companion =
+            is_companion_live_path(path) && query_token_matches(req.uri(), &st.room_token);
+        if !allowed_companion {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "ok": false,
+                    "error": "valid daemon or QR room token required in LAN mode"
+                })),
+            )
+                .into_response();
+        }
     }
     next.run(req).await
 }
