@@ -7,6 +7,7 @@
 //! - Real read-only MCP (Model Context Protocol) JSON-RPC stdio server
 
 pub mod pipeline;
+pub mod worker_supervisor;
 
 use axum::{
     extract::{Path as AxumPath, Query, State},
@@ -26,12 +27,15 @@ use engine_local_models::{
 use engine_native_win::{
     capture_screen_region_bmp, default_app_rules, get_foreground_window_info, local_lan_ip,
     paste_text_at_cursor, probe_local_hardware, run_windows_native_ocr, AppAwareRule,
-    OcrFrameGate, ProviderCredential, SecureVault,
+    GlobalHotkeyHandle, OcrFrameGate, ProviderCredential, SecureVault,
 };
 use engine_storage::{render_markdown, render_srt, SeaVoiceStore};
 use futures_util::stream::Stream;
 use parking_lot::Mutex;
 use pipeline::{process_captured_segment, PipelineConfig};
+use worker_supervisor::{
+    build_colab_bootstrap, probe_worker_health, LocalWorkerManager, WorkerRuntimeConfig,
+};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
@@ -84,6 +88,10 @@ pub struct DaemonState {
     pub recent: Mutex<Vec<LiveSubtitleLine>>,
     pub app_rules: Mutex<Vec<AppAwareRule>>,
     pub capture: Mutex<LiveCaptureHandles>,
+    pub worker_mgr: Mutex<LocalWorkerManager>,
+    pub worker_cfg: Mutex<WorkerRuntimeConfig>,
+    pub dictate_hotkey: Mutex<Option<GlobalHotkeyHandle>>,
+    pub dictate_active: Arc<AtomicBool>,
     pub allow_lan: bool,
     pub port: Mutex<u16>,
 }
@@ -131,6 +139,10 @@ impl DaemonState {
                 mic: None,
                 active_session_id: None,
             }),
+            worker_mgr: Mutex::new(LocalWorkerManager::default()),
+            worker_cfg: Mutex::new(WorkerRuntimeConfig::default()),
+            dictate_hotkey: Mutex::new(None),
+            dictate_active: Arc::new(AtomicBool::new(false)),
             allow_lan,
             port: Mutex::new(8787),
         });
@@ -1148,6 +1160,281 @@ async fn api_models_installed(
     Json(manifest).into_response()
 }
 
+// ── Local & Cloud GPU Worker Supervisor + Global Hotkey Dictation ──
+
+async fn api_worker_status(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let (local_running, local_pid, local_port, python_path) = {
+        let mut mgr = st.worker_mgr.lock();
+        let running = mgr.is_running();
+        (
+            running,
+            mgr.pid(),
+            mgr.port(),
+            mgr.python_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+        )
+    };
+    let cfg = st.worker_cfg.lock().clone();
+    let health = probe_worker_health(&st.http, &cfg.endpoint_url, &cfg.auth_token).await;
+    Json(json!({
+        "ok": true,
+        "local_running": local_running,
+        "local_pid": local_pid,
+        "local_port": local_port,
+        "python_path": python_path,
+        "backend": cfg.backend,
+        "endpoint_url": cfg.endpoint_url,
+        "budget_cap_usd": cfg.budget_cap_usd,
+        "idle_shutdown_min": cfg.idle_shutdown_min,
+        "reachable": health.is_some(),
+        "health": health,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct WorkerStartReq {
+    port: Option<u16>,
+}
+
+async fn api_worker_start(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    body: Option<Json<WorkerStartReq>>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let preferred_port = body.and_then(|b| b.0.port);
+    let started = {
+        let mut mgr = st.worker_mgr.lock();
+        mgr.start(preferred_port)
+    };
+    let (port, token, python) = match started {
+        Ok(res) => res,
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e })))
+                .into_response()
+        }
+    };
+    let url = format!("http://127.0.0.1:{port}");
+    {
+        let mut cfg = st.worker_cfg.lock();
+        cfg.backend = "local".into();
+        cfg.endpoint_url = url.clone();
+        cfg.auth_token = token.clone();
+    }
+    {
+        st.pipeline_cfg.lock().worker_url = url.clone();
+    }
+
+    // Poll /health for up to 6 seconds until the supervised Python CUDA worker is ready
+    let mut health = None;
+    for _ in 0..30 {
+        if let Some(h) = probe_worker_health(&st.http, &url, &token).await {
+            health = Some(h);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    Json(json!({
+        "ok": health.is_some(),
+        "endpoint_url": url,
+        "port": port,
+        "python_path": python.to_string_lossy(),
+        "health": health,
+    }))
+    .into_response()
+}
+
+async fn api_worker_stop(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let cfg = st.worker_cfg.lock().clone();
+    let stopped_local = st.worker_mgr.lock().stop();
+    if !stopped_local && cfg.backend != "local" && !cfg.endpoint_url.is_empty() {
+        let mut req = st
+            .http
+            .post(format!("{}/shutdown", cfg.endpoint_url.trim_end_matches('/')))
+            .timeout(Duration::from_secs(3));
+        if !cfg.auth_token.is_empty() {
+            req = req.bearer_auth(&cfg.auth_token);
+        }
+        let _ = req.send().await;
+    }
+    Json(json!({ "ok": true, "stopped_local": stopped_local })).into_response()
+}
+
+#[derive(Deserialize)]
+struct WorkerConnectReq {
+    backend: String,
+    endpoint_url: String,
+    auth_token: Option<String>,
+    budget_cap_usd: Option<f32>,
+    idle_shutdown_min: Option<u32>,
+}
+
+async fn api_worker_connect(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<WorkerConnectReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let url = req.endpoint_url.trim().trim_end_matches('/').to_string();
+    let token = req.auth_token.unwrap_or_default();
+    {
+        let mut cfg = st.worker_cfg.lock();
+        cfg.backend = req.backend.clone();
+        if !url.is_empty() {
+            cfg.endpoint_url = url.clone();
+        }
+        cfg.auth_token = token.clone();
+        if let Some(cap) = req.budget_cap_usd {
+            cfg.budget_cap_usd = cap;
+        }
+        if let Some(idle) = req.idle_shutdown_min {
+            cfg.idle_shutdown_min = idle;
+        }
+    }
+    if !url.is_empty() {
+        st.pipeline_cfg.lock().worker_url = url.clone();
+    }
+    let health = if url.is_empty() {
+        None
+    } else {
+        probe_worker_health(&st.http, &url, &token).await
+    };
+    Json(json!({
+        "ok": true,
+        "reachable": health.is_some(),
+        "endpoint_url": url,
+        "health": health,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct ColabQuery {
+    idle_min: Option<u32>,
+}
+
+async fn api_worker_colab_bootstrap(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(q): Query<ColabQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let idle = q.idle_min.unwrap_or_else(|| st.worker_cfg.lock().idle_shutdown_min);
+    Json(build_colab_bootstrap(idle)).into_response()
+}
+
+async fn api_dictate_status(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let armed = st.dictate_hotkey.lock().is_some();
+    let active = st.dictate_active.load(Ordering::Relaxed);
+    let paste_on_you = st.pipeline_cfg.lock().dictate_paste_on_you;
+    Json(json!({
+        "ok": true,
+        "hotkey_armed": armed,
+        "shortcut": "Ctrl + Alt + Space",
+        "dictating": active,
+        "paste_on_you": paste_on_you,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct HotkeyToggleReq {
+    enable: Option<bool>,
+}
+
+async fn api_dictate_hotkey_toggle(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    body: Option<Json<HotkeyToggleReq>>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let want_enable = match body.and_then(|b| b.0.enable) {
+        Some(v) => v,
+        None => st.dictate_hotkey.lock().is_none(),
+    };
+    if !want_enable {
+        if let Some(mut h) = st.dictate_hotkey.lock().take() {
+            h.stop();
+        }
+        st.dictate_active.store(false, Ordering::Relaxed);
+        return Json(json!({ "ok": true, "hotkey_armed": false, "shortcut": "Ctrl + Alt + Space" }))
+            .into_response();
+    }
+    if st.dictate_hotkey.lock().is_some() {
+        return Json(json!({ "ok": true, "hotkey_armed": true, "shortcut": "Ctrl + Alt + Space" }))
+            .into_response();
+    }
+
+    let state_weak = Arc::downgrade(&st);
+    let cb = Arc::new(move || {
+        let Some(state) = state_weak.upgrade() else {
+            return;
+        };
+        let was_active = state.dictate_active.fetch_xor(true, Ordering::SeqCst);
+        let now_active = !was_active;
+        state.pipeline_cfg.lock().dictate_paste_on_you = now_active;
+        let mut cap = state.capture.lock();
+        if now_active {
+            if cap.mic.is_none() {
+                if let Ok(sess) = CaptureSession::start(
+                    None,
+                    SpeakerChannel::You,
+                    0.015,
+                    MaxSpeechMode::Auto,
+                    state.telemetry_tx.clone(),
+                    state.segment_tx.clone(),
+                ) {
+                    cap.mic = Some(sess);
+                }
+            }
+        } else if let Some(mut sess) = cap.mic.take() {
+            sess.stop();
+        }
+    });
+
+    match GlobalHotkeyHandle::register_ctrl_alt_space(cb) {
+        Ok(handle) => {
+            let label = handle.shortcut_label.clone();
+            *st.dictate_hotkey.lock() = Some(handle);
+            Json(json!({ "ok": true, "hotkey_armed": true, "shortcut": label })).into_response()
+        }
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "hotkey_armed": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 #[derive(Deserialize)]
 struct WorkerProxyReq {
     worker_url: Option<String>,
@@ -1165,17 +1452,26 @@ async fn api_worker_proxy(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
+    let cfg = st.worker_cfg.lock().clone();
     let base = req
         .worker_url
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:8890".into());
+        .unwrap_or_else(|| cfg.endpoint_url.clone());
+    let token = req
+        .token
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| (!cfg.auth_token.is_empty()).then_some(cfg.auth_token));
     let url = format!("{}/jobs", base.trim_end_matches('/'));
-    let mut builder = st.http.post(&url).json(&json!({
-        "kind": req.kind,
-        "modelId": req.model_id,
-        "params": req.params,
-    }));
-    if let Some(tok) = req.token.filter(|s| !s.is_empty()) {
+    let mut builder = st
+        .http
+        .post(&url)
+        .timeout(Duration::from_secs(180))
+        .json(&json!({
+            "kind": req.kind,
+            "modelId": req.model_id,
+            "params": req.params,
+        }));
+    if let Some(tok) = token {
         builder = builder.bearer_auth(tok);
     }
     match builder.send().await {
@@ -1230,6 +1526,13 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/models/cancel/{id}", post(api_models_cancel))
         .route("/api/models/progress", get(api_models_progress))
         .route("/api/ocr/region", post(api_ocr_region))
+        .route("/api/dictate/status", get(api_dictate_status))
+        .route("/api/dictate/hotkey/toggle", post(api_dictate_hotkey_toggle))
+        .route("/api/worker/status", get(api_worker_status))
+        .route("/api/worker/start", post(api_worker_start))
+        .route("/api/worker/stop", post(api_worker_stop))
+        .route("/api/worker/connect", post(api_worker_connect))
+        .route("/api/worker/colab-bootstrap", get(api_worker_colab_bootstrap))
         .route("/api/worker/proxy", post(api_worker_proxy))
         .layer(cors)
         .with_state(state)
@@ -1419,6 +1722,7 @@ mod tests {
             &cfg,
             wav,
             Some(&format!("http://{addr}/v1")),
+            None,
         )
         .await
         .unwrap();
@@ -1460,5 +1764,19 @@ mod tests {
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_supervisor_discovers_dir_and_builds_colab_bootstrap() {
+        let bs = worker_supervisor::build_colab_bootstrap(12);
+        assert!(bs["colab_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://colab.research.google.com/create#"));
+        assert!(bs["bootstrap_script"]
+            .as_str()
+            .unwrap()
+            .contains("SEAVOICE_WORKER_TOKEN"));
+        assert_eq!(bs["idle_minutes"].as_u64(), Some(12));
     }
 }

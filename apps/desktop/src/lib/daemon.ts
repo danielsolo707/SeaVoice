@@ -108,6 +108,47 @@ export interface OcrRegionResult {
   error?: string
 }
 
+export interface WorkerHealth {
+  ok: boolean
+  gpu_name: string
+  vram_total_mb: number
+  vram_free_mb: number
+  backend: string
+  asr_backends?: string[]
+  loaded_models?: string[]
+  ffmpeg?: boolean
+  ffprobe?: boolean
+}
+
+export interface WorkerStatus {
+  ok: boolean
+  local_running: boolean
+  local_pid?: number | null
+  local_port?: number | null
+  python_path?: string | null
+  backend: string
+  endpoint_url: string
+  budget_cap_usd: number
+  idle_shutdown_min: number
+  reachable: boolean
+  health?: WorkerHealth | null
+}
+
+export interface ColabBootstrap {
+  token: string
+  idle_minutes: number
+  colab_url: string
+  bootstrap_script: string
+}
+
+export interface DictateStatus {
+  ok: boolean
+  hotkey_armed: boolean
+  shortcut: string
+  dictating: boolean
+  paste_on_you: boolean
+}
+
 async function getJson<T>(path: string): Promise<T | null> {
   try {
     const r = await fetch(`${DAEMON_BASE}${path}`)
@@ -197,6 +238,31 @@ export const daemon = {
     translate?: boolean
     force?: boolean
   }) => postJson<OcrRegionResult>("/api/ocr/region", req),
+  workerStatus: () => getJson<WorkerStatus>("/api/worker/status"),
+  workerStart: (port?: number) =>
+    postJson<{ ok: boolean; endpoint_url?: string; port?: number; health?: WorkerHealth | null; error?: string }>(
+      "/api/worker/start",
+      port ? { port } : {},
+    ),
+  workerStop: () => postJson<{ ok: boolean; stopped_local?: boolean }>("/api/worker/stop", {}),
+  workerConnect: (req: {
+    backend: string
+    endpoint_url: string
+    auth_token?: string
+    budget_cap_usd?: number
+    idle_shutdown_min?: number
+  }) =>
+    postJson<{ ok: boolean; reachable?: boolean; endpoint_url?: string; health?: WorkerHealth | null; error?: string }>(
+      "/api/worker/connect",
+      req,
+    ),
+  workerColabBootstrap: (idleMin = 10) => getJson<ColabBootstrap>(`/api/worker/colab-bootstrap?idle_min=${idleMin}`),
+  dictateStatus: () => getJson<DictateStatus>("/api/dictate/status"),
+  dictateHotkeyToggle: (enable?: boolean) =>
+    postJson<{ ok: boolean; hotkey_armed?: boolean; shortcut?: string; error?: string }>(
+      "/api/dictate/hotkey/toggle",
+      enable === undefined ? {} : { enable },
+    ),
   workerJob: (req: { worker_url?: string; token?: string; kind: string; model_id: string; params: Record<string, unknown> }) =>
     postJson<{ job_id?: string; outputs?: Record<string, unknown>; error?: string }>("/api/worker/proxy", req),
 }

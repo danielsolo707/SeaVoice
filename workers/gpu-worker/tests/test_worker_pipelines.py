@@ -121,5 +121,141 @@ def test_compute_worker_http_health_auth_and_jobs():
         with urlopen(job_req, timeout=3) as resp:
             job_data = json.loads(resp.read().decode("utf-8"))
         assert job_data["outputs"]["plan"]["route"]["route"] == "cloud-gpu"
+
+        st_req = Request(f"{base}/status", headers={"Authorization": "Bearer secret-tok"})
+        with urlopen(st_req, timeout=3) as resp:
+            st = json.loads(resp.read().decode("utf-8"))
+        assert st["ok"] is True
+        assert st["jobs_completed"] >= 1
+    finally:
+        srv.stop()
+
+
+def test_real_ffmpeg_dubbing_and_lipsync_remux_end_to_end(tmp_path: Path):
+    import shutil
+    import subprocess
+    from seavoice_worker.colab_bootstrap import build_colab_bootstrap_snippet
+
+    ffmpeg = shutil.which("ffmpeg")
+    assert ffmpeg is not None, "ffmpeg must be installed on PATH"
+
+    # Generate a real 3-second 30fps test video with sine audio via FFmpeg
+    src_mp4 = tmp_path / "sample_30fps.mp4"
+    r = subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-f", "lavfi", "-i", "color=c=0x268989:s=320x240:r=30:d=3",
+            "-f", "lavfi", "-i", "sine=frequency=330:duration=3",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(src_mp4),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert r.returncode == 0 and src_mp4.is_file()
+
+    srv = ComputeWorkerServer(auth_token="e2e-tok", host="127.0.0.1", port=0)
+    base = srv.start()
+    try:
+        def post_job(kind: str, params: dict) -> dict:
+            req = Request(
+                f"{base}/jobs",
+                data=json.dumps({"kind": kind, "modelId": "omnivoice-gguf", "params": params}).encode("utf-8"),
+                headers={"Authorization": "Bearer e2e-tok", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        # 1. Real ffprobe
+        probe_out = post_job("probe", {"source_video": str(src_mp4)})["outputs"]
+        assert probe_out["ok"] is True
+        assert probe_out["width"] == 320
+        assert probe_out["audio_stream_count"] == 1
+
+        # 2. Real FFmpeg dubbing execution (Clean Vocal WAV + Ambience + Multi-Track MP4)
+        proj = tmp_path / "proj"
+        dub_out = post_job(
+            "dub_execute",
+            {
+                "project_dir": str(proj),
+                "source_video": str(src_mp4),
+                "keep_music_and_ambience": True,
+                "target_lang": "fa",
+                "allow_system_tts": False,
+                "cues": [
+                    {
+                        "index": 1,
+                        "start_sec": 0.2,
+                        "end_sec": 1.4,
+                        "speaker_id": "Speaker A",
+                        "original_text": "Hello",
+                        "translated_text": "سلام دنیا",
+                    },
+                    {
+                        "index": 2,
+                        "start_sec": 1.6,
+                        "end_sec": 2.7,
+                        "speaker_id": "Speaker B",
+                        "original_text": "Ready",
+                        "translated_text": "آماده است",
+                    },
+                ],
+            },
+        )["outputs"]
+        assert dub_out["ok"] is True
+        assert Path(dub_out["clean_vocal_wav"]).is_file()
+        assert Path(dub_out["ambience_wav"]).is_file()
+        assert Path(dub_out["output_mp4"]).is_file()
+        assert dub_out["output_mp4_bytes"] > 1000
+
+        # 3. Real single-cue incremental re-take
+        take_out = post_job(
+            "tts_take",
+            {
+                "project_dir": str(proj),
+                "allow_system_tts": False,
+                "cue": {
+                    "index": 1,
+                    "start_sec": 0.2,
+                    "end_sec": 1.4,
+                    "speaker_id": "Speaker A",
+                    "original_text": "Hello",
+                    "translated_text": "سلام جدید",
+                },
+            },
+        )["outputs"]
+        assert take_out["ok"] is True
+        assert Path(take_out["take_path"]).is_file()
+
+        # 4. Real Stage-3 Lip-Sync 25fps normalize + clean vocal + ambience remux
+        ls_mp4 = proj / "output" / "final_lipsync.mp4"
+        ls_out = post_job(
+            "lipsync_execute",
+            {
+                "project_dir": str(proj),
+                "source_video": str(src_mp4),
+                "clean_vocal_wav": dub_out["clean_vocal_wav"],
+                "ambience_wav": dub_out["ambience_wav"],
+                "output_video": str(ls_mp4),
+                "engine": "musetalk-1.5-realtime",
+                "target_fps": 25,
+                "target_lang": "fa",
+                "shots": [
+                    {"shot_id": 1, "start_sec": 0.0, "end_sec": 3.0, "speaker_id": "Speaker A", "frontal_face_score": 0.95}
+                ],
+            },
+        )["outputs"]
+        assert ls_out["ok"] is True
+        assert ls_out["executed_remux"] is True
+        assert ls_mp4.is_file()
+        # Verify normalized output video really has 25fps
+        norm_probe = post_job("probe", {"source_video": ls_out["normalized_video"]})["outputs"]
+        assert abs(norm_probe["fps"] - 25.0) < 0.2
+
+        snippet = build_colab_bootstrap_snippet("tok-123", idle_minutes=12)
+        assert "SEAVOICE_WORKER_TOKEN" in snippet and "cloudflared" in snippet
     finally:
         srv.stop()

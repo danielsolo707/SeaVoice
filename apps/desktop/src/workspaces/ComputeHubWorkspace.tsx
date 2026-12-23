@@ -4,7 +4,14 @@ import { PROVIDER_REGISTRY } from "@seavoice/ai"
 import { fetchModelsDevCatalog, LOCAL_MODEL_CATALOG, recommendModelsForHardware } from "@seavoice/catalog"
 import { buildColabOneClickUrl } from "@seavoice/cloud-bridge"
 import type { CloudGpuBackend, ComputeTier, ModelCategory } from "@seavoice/protocol"
-import { DAEMON_BASE, daemon, type DownloadProgress, type HardwareInfo } from "../lib/daemon.js"
+import {
+  DAEMON_BASE,
+  daemon,
+  type ColabBootstrap,
+  type DownloadProgress,
+  type HardwareInfo,
+  type WorkerStatus,
+} from "../lib/daemon.js"
 
 interface Props {
   t: (k: string) => string
@@ -37,16 +44,39 @@ export function ComputeHubWorkspace(props: Props) {
   const [gpuBackend, setGpuBackend] = createSignal<CloudGpuBackend>("colab-bridge")
   const [gpuConnected, setGpuConnected] = createSignal(false)
   const [gpuEndpoint, setGpuEndpoint] = createSignal("")
+  const [gpuToken, setGpuToken] = createSignal("")
   const [budgetCap, setBudgetCap] = createSignal(5.0)
   const [idleMin, setIdleMin] = createSignal(10)
+  const [workerStat, setWorkerStat] = createSignal<WorkerStatus | null>(null)
+  const [workerBusy, setWorkerBusy] = createSignal(false)
+  const [colabInfo, setColabInfo] = createSignal<ColabBootstrap | null>(null)
+
+  const refreshWorker = async () => {
+    const st = await daemon.workerStatus()
+    if (st) {
+      setWorkerStat(st)
+      if (st.backend !== "local" && st.reachable) {
+        setGpuConnected(true)
+        setGpuEndpoint(st.endpoint_url)
+      }
+    }
+  }
 
   onMount(async () => {
-    const [hwInfo, vaultRes, catRes] = await Promise.all([
+    const [hwInfo, vaultRes, catRes, wStat] = await Promise.all([
       daemon.hardware(),
       daemon.vaultList(),
       daemon.modelsCatalog(),
+      daemon.workerStatus(),
     ])
     if (hwInfo) setHw(hwInfo)
+    if (wStat) {
+      setWorkerStat(wStat)
+      if (wStat.backend !== "local" && wStat.reachable) {
+        setGpuConnected(true)
+        setGpuEndpoint(wStat.endpoint_url)
+      }
+    }
     if (vaultRes?.connected) {
       const map: Record<string, boolean> = {}
       for (const id of vaultRes.connected) map[id] = true
@@ -186,9 +216,46 @@ export function ComputeHubWorkspace(props: Props) {
               <h3 class="sv-panel__title">Tier 1 · 100% Local Model Hub (6 Categories)</h3>
               <p class="sv-muted">{props.t("hub_local_desc")}</p>
             </div>
-            <span class={`${glassClass("teal", { still: true })} sv-badge`}>
-              {hw().gpu_name} · {(hw().vram_total_mb / 1024).toFixed(1)} GB VRAM · Quant: {hw().recommended_quant}
-            </span>
+            <div class="sv-row">
+              <span class={`${glassClass("teal", { still: true })} sv-badge`}>
+                {hw().gpu_name} · {(hw().vram_total_mb / 1024).toFixed(1)} GB VRAM · Quant: {hw().recommended_quant}
+              </span>
+              <span class={`${glassClass(workerStat()?.reachable ? "green" : "gray", { still: true })} sv-badge`}>
+                {workerStat()?.reachable
+                  ? `CUDA Worker Live · ${workerStat()?.health?.gpu_name ?? "GPU"} (${workerStat()?.health?.asr_backends?.join(", ") || "ready"})`
+                  : "Local GPU Worker: Stopped"}
+              </span>
+              <button
+                type="button"
+                disabled={workerBusy()}
+                class={`${glassClass(workerStat()?.local_running ? "coral" : "mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={async () => {
+                  setWorkerBusy(true)
+                  try {
+                    if (workerStat()?.local_running) {
+                      await daemon.workerStop()
+                      props.onToast("Local CUDA GPU Worker stopped cleanly (Win32 Job-Object)")
+                    } else {
+                      const r = await daemon.workerStart()
+                      props.onToast(
+                        r.ok && r.data?.ok
+                          ? `Local CUDA Worker started on ${r.data.endpoint_url} (${r.data.health?.gpu_name ?? "ready"})`
+                          : (r.data?.error ?? "Failed to start local GPU worker"),
+                      )
+                    }
+                    await refreshWorker()
+                  } finally {
+                    setWorkerBusy(false)
+                  }
+                }}
+              >
+                {workerBusy()
+                  ? "Working..."
+                  : workerStat()?.local_running
+                    ? "Stop Local GPU Worker"
+                    : "Start Local GPU Worker"}
+              </button>
+            </div>
           </div>
 
           <div class="sv-row">
@@ -473,18 +540,31 @@ export function ComputeHubWorkspace(props: Props) {
           </div>
 
           <div class="sv-row">
-            <Show when={gpuBackend() !== "colab-bridge"}>
-              <div class="sv-field">
-                <label for="gpu-url">Worker Endpoint / API URL</label>
-                <input
-                  id="gpu-url"
-                  class="sv-input sv-mono"
-                  placeholder="http://127.0.0.1:8890 or https://seavoice-worker.modal.run"
-                  value={gpuEndpoint()}
-                  onInput={(e) => setGpuEndpoint(e.currentTarget.value)}
-                />
-              </div>
-            </Show>
+            <div class="sv-field">
+              <label for="gpu-url">Worker Endpoint / Tunnel URL</label>
+              <input
+                id="gpu-url"
+                class="sv-input sv-mono"
+                placeholder={
+                  gpuBackend() === "colab-bridge"
+                    ? "Paste cloudflared https://*.trycloudflare.com URL from Colab..."
+                    : "http://127.0.0.1:8890 or https://seavoice-worker.modal.run"
+                }
+                value={gpuEndpoint()}
+                onInput={(e) => setGpuEndpoint(e.currentTarget.value)}
+              />
+            </div>
+            <div class="sv-field">
+              <label for="gpu-tok">Worker Bearer Token</label>
+              <input
+                id="gpu-tok"
+                type="password"
+                class="sv-input sv-mono"
+                placeholder="sv-colab-..."
+                value={gpuToken()}
+                onInput={(e) => setGpuToken(e.currentTarget.value)}
+              />
+            </div>
             <div class="sv-field">
               <label for="gpu-cap">Session Budget Cap (${budgetCap().toFixed(2)})</label>
               <input
@@ -515,24 +595,78 @@ export function ComputeHubWorkspace(props: Props) {
             <button
               type="button"
               class={`${glassClass(gpuConnected() ? "coral" : "mint", { button: true, ripple: true })} g-btn`}
-              onClick={() => {
+              onClick={async () => {
                 if (gpuConnected()) {
+                  await daemon.workerStop()
                   setGpuConnected(false)
+                  await refreshWorker()
                   props.onToast("Cloud GPU worker cleanly terminated")
                 } else {
-                  setGpuConnected(true)
-                  if (gpuBackend() === "colab-bridge") {
-                    const url = buildColabOneClickUrl(18790, "session-handshake")
-                    props.onToast(`Colab 1-click bridge ready (${url.slice(0, 48)}...)`)
+                  if (gpuBackend() === "colab-bridge" && !gpuEndpoint().trim()) {
+                    const bs = await daemon.workerColabBootstrap(idleMin())
+                    if (bs) {
+                      setColabInfo(bs)
+                      setGpuToken(bs.token)
+                      props.onToast("Colab 1-Click bootstrap ready! Copy cell or open Colab, then paste tunnel URL.")
+                    } else {
+                      const url = buildColabOneClickUrl(18790, "session-handshake")
+                      props.onToast(`Colab 1-click bridge ready (${url.slice(0, 48)}...)`)
+                    }
+                    return
+                  }
+                  const res = await daemon.workerConnect({
+                    backend: gpuBackend(),
+                    endpoint_url: gpuEndpoint().trim(),
+                    auth_token: gpuToken().trim() || undefined,
+                    budget_cap_usd: budgetCap(),
+                    idle_shutdown_min: idleMin(),
+                  })
+                  if (res.ok && res.data?.reachable) {
+                    setGpuConnected(true)
+                    await refreshWorker()
+                    props.onToast(
+                      `Connected to ${gpuBackend()} · ${res.data.health?.gpu_name ?? "Remote GPU"} (${res.data.health?.vram_total_mb ?? 0} MB)`,
+                    )
+                  } else if (res.ok) {
+                    props.onToast("Endpoint saved, but /health not reachable yet — start remote worker and click Connect again")
                   } else {
-                    props.onToast(`Connected to ${gpuBackend()} Cloud GPU worker`)
+                    props.onToast(res.data?.error ?? "Start SeaVoice daemon to connect Tier 3 Cloud GPU")
                   }
                 }
               }}
             >
-              {gpuConnected() ? props.t("disconnect_gpu") : props.t("connect_gpu")}
+              {gpuConnected()
+                ? props.t("disconnect_gpu")
+                : gpuBackend() === "colab-bridge" && !gpuEndpoint().trim()
+                  ? "Generate 1-Click Colab Bootstrap"
+                  : props.t("connect_gpu")}
             </button>
+            <Show when={colabInfo()}>
+              {(info) => (
+                <button
+                  type="button"
+                  class={`${glassClass("blue", { button: true, ripple: true })} g-btn`}
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(info().bootstrap_script)
+                    props.onToast("Copied Colab zero-touch bootstrap cell to clipboard!")
+                  }}
+                >
+                  Copy Colab Cell
+                </button>
+              )}
+            </Show>
           </div>
+
+          <Show when={colabInfo()}>
+            {(info) => (
+              <pre
+                class={`${glassClass("gray", { still: true })} sv-item-card sv-mono sv-selectable`}
+                style={{ "max-height": "160px", overflow: "auto", margin: 0 }}
+              >
+                {info().bootstrap_script}
+              </pre>
+            )}
+          </Show>
         </section>
       </Show>
     </div>

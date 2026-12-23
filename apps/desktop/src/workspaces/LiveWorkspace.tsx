@@ -4,6 +4,7 @@ import type { ComputeTier } from "@seavoice/protocol"
 import {
   DAEMON_BASE,
   daemon,
+  setTauriOverlayClickthrough,
   toggleTauriOverlay,
   type AudioDevice,
   type AudioTelemetry,
@@ -20,6 +21,7 @@ interface Props {
 export function LiveWorkspace(props: Props) {
   const [listening, setListening] = createSignal(false)
   const [daemonOnline, setDaemonOnline] = createSignal(false)
+  const [clickThrough, setClickThrough] = createSignal(false)
   const [liveDubbing, setLiveDubbing] = createSignal(false)
   const [layoutMode, setLayoutMode] = createSignal<"wrap" | "ellipsis" | "shrink" | "rollup">("rollup")
   const [vadMode, setVadMode] = createSignal<"auto" | "fixed">("auto")
@@ -211,6 +213,19 @@ export function LiveWorkspace(props: Props) {
               }}
             >
               {props.t("btn_open_overlay")}
+            </button>
+            <button
+              type="button"
+              class={`${glassClass(clickThrough() ? "blue" : "gray", { button: true, ripple: true })} g-btn g-btn--sm`}
+              aria-pressed={clickThrough()}
+              onClick={async () => {
+                const next = !clickThrough()
+                setClickThrough(next)
+                await setTauriOverlayClickthrough(next)
+                props.onToast(`Overlay Click-Through: ${next ? "ON (WS_EX_TRANSPARENT)" : "OFF"}`)
+              }}
+            >
+              Click-Through: {clickThrough() ? "ON" : "OFF"}
             </button>
           </div>
         </div>

@@ -421,12 +421,29 @@ pub struct ManagedProcess {
 
 impl ManagedProcess {
     pub fn spawn(name: impl Into<String>, exe: &Path, args: &[String], port: u16) -> Result<Self, ModelError> {
-        let child = Command::new(exe)
-            .args(args)
+        Self::spawn_with_env(name, exe, args, &[], None, port)
+    }
+
+    pub fn spawn_with_env(
+        name: impl Into<String>,
+        exe: &Path,
+        args: &[String],
+        envs: &[(String, String)],
+        cwd: Option<&Path>,
+        port: u16,
+    ) -> Result<Self, ModelError> {
+        let mut cmd = Command::new(exe);
+        cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
+            .stderr(Stdio::null());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        let child = cmd.spawn()?;
         #[cfg(windows)]
         assign_kill_on_close_job(child.id());
         Ok(Self {
@@ -434,6 +451,10 @@ impl ManagedProcess {
             port,
             child: Some(child),
         })
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
     }
 
     pub fn is_running(&mut self) -> bool {

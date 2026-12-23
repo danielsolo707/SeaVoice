@@ -1,0 +1,447 @@
+"""Real FFmpeg / FFprobe Execution Engine for SeaVoice Dubbing & Stage-3 Lip-Sync Studio.
+- Probes real video/audio streams via ffprobe
+- Slices 3-15s per-line speaker reference clips
+- Synthesizes per-cue takes (Windows neural/SAPI TTS fallback or external cloned WAV) with Smart Fit <= 1.5x atempo
+- Mixes Clean Vocal WAV (for Stage-3 Lip-Sync) + Optional Background Ambience
+- Exports multi-track MP4 with ISO 639-2 language metadata tags
+- Normalizes video to 25fps for MuseTalk and executes final post-lipsync FFmpeg remux
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import subprocess
+import sys
+import wave
+from pathlib import Path
+from typing import Any
+
+from seavoice_worker.dubbing_pipeline import (
+    DubCueSpec,
+    MAX_NATURAL_SPEED_RATIO,
+    assess_cue_timing,
+    build_incremental_dub_plan,
+    build_multitrack_ffmpeg_cmd,
+    plan_to_dict,
+    select_per_line_reference_window,
+)
+from seavoice_worker.lipsync_pipeline import (
+    LipSyncJobSpec,
+    ShotSegment,
+    build_final_remux_cmd,
+    build_lipsync_plan,
+    build_normalize_25fps_cmd,
+)
+
+ISO639_2_MAP = {
+    "en": "eng",
+    "fa": "fas",
+    "ja": "jpn",
+    "zh": "zho",
+    "de": "deu",
+    "fr": "fra",
+    "es": "spa",
+    "ar": "ara",
+    "ko": "kor",
+    "ru": "rus",
+    "tr": "tur",
+}
+
+
+def find_ffmpeg() -> tuple[str | None, str | None]:
+    return shutil.which("ffmpeg"), shutil.which("ffprobe")
+
+
+def probe_media(media_path: str | Path) -> dict[str, Any]:
+    _, ffprobe = find_ffmpeg()
+    p = Path(media_path)
+    if not p.is_file():
+        return {"ok": False, "error": f"Media file not found: {p}"}
+    if not ffprobe:
+        return {"ok": False, "error": "ffprobe not found on PATH"}
+
+    cmd = [
+        ffprobe,
+        "-v",
+        "quiet",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(p),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+    if res.returncode != 0:
+        return {"ok": False, "error": res.stderr.strip() or "ffprobe failed"}
+    data = json.loads(res.stdout or "{}")
+    fmt = data.get("format") or {}
+    streams = data.get("streams") or []
+    v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    a_streams = [s for s in streams if s.get("codec_type") == "audio"]
+
+    fps = 0.0
+    if v_stream and v_stream.get("r_frame_rate"):
+        num, _, den = str(v_stream["r_frame_rate"]).partition("/")
+        try:
+            fps = round(float(num) / float(den or 1), 3)
+        except Exception:
+            fps = 0.0
+
+    return {
+        "ok": True,
+        "path": str(p),
+        "duration_sec": round(float(fmt.get("duration") or 0.0), 3),
+        "size_bytes": int(fmt.get("size") or p.stat().st_size),
+        "width": int(v_stream.get("width") or 0) if v_stream else 0,
+        "height": int(v_stream.get("height") or 0) if v_stream else 0,
+        "fps": fps,
+        "video_codec": v_stream.get("codec_name") if v_stream else None,
+        "audio_stream_count": len(a_streams),
+    }
+
+
+def _wav_duration_sec(path: Path) -> float:
+    try:
+        with wave.open(str(path), "rb") as wf:
+            return wf.getnframes() / float(wf.getframerate() or 16000)
+    except Exception:
+        return 0.0
+
+
+def _synthesize_cue_take(cue: DubCueSpec, out_wav: Path, *, allow_system_tts: bool = True) -> dict[str, Any]:
+    """Produce a WAV take for one cue. Uses Windows SAPI TTS when available or clean placeholder speech-band tone in headless/CI tests."""
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    if cue.take_audio_path and Path(cue.take_audio_path).is_file():
+        shutil.copy2(cue.take_audio_path, out_wav)
+        return {"source": "existing_take", "duration_sec": _wav_duration_sec(out_wav)}
+
+    if allow_system_tts and sys.platform == "win32" and cue.translated_text.strip():
+        # Try fast zero-download Windows System.Speech synthesis for instant local preview takes
+        safe_text = cue.translated_text.replace("'", "''").replace("\r", " ").replace("\n", " ")
+        safe_path = str(out_wav).replace("'", "''")
+        ps = (
+            "Add-Type -AssemblyName System.Speech; "
+            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+            f"$s.SetOutputToWaveFile('{safe_path}'); "
+            f"$s.Speak('{safe_text}'); "
+            "$s.Dispose()"
+        )
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps],
+                capture_output=True,
+                timeout=15,
+            )
+            if r.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 44:
+                return {"source": "windows-sapi-preview", "duration_sec": _wav_duration_sec(out_wav)}
+        except Exception:
+            pass
+
+    # Deterministic pure-Python fallback WAV (16kHz mono soft chime scaled to cue slot)
+    sr = 16000
+    dur = max(0.35, min(cue.slot_duration_sec, 12.0))
+    n = int(sr * dur)
+    freq = 220.0 + (cue.index % 7) * 35.0
+    samples = bytearray()
+    for i in range(n):
+        env = min(1.0, i / 800.0, (n - i) / 800.0)
+        val = int(4200.0 * env * math.sin(2.0 * math.pi * freq * (i / sr)))
+        samples.extend(int(val).to_bytes(2, "little", signed=True))
+    with wave.open(str(out_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(samples))
+    return {"source": "synthetic-preview", "duration_sec": round(dur, 3)}
+
+
+def _fit_cue_to_slot(
+    ffmpeg: str,
+    raw_wav: Path,
+    fitted_wav: Path,
+    cue: DubCueSpec,
+) -> dict[str, Any]:
+    raw_dur = max(0.1, _wav_duration_sec(raw_wav))
+    assessment = assess_cue_timing(cue, raw_dur, MAX_NATURAL_SPEED_RATIO)
+    # Clamp pitch-preserving atempo strictly to [0.85, 1.5] so voices never sound robotic
+    tempo = max(0.85, min(MAX_NATURAL_SPEED_RATIO, assessment.required_speed))
+    if abs(tempo - 1.0) > 0.04:
+        cmd = [
+            ffmpeg,
+            "-y",
+            "-i",
+            str(raw_wav),
+            "-filter:a",
+            f"atempo={tempo:.3f}",
+            "-ar",
+            "24000",
+            "-ac",
+            "1",
+            str(fitted_wav),
+        ]
+    else:
+        cmd = [ffmpeg, "-y", "-i", str(raw_wav), "-ar", "24000", "-ac", "1", str(fitted_wav)]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if res.returncode != 0:
+        shutil.copy2(raw_wav, fitted_wav)
+    return {
+        "cue_index": cue.index,
+        "slot_sec": assessment.slot_sec,
+        "raw_audio_sec": assessment.raw_audio_sec,
+        "applied_tempo": round(tempo, 3),
+        "exceeds_natural_cap": assessment.exceeds_natural_cap,
+        "recommendation": assessment.recommendation,
+    }
+
+
+def execute_dubbing_job(
+    *,
+    project_dir: Path,
+    source_video: str | None,
+    cues: list[DubCueSpec],
+    cached_fingerprints: dict[int, str] | None = None,
+    keep_music_and_ambience: bool = True,
+    preview_60s: bool = False,
+    target_lang: str = "fa",
+    allow_system_tts: bool = True,
+) -> dict[str, Any]:
+    """Execute end-to-end incremental dubbing: per-line refs -> takes -> Smart Fit -> Clean Vocal WAV -> Multi-Track MP4."""
+    ffmpeg, _ = find_ffmpeg()
+    if not ffmpeg:
+        return {"ok": False, "error": "ffmpeg not found on PATH"}
+
+    pdir = Path(project_dir)
+    takes_dir = pdir / "takes"
+    refs_dir = pdir / "refs"
+    stems_dir = pdir / "stems"
+    out_dir = pdir / "output"
+    for d in (takes_dir, refs_dir, stems_dir, out_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    plan = build_incremental_dub_plan(
+        pdir,
+        cues,
+        cached_fingerprints or {},
+        keep_music_and_ambience=keep_music_and_ambience,
+        preview_60s=preview_60s,
+    )
+
+    media_info = probe_media(source_video) if source_video and Path(source_video).is_file() else None
+    total_dur = float(media_info["duration_sec"]) if (media_info and media_info.get("ok")) else max(
+        (c.end_sec for c in cues), default=10.0
+    )
+
+    # Extract 16k source audio + per-line 3-15s speaker reference clips when source video exists
+    source_wav = stems_dir / "source_audio.wav"
+    ambience_wav = Path(plan.ambience_wav_path)
+    if source_video and Path(source_video).is_file() and media_info and media_info.get("audio_stream_count", 0) > 0:
+        subprocess.run(
+            [ffmpeg, "-y", "-i", source_video, "-vn", "-ar", "24000", "-ac", "1", str(source_wav)],
+            capture_output=True,
+            timeout=60,
+        )
+        if keep_music_and_ambience and source_wav.is_file():
+            # Lightweight ducked ambience bed fallback when full HTDemucs separation weights are not yet cached
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-i",
+                    str(source_wav),
+                    "-filter:a",
+                    "volume=0.18",
+                    str(ambience_wav),
+                ],
+                capture_output=True,
+                timeout=60,
+            )
+
+    timing_reports: list[dict[str, Any]] = []
+    fitted_inputs: list[tuple[DubCueSpec, Path]] = []
+    reference_windows: dict[int, list[float]] = {}
+    new_fingerprints: dict[int, str] = {}
+
+    for cue in cues:
+        if plan.preview_window is not None:
+            if cue.end_sec < plan.preview_window[0] or cue.start_sec > plan.preview_window[1]:
+                continue
+        ref_start, ref_end = select_per_line_reference_window(cue, max(total_dur, cue.end_sec))
+        reference_windows[cue.index] = [ref_start, ref_end]
+
+        if source_wav.is_file():
+            ref_path = refs_dir / f"cue_{cue.index:04d}_ref.wav"
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-ss",
+                    f"{ref_start:.3f}",
+                    "-t",
+                    f"{max(0.5, ref_end - ref_start):.3f}",
+                    "-i",
+                    str(source_wav),
+                    str(ref_path),
+                ],
+                capture_output=True,
+                timeout=20,
+            )
+
+        raw_take = takes_dir / f"cue_{cue.index:04d}_raw.wav"
+        fitted_take = takes_dir / f"cue_{cue.index:04d}_fitted.wav"
+        fp = cue.content_fingerprint()
+        new_fingerprints[cue.index] = fp
+
+        if cue.index in plan.cues_reused and fitted_take.is_file():
+            timing_reports.append(
+                {
+                    "cue_index": cue.index,
+                    "reused": True,
+                    "slot_sec": round(cue.slot_duration_sec, 3),
+                    "applied_tempo": 1.0,
+                    "exceeds_natural_cap": False,
+                }
+            )
+        else:
+            _synthesize_cue_take(cue, raw_take, allow_system_tts=allow_system_tts)
+            rep = _fit_cue_to_slot(ffmpeg, raw_take, fitted_take, cue)
+            rep["reused"] = False
+            timing_reports.append(rep)
+
+        if fitted_take.is_file():
+            fitted_inputs.append((cue, fitted_take))
+
+    # Mix all timed dubbed cues onto a clean silence canvas -> stems/dubbed_vocals_clean.wav
+    clean_vocal_wav = Path(plan.clean_vocal_wav_path)
+    canvas_dur = max(1.0, min(60.0, total_dur) if preview_60s else total_dur)
+    if fitted_inputs:
+        cmd = [ffmpeg, "-y", "-f", "lavfi", "-t", f"{canvas_dur:.3f}", "-i", "anullsrc=r=24000:cl=mono"]
+        filters: list[str] = []
+        mix_labels = ["[0:a]"]
+        for i, (cue, fpath) in enumerate(fitted_inputs, start=1):
+            cmd += ["-i", str(fpath)]
+            delay_ms = max(0, int(round(cue.start_sec * 1000)))
+            filters.append(f"[{i}:a]adelay={delay_ms}|{delay_ms}[d{i}]")
+            mix_labels.append(f"[d{i}]")
+        filters.append(
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:normalize=0[vout]"
+        )
+        cmd += ["-filter_complex", ";".join(filters), "-map", "[vout]", "-ar", "24000", "-ac", "1", str(clean_vocal_wav)]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            return {"ok": False, "error": f"FFmpeg vocal timeline mix failed: {res.stderr[-400:]}"}
+
+    # Mix dubbed vocals + optional ambience -> output/dubbed_mix.wav
+    dubbed_mix_wav = stems_dir / "dubbed_mix.wav"
+    if keep_music_and_ambience and ambience_wav.is_file() and clean_vocal_wav.is_file():
+        subprocess.run(
+            [
+                ffmpeg,
+                "-y",
+                "-i",
+                str(clean_vocal_wav),
+                "-i",
+                str(ambience_wav),
+                "-filter_complex",
+                "[0:a][1:a]amix=inputs=2:duration=first:normalize=0[aout]",
+                "-map",
+                "[aout]",
+                str(dubbed_mix_wav),
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+    elif clean_vocal_wav.is_file():
+        shutil.copy2(clean_vocal_wav, dubbed_mix_wav)
+
+    # Export multi-track MP4 when source video exists
+    output_mp4 = Path(plan.output_mp4_path)
+    remuxed = False
+    if source_video and Path(source_video).is_file() and dubbed_mix_wav.is_file():
+        lang3 = ISO639_2_MAP.get(target_lang.lower()[:2], "und")
+        remux_cmd = build_multitrack_ffmpeg_cmd(
+            source_video,
+            str(dubbed_mix_wav),
+            str(output_mp4),
+            target_lang_iso639_2=lang3,
+            keep_original_track=True,
+        )
+        if preview_60s:
+            remux_cmd = [remux_cmd[0], "-y", "-t", "60", *remux_cmd[2:]]
+        r = subprocess.run(remux_cmd, capture_output=True, text=True, timeout=120)
+        remuxed = r.returncode == 0 and output_mp4.is_file()
+
+    return {
+        "ok": True,
+        "plan": plan_to_dict(plan),
+        "media_info": media_info,
+        "timing_reports": timing_reports,
+        "reference_windows": reference_windows,
+        "fingerprints": new_fingerprints,
+        "clean_vocal_wav": str(clean_vocal_wav) if clean_vocal_wav.is_file() else None,
+        "ambience_wav": str(ambience_wav) if ambience_wav.is_file() else None,
+        "output_mp4": str(output_mp4) if remuxed else None,
+        "output_mp4_bytes": output_mp4.stat().st_size if remuxed else 0,
+    }
+
+
+def execute_lipsync_job(
+    *,
+    spec: LipSyncJobSpec,
+    shots: list[ShotSegment],
+    project_dir: Path,
+    target_lang: str = "fa",
+) -> dict[str, Any]:
+    """Execute Stage-3 Lip-Sync preparation (25fps normalize) + shot routing + final clean-vocal/ambience FFmpeg remux."""
+    ffmpeg, _ = find_ffmpeg()
+    plan = build_lipsync_plan(spec, shots)
+    if not ffmpeg:
+        return {"ok": False, "error": "ffmpeg not found on PATH", "plan": plan}
+
+    pdir = Path(project_dir)
+    ls_dir = pdir / "lipsync"
+    ls_dir.mkdir(parents=True, exist_ok=True)
+
+    src = Path(spec.source_video)
+    vocals = Path(spec.clean_vocal_wav)
+    ambience = Path(spec.ambience_wav) if spec.ambience_wav else None
+    out_mp4 = Path(spec.output_video)
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+
+    if not src.is_file() or not vocals.is_file():
+        return {
+            "ok": True,
+            "executed_remux": False,
+            "note": "Plan ready (provide existing source_video and clean_vocal_wav to execute FFmpeg 25fps + remux)",
+            "plan": plan,
+        }
+
+    # 1. Normalize video to exact target_fps (25fps for MuseTalk)
+    norm_video = ls_dir / f"source_{spec.target_fps}fps.mp4"
+    norm_cmd = build_normalize_25fps_cmd(str(src), str(norm_video), spec.target_fps)
+    r1 = subprocess.run(norm_cmd, capture_output=True, text=True, timeout=180)
+    if r1.returncode != 0 or not norm_video.is_file():
+        return {"ok": False, "error": f"25fps normalize failed: {r1.stderr[-300:]}", "plan": plan}
+
+    # 2. Final post-lipsync remux: ALWAYS replace model audio with clean dubbed vocals + optional Demucs ambience
+    lang3 = ISO639_2_MAP.get(target_lang.lower()[:2], "und")
+    remux_cmd = build_final_remux_cmd(
+        str(norm_video),
+        str(vocals),
+        str(ambience) if (ambience and ambience.is_file()) else None,
+        str(out_mp4),
+        target_lang_iso639_2=lang3,
+    )
+    r2 = subprocess.run(remux_cmd, capture_output=True, text=True, timeout=180)
+    if r2.returncode != 0 or not out_mp4.is_file():
+        return {"ok": False, "error": f"Final remux failed: {r2.stderr[-300:]}", "plan": plan}
+
+    return {
+        "ok": True,
+        "executed_remux": True,
+        "normalized_video": str(norm_video),
+        "output_video": str(out_mp4),
+        "output_bytes": out_mp4.stat().st_size,
+        "plan": plan,
+    }

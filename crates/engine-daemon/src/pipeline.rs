@@ -101,23 +101,26 @@ pub async fn transcribe_wav_bytes(
     cfg: &PipelineConfig,
     wav_bytes: Vec<u8>,
     override_base_url: Option<&str>,
+    worker_token: Option<&str>,
 ) -> Result<AsrTranscription, String> {
     if cfg.asr_tier == "local" || cfg.asr_tier == "cloud-gpu" {
         let base = override_base_url
             .unwrap_or(&cfg.worker_url)
             .trim_end_matches('/');
         let b64 = base64::engine::general_purpose::STANDARD.encode(&wav_bytes);
-        let resp = http
-            .post(format!("{base}/jobs"))
-            .json(&json!({
-                "kind": "asr",
-                "modelId": cfg.asr_model,
-                "params": {
-                    "audio_wav_b64": b64,
-                    "language": cfg.asr_language,
-                    "prompt": cfg.vocabulary,
-                }
-            }))
+        let mut req = http.post(format!("{base}/jobs")).json(&json!({
+            "kind": "asr",
+            "modelId": cfg.asr_model,
+            "params": {
+                "audio_wav_b64": b64,
+                "language": cfg.asr_language,
+                "prompt": cfg.vocabulary,
+            }
+        }));
+        if let Some(tok) = worker_token.filter(|t| !t.is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
             .send()
             .await
             .map_err(|e| redact_secrets(&e.to_string()))?;
@@ -221,7 +224,16 @@ pub async fn process_captured_segment(
 ) {
     let cfg = state.pipeline_cfg.lock().clone();
     let wav = encode_wav_16k_mono(&seg.samples, seg.sample_rate);
-    let asr = match transcribe_wav_bytes(&state.http, &state.vault, &cfg, wav, None).await {
+    let stored_token = state.worker_cfg.lock().auth_token.clone();
+    let asr = match transcribe_wav_bytes(
+        &state.http,
+        &state.vault,
+        &cfg,
+        wav,
+        None,
+        if stored_token.is_empty() { None } else { Some(stored_token.as_str()) },
+    )
+    .await {
         Ok(res) if !res.text.is_empty() => res,
         Ok(_) => return,
         Err(e) => {

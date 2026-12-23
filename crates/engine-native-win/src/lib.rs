@@ -634,6 +634,99 @@ pub fn run_windows_native_ocr(_image_path: &Path, _lang_tag: Option<&str>) -> Re
     Ok(String::new())
 }
 
+// ── 6. Global Win32 Hotkey Listener (Ctrl+Alt+Space for Anywhere Dictation) ──
+
+pub struct GlobalHotkeyHandle {
+    pub shortcut_label: String,
+    #[cfg(windows)]
+    thread_id: u32,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GlobalHotkeyHandle {
+    /// Register global `Ctrl+Alt+Space` (Win32 `RegisterHotKey`) and invoke `on_trigger` whenever pressed in any app.
+    #[cfg(windows)]
+    pub fn register_ctrl_alt_space(
+        on_trigger: std::sync::Arc<dyn Fn() + Send + Sync + 'static>,
+    ) -> Result<Self, NativeError> {
+        use std::sync::mpsc;
+        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_SPACE,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+
+        let (tx, rx) = mpsc::channel::<Result<u32, String>>();
+        let join = std::thread::spawn(move || unsafe {
+            let tid = GetCurrentThreadId();
+            let ok = RegisterHotKey(
+                std::ptr::null_mut(),
+                1,
+                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                VK_SPACE as u32,
+            );
+            if ok == 0 {
+                let _ = tx.send(Err("RegisterHotKey(Ctrl+Alt+Space) failed (already in use)".into()));
+                return;
+            }
+            let _ = tx.send(Ok(tid));
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                if msg.message == WM_HOTKEY && msg.wParam == 1 {
+                    on_trigger();
+                }
+            }
+            UnregisterHotKey(std::ptr::null_mut(), 1);
+        });
+
+        match rx.recv() {
+            Ok(Ok(thread_id)) => Ok(Self {
+                shortcut_label: "Ctrl + Alt + Space".into(),
+                thread_id,
+                join: Some(join),
+            }),
+            Ok(Err(e)) => {
+                let _ = join.join();
+                Err(NativeError::Os(e))
+            }
+            Err(_) => {
+                let _ = join.join();
+                Err(NativeError::Os("Hotkey listener exited unexpectedly".into()))
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn register_ctrl_alt_space(
+        _on_trigger: std::sync::Arc<dyn Fn() + Send + Sync + 'static>,
+    ) -> Result<Self, NativeError> {
+        Ok(Self {
+            shortcut_label: "Ctrl + Alt + Space".into(),
+            join: None,
+        })
+    }
+
+    pub fn stop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+            if self.thread_id != 0 {
+                PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+                self.thread_id = 0;
+            }
+        }
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for GlobalHotkeyHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

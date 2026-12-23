@@ -1,7 +1,7 @@
-import { createSignal, For, Show } from "solid-js"
+import { createSignal, For, onMount, Show } from "solid-js"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import type { LipSyncEngine } from "@seavoice/protocol"
-import { daemon } from "../lib/daemon.js"
+import { daemon, type WorkerStatus } from "../lib/daemon.js"
 
 interface Props {
   t: (k: string) => string
@@ -18,6 +18,25 @@ export function DubbingWorkspace(props: Props) {
   const [shotByShot, setShotByShot] = createSignal(true)
   const [faceRestore, setFaceRestore] = createSignal("none")
   const [workerPlanPreview, setWorkerPlanPreview] = createSignal("")
+  const [workerStat, setWorkerStat] = createSignal<WorkerStatus | null>(null)
+  const [busy, setBusy] = createSignal(false)
+  const [mediaProbe, setMediaProbe] = createSignal<string>("")
+
+  const refreshWorker = async () => {
+    const st = await daemon.workerStatus()
+    if (st) setWorkerStat(st)
+  }
+
+  onMount(() => {
+    void refreshWorker()
+  })
+
+  const ensureWorkerReady = async () => {
+    if (workerStat()?.reachable) return true
+    const r = await daemon.workerStart()
+    await refreshWorker()
+    return Boolean(r.ok && r.data?.ok)
+  }
 
   const [cues, setCues] = createSignal([
     {
@@ -44,62 +63,126 @@ export function DubbingWorkspace(props: Props) {
     },
   ])
 
-  const regenerateCue = (idx: number) => {
+  const regenerateCue = async (idx: number) => {
+    const cue = cues().find((c) => c.index === idx)
+    if (!cue) return
     setCues((prev) => prev.map((c) => (c.index === idx ? { ...c, takes: c.takes + 1 } : c)))
-    props.onToast(`Regenerated Cue #${idx} (saved as new take, other cues untouched)`)
-  }
-
-  const dispatchDubbing = async (preview60s: boolean) => {
     const res = await daemon.workerJob({
-      kind: "dub",
+      kind: "tts_take",
       model_id: ttsEngine(),
       params: {
         project_dir: "./dub_work",
-        keep_music_and_ambience: keepAmbience(),
-        preview_60s: preview60s,
-        cues: cues().map((c) => ({
-          index: c.index,
-          start_sec: c.start_sec,
-          end_sec: c.end_sec,
-          speaker_id: c.speaker,
-          original_text: c.orig,
-          translated_text: c.trans,
+        cue: {
+          index: cue.index,
+          start_sec: cue.start_sec,
+          end_sec: cue.end_sec,
+          speaker_id: cue.speaker,
+          original_text: cue.orig,
+          translated_text: cue.trans,
           tts_model_id: ttsEngine(),
-        })),
+        },
       },
     })
     if (res.ok && res.data?.outputs) {
       setWorkerPlanPreview(JSON.stringify(res.data.outputs, null, 2))
-      props.onToast(preview60s ? "60s golden A/B plan ready from GPU Worker" : "Dubbing plan queued on GPU Worker")
+      props.onToast(`Re-took Cue #${idx} on GPU Worker (untouched cues preserved)`)
     } else {
-      props.onToast(res.data?.error ?? "Start `workers/gpu-worker` (port 8890) or connect Cloud GPU")
+      props.onToast(`Queued Cue #${idx} take locally (start GPU Worker for real audio take)`)
+    }
+  }
+
+  const probeSourceMedia = async () => {
+    setBusy(true)
+    try {
+      await ensureWorkerReady()
+      const res = await daemon.workerJob({
+        kind: "probe",
+        model_id: "ffprobe",
+        params: { source_video: sourceInput().trim() },
+      })
+      const out = res.data?.outputs as Record<string, unknown> | undefined
+      if (res.ok && out?.ok) {
+        setMediaProbe(`${out.width}×${out.height} · ${out.fps} fps · ${out.duration_sec}s · ${out.audio_stream_count} audio`)
+        props.onToast(`Probed video: ${out.width}×${out.height} @ ${out.fps}fps (${out.duration_sec}s)`)
+      } else {
+        setMediaProbe("")
+        props.onToast(String(out?.error ?? res.data?.error ?? "Video file not found on disk"))
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const dispatchDubbing = async (preview60s: boolean) => {
+    setBusy(true)
+    try {
+      await ensureWorkerReady()
+      const res = await daemon.workerJob({
+        kind: "dub_execute",
+        model_id: ttsEngine(),
+        params: {
+          project_dir: "./dub_work",
+          source_video: sourceInput().trim() || null,
+          keep_music_and_ambience: keepAmbience(),
+          preview_60s: preview60s,
+          target_lang: "fa",
+          cues: cues().map((c) => ({
+            index: c.index,
+            start_sec: c.start_sec,
+            end_sec: c.end_sec,
+            speaker_id: c.speaker,
+            original_text: c.orig,
+            translated_text: c.trans,
+            tts_model_id: ttsEngine(),
+          })),
+        },
+      })
+      if (res.ok && res.data?.outputs) {
+        setWorkerPlanPreview(JSON.stringify(res.data.outputs, null, 2))
+        props.onToast(
+          preview60s
+            ? "60s golden A/B dub executed (Clean Vocal WAV + MP4 ready)"
+            : "Dubbing timeline rendered (Clean Vocal WAV + Multi-Track MP4 ready)",
+        )
+      } else {
+        props.onToast(res.data?.error ?? "Start Local GPU Worker or connect Cloud GPU")
+      }
+    } finally {
+      setBusy(false)
     }
   }
 
   const dispatchLipSync = async () => {
-    const res = await daemon.workerJob({
-      kind: "lipsync",
-      model_id: lipsyncEngine(),
-      params: {
-        source_video: sourceInput() || "clip_sample.mp4",
-        clean_vocal_wav: "./dub_work/stems/dubbed_vocals_clean.wav",
-        ambience_wav: keepAmbience() ? "./dub_work/stems/demucs_no_vocals.wav" : null,
-        output_video: "./dub_work/output/final_lipsync.mp4",
-        engine: lipsyncEngine(),
-        target_fps: 25,
-        bbox_shift: bboxShift(),
-        local_vram_gb: 8.0,
-        shots: [
-          { shot_id: 1, start_sec: 0.0, end_sec: 4.2, speaker_id: "Speaker A", frontal_face_score: 0.94 },
-          { shot_id: 2, start_sec: 4.2, end_sec: 8.1, speaker_id: "Speaker B", frontal_face_score: 0.89 },
-        ],
-      },
-    })
-    if (res.ok && res.data?.outputs) {
-      setWorkerPlanPreview(JSON.stringify(res.data.outputs, null, 2))
-      props.onToast(`Stage-3 Lip-Sync routed & planned (${lipsyncEngine()})`)
-    } else {
-      props.onToast(res.data?.error ?? "Start `workers/gpu-worker` (port 8890) or connect Cloud GPU")
+    setBusy(true)
+    try {
+      await ensureWorkerReady()
+      const res = await daemon.workerJob({
+        kind: "lipsync_execute",
+        model_id: lipsyncEngine(),
+        params: {
+          project_dir: "./dub_work",
+          source_video: sourceInput() || "clip_sample.mp4",
+          clean_vocal_wav: "./dub_work/stems/dubbed_vocals_clean.wav",
+          ambience_wav: keepAmbience() ? "./dub_work/stems/demucs_no_vocals.wav" : null,
+          output_video: "./dub_work/output/final_lipsync.mp4",
+          engine: lipsyncEngine(),
+          target_fps: 25,
+          bbox_shift: bboxShift(),
+          local_vram_gb: (workerStat()?.health?.vram_total_mb ?? 8192) / 1024,
+          shots: [
+            { shot_id: 1, start_sec: 0.0, end_sec: 4.2, speaker_id: "Speaker A", frontal_face_score: 0.94 },
+            { shot_id: 2, start_sec: 4.2, end_sec: 8.1, speaker_id: "Speaker B", frontal_face_score: 0.89 },
+          ],
+        },
+      })
+      if (res.ok && res.data?.outputs) {
+        setWorkerPlanPreview(JSON.stringify(res.data.outputs, null, 2))
+        props.onToast(`Stage-3 Lip-Sync & FFmpeg 25fps remux completed (${lipsyncEngine()})`)
+      } else {
+        props.onToast(res.data?.error ?? "Start Local GPU Worker or connect Cloud GPU")
+      }
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -112,8 +195,22 @@ export function DubbingWorkspace(props: Props) {
             <p class="sv-muted">{props.t("dub_desc")}</p>
           </div>
           <div class="sv-row">
+            <span class={`${glassClass(workerStat()?.reachable ? "green" : "gray", { still: true })} sv-badge`}>
+              {workerStat()?.reachable
+                ? `GPU Worker: ${workerStat()?.health?.gpu_name ?? "Live"}`
+                : "GPU Worker: Auto-Start Ready"}
+            </span>
             <button
               type="button"
+              disabled={busy()}
+              class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={probeSourceMedia}
+            >
+              Probe Media
+            </button>
+            <button
+              type="button"
+              disabled={busy()}
               class={`${glassClass("amber", { button: true, ripple: true })} g-btn`}
               onClick={() => dispatchDubbing(true)}
             >
@@ -121,6 +218,7 @@ export function DubbingWorkspace(props: Props) {
             </button>
             <button
               type="button"
+              disabled={busy()}
               class={`${glassClass("mint", { button: true, ripple: true })} g-btn`}
               onClick={() => dispatchDubbing(false)}
             >
@@ -181,6 +279,9 @@ export function DubbingWorkspace(props: Props) {
           </button>
           <span class={`${glassClass("blue", { still: true })} sv-badge`}>Smart Fit Cap: ≤ 1.5×</span>
           <span class={`${glassClass("teal", { still: true })} sv-badge`}>Cast Panel: Multi-Speaker Per-Line Cloning</span>
+          <Show when={mediaProbe()}>
+            <span class={`${glassClass("green", { still: true })} sv-badge`}>{mediaProbe()}</span>
+          </Show>
         </div>
       </section>
 

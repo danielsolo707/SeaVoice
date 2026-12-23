@@ -1,6 +1,6 @@
 import { createSignal, For, onCleanup, onMount } from "solid-js"
 import { glassClass } from "@seavoice/sea-glass-kit"
-import { daemon, type ActiveWindowInfo } from "../lib/daemon.js"
+import { daemon, type ActiveWindowInfo, type DictateStatus } from "../lib/daemon.js"
 
 interface Props {
   t: (k: string) => string
@@ -14,16 +14,49 @@ export function DictateWorkspace(props: Props) {
   const [vocabText, setVocabText] = createSignal("SeaVoice, Sea Glass, MuseTalk, LatentSync, OmniVoice, OpenCode")
   const [testPhrase, setTestPhrase] = createSignal("سلام، این متن قراره مستقیم در کرسر برنامه فعال پیست بشه.")
   const [activeWin, setActiveWin] = createSignal<ActiveWindowInfo | null>(null)
+  const [dictStat, setDictStat] = createSignal<DictateStatus | null>(null)
 
   onMount(() => {
     const poll = async () => {
-      const info = await daemon.activeApp()
+      const [info, dStat] = await Promise.all([daemon.activeApp(), daemon.dictateStatus()])
       if (info) setActiveWin(info)
+      if (dStat) setDictStat(dStat)
     }
     void poll()
+    void daemon.pipelineGet().then((cfg) => {
+      if (cfg?.vocabulary) setVocabText(cfg.vocabulary)
+    })
     const id = setInterval(poll, 2500)
     onCleanup(() => clearInterval(id))
   })
+
+  const toggleGlobalHotkey = async () => {
+    const res = await daemon.dictateHotkeyToggle()
+    if (res.ok && res.data) {
+      const armed = Boolean(res.data.hotkey_armed)
+      const st = await daemon.dictateStatus()
+      if (st) setDictStat(st)
+      props.onToast(
+        armed
+          ? `Global Win32 Hotkey ARMED (${res.data.shortcut ?? "Ctrl + Alt + Space"}) — press anywhere to dictate & paste!`
+          : "Global Win32 Hotkey disarmed",
+      )
+    } else {
+      props.onToast(res.data?.error ?? "Start SeaVoice daemon to arm global Win32 hotkey")
+    }
+  }
+
+  const saveVocabularyToDaemon = async () => {
+    const cur = await daemon.pipelineGet()
+    if (!cur) {
+      props.onToast("Start SeaVoice daemon to sync vocabulary to live ASR")
+      return
+    }
+    const r = await daemon.pipelineSet({ ...cur, vocabulary: vocabText() })
+    props.onToast(
+      r.ok ? "Vocabulary synced live to ASR prompt & Translator glossary!" : "Failed to save vocabulary",
+    )
+  }
 
   const appRules = [
     { app: "VS Code / Cursor / Terminal", preset: "Technical", action: "FA -> EN Code-Aware Paste" },
@@ -57,7 +90,16 @@ export function DictateWorkspace(props: Props) {
             <span class={`${glassClass("blue", { still: true })} sv-badge`}>
               Active App: {activeWin()?.process_name || "Watcher ready"}
             </span>
-            <span class={`${glassClass("mint", { still: true })} sv-badge`}>Shortcut: Ctrl + Space</span>
+            <button
+              type="button"
+              class={`${glassClass(dictStat()?.hotkey_armed ? "green" : "mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+              aria-pressed={Boolean(dictStat()?.hotkey_armed)}
+              onClick={toggleGlobalHotkey}
+            >
+              {dictStat()?.hotkey_armed
+                ? `Hotkey ARMED · ${dictStat()?.shortcut ?? "Ctrl+Alt+Space"}`
+                : "Arm Global Hotkey (Ctrl+Alt+Space)"}
+            </button>
           </div>
         </div>
 
@@ -159,7 +201,7 @@ export function DictateWorkspace(props: Props) {
             <button
               type="button"
               class={`${glassClass("mint", { button: true, ripple: true })} g-btn`}
-              onClick={() => props.onToast("Vocabulary saved & synced to ASR decoder")}
+              onClick={saveVocabularyToDaemon}
             >
               Save Vocabulary
             </button>
