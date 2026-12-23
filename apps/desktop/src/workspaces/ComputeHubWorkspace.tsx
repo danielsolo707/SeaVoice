@@ -48,11 +48,13 @@ export function ComputeHubWorkspace(props: Props) {
   const [budgetCap, setBudgetCap] = createSignal(5.0)
   const [idleMin, setIdleMin] = createSignal(10)
   const [workerStat, setWorkerStat] = createSignal<WorkerStatus | null>(null)
+  const [llmRunning, setLlmRunning] = createSignal(false)
   const [workerBusy, setWorkerBusy] = createSignal(false)
   const [colabInfo, setColabInfo] = createSignal<ColabBootstrap | null>(null)
 
   const refreshWorker = async () => {
-    const st = await daemon.workerStatus()
+    const [st, llm] = await Promise.all([daemon.workerStatus(), daemon.llmStatus()])
+    if (llm) setLlmRunning(llm.running)
     if (st) {
       setWorkerStat(st)
       if (st.backend !== "local" && st.reachable) {
@@ -349,6 +351,29 @@ export function ComputeHubWorkspace(props: Props) {
                         }}
                       >
                         Cancel Download
+                      </button>
+                    </Show>
+                    <Show when={installedMap()[m.id] && m.runtime === "llama-server"}>
+                      <button
+                        type="button"
+                        class={`${glassClass(llmRunning() ? "coral" : "blue", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={async () => {
+                          if (llmRunning()) {
+                            await daemon.llmStop()
+                            setLlmRunning(false)
+                            props.onToast("Local llama-server stopped")
+                          } else {
+                            const r = await daemon.llmStart(m.id)
+                            if (r.ok && r.data?.ok) {
+                              setLlmRunning(true)
+                              props.onToast(`llama-server running ${m.name} at ${r.data.base_url}`)
+                            } else {
+                              props.onToast(r.data?.error ?? "Place llama-server.exe in %LOCALAPPDATA%\\SeaVoice\\bin\\")
+                            }
+                          }
+                        }}
+                      >
+                        {llmRunning() ? "Stop llama-server" : "Launch llama-server"}
                       </button>
                     </Show>
                   </div>
@@ -655,6 +680,28 @@ export function ComputeHubWorkspace(props: Props) {
                 </button>
               )}
             </Show>
+            <Show when={gpuBackend() === "modal" || gpuBackend() === "runpod"}>
+              <button
+                type="button"
+                class={`${glassClass("amber", { button: true, ripple: true })} g-btn`}
+                onClick={async () => {
+                  const r = await daemon.workerProvision({
+                    backend: gpuBackend(),
+                    endpoint_url: gpuEndpoint().trim() || undefined,
+                  })
+                  props.onToast(
+                    r.ok && r.data?.ok
+                      ? `${gpuBackend()} serverless GPU verified & ready!`
+                      : (r.data?.error ?? `Connect ${gpuBackend()} API key in Tier-2 DPAPI Vault first`),
+                  )
+                }}
+              >
+                Verify / Provision via API
+              </button>
+            </Show>
+            <span class={`${glassClass("teal", { still: true })} sv-badge`}>
+              Colab WS Handshake: ws://127.0.0.1:8787/api/cloud/ws
+            </span>
           </div>
 
           <Show when={colabInfo()}>

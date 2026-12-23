@@ -8,7 +8,7 @@ interface Props {
 }
 
 export function DictateWorkspace(props: Props) {
-  const [hotkeyMode, setHotkeyMode] = createSignal<"hold" | "tap">("hold")
+  const [hotkeyMode, setHotkeyMode] = createSignal<"hold" | "hold-mouse" | "tap">("hold")
   const [translateOnPaste, setTranslateOnPaste] = createSignal(true)
   const [targetLang, setTargetLang] = createSignal("en")
   const [vocabText, setVocabText] = createSignal("SeaVoice, Sea Glass, MuseTalk, LatentSync, OmniVoice, OpenCode")
@@ -31,15 +31,19 @@ export function DictateWorkspace(props: Props) {
   })
 
   const toggleGlobalHotkey = async () => {
-    const res = await daemon.dictateHotkeyToggle()
+    const modeChoice = hotkeyMode()
+    const res = await daemon.dictateHotkeyToggle({
+      mode: modeChoice === "tap" ? "tap" : "hold",
+      middle_mouse: modeChoice === "hold-mouse",
+    })
     if (res.ok && res.data) {
       const armed = Boolean(res.data.hotkey_armed)
       const st = await daemon.dictateStatus()
       if (st) setDictStat(st)
       props.onToast(
         armed
-          ? `Global Win32 Hotkey ARMED (${res.data.shortcut ?? "Ctrl + Alt + Space"}) — press anywhere to dictate & paste!`
-          : "Global Win32 Hotkey disarmed",
+          ? `Global Win32 Dictate ARMED (${res.data.shortcut ?? "Hold Ctrl+Alt+Space"}) — App-Aware Rules active!`
+          : "Global Win32 Dictate disarmed",
       )
     } else {
       props.onToast(res.data?.error ?? "Start SeaVoice daemon to arm global Win32 hotkey")
@@ -110,10 +114,11 @@ export function DictateWorkspace(props: Props) {
               id="dict-mode"
               class="sv-select"
               value={hotkeyMode()}
-              onChange={(e) => setHotkeyMode(e.currentTarget.value as "hold" | "tap")}
+              onChange={(e) => setHotkeyMode(e.currentTarget.value as "hold" | "hold-mouse" | "tap")}
             >
-              <option value="hold">Hold to Speak (Release to Paste)</option>
-              <option value="tap">Tap to Start / Tap to Stop</option>
+              <option value="hold">Hold to Speak (Hold Ctrl+Alt+Space, Release to Paste)</option>
+              <option value="hold-mouse">Hold Middle Mouse Button (Release to Paste)</option>
+              <option value="tap">Tap to Start / Tap to Stop (Ctrl+Alt+Space)</option>
             </select>
           </div>
           <div class="sv-field">

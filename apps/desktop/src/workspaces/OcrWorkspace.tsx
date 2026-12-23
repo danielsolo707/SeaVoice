@@ -63,6 +63,27 @@ export function OcrWorkspace(props: Props) {
     }
   }
 
+  const pickRegionOnScreen = async () => {
+    setBusy(true)
+    try {
+      props.onToast("Drag a rectangle anywhere on screen (Esc to cancel)...")
+      const res = await daemon.ocrPickRegion()
+      if (res.ok && res.data?.picked && res.data.width && res.data.height) {
+        setRx(res.data.x ?? 0)
+        setRy(res.data.y ?? 0)
+        setRw(res.data.width)
+        setRh(res.data.height)
+        props.onToast(`Picked screen region: ${res.data.width}×${res.data.height} at (${res.data.x}, ${res.data.y})`)
+      } else if (res.ok) {
+        props.onToast("Region selection cancelled")
+      } else {
+        props.onToast(res.data?.error ?? "Start SeaVoice daemon to pick screen region")
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const captureNow = async () => {
     setBusy(true)
     try {
@@ -71,6 +92,8 @@ export function OcrWorkspace(props: Props) {
         y: ry(),
         width: rw(),
         height: rh(),
+        engine: engine(),
+        multimodal_context: multimodalContext(),
         translate: true,
         force: true,
       })
@@ -115,10 +138,18 @@ export function OcrWorkspace(props: Props) {
             <button
               type="button"
               disabled={busy()}
+              class={`${glassClass("amber", { button: true, ripple: true })} g-btn`}
+              onClick={pickRegionOnScreen}
+            >
+              Drag-Select Region
+            </button>
+            <button
+              type="button"
+              disabled={busy()}
               class={`${glassClass("mint", { button: true, ripple: true })} g-btn`}
               onClick={captureNow}
             >
-              {busy() ? "Capturing..." : "Capture Once (WinRT)"}
+              {busy() ? "Capturing..." : "Capture Once"}
             </button>
           </div>
         </div>

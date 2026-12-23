@@ -38,6 +38,15 @@ fn set_overlay_clickthrough(app: tauri::AppHandle, enabled: bool) -> Result<bool
 }
 
 pub fn run() {
+    // Enforce single desktop instance via Win32 Named Mutex (prevents port 8787 collisions)
+    let _single_instance = match engine_native_win::SingleInstanceGuard::acquire("Local\\SeaVoiceDesktopSingleInstance") {
+        Some(g) => g,
+        None => {
+            eprintln!("SeaVoice is already running.");
+            return;
+        }
+    };
+
     tauri::Builder::default()
         .setup(|app| {
             // 1. Spawn embedded SeaVoice Rust Engine Daemon (persistent SQLite + settings + DPAPI Vault)

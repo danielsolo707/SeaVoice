@@ -248,8 +248,23 @@ pub async fn process_captured_segment(
         return;
     }
 
-    let same_lang = !cfg.target_language.is_empty()
-        && asr.language.to_lowercase().starts_with(&cfg.target_language.to_lowercase());
+    let mut eff_target = cfg.target_language.clone();
+    let mut eff_vocab = cfg.vocabulary.clone();
+    if cfg.dictate_paste_on_you && seg.channel == SpeakerChannel::You {
+        let rules = state.app_rules.lock().clone();
+        let fg = engine_native_win::get_foreground_window_info(&rules);
+        if let Some(rule) = fg.matched_rule {
+            if !rule.target_lang.is_empty() && rule.target_lang != "same" {
+                eff_target = rule.target_lang;
+            }
+            if !rule.prompt_preset.is_empty() {
+                eff_vocab = format!("{eff_vocab} | AppTone({}): {}", fg.process_name, rule.prompt_preset);
+            }
+        }
+    }
+
+    let same_lang = !eff_target.is_empty()
+        && asr.language.to_lowercase().starts_with(&eff_target.to_lowercase());
 
     let translated = if same_lang {
         asr.text.clone()
@@ -261,8 +276,8 @@ pub async fn process_captured_segment(
             api_key: None,
             text: asr.text.clone(),
             source_lang: Some(asr.language.clone()),
-            target_lang: cfg.target_language.clone(),
-            glossary: Some(cfg.vocabulary.clone()),
+            target_lang: eff_target,
+            glossary: Some(eff_vocab),
             publish: Some(false),
         };
         match crate::execute_translation(state, &primary_req).await {

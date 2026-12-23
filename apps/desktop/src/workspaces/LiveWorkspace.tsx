@@ -22,6 +22,7 @@ export function LiveWorkspace(props: Props) {
   const [listening, setListening] = createSignal(false)
   const [daemonOnline, setDaemonOnline] = createSignal(false)
   const [clickThrough, setClickThrough] = createSignal(false)
+  const [autostart, setAutostart] = createSignal(false)
   const [liveDubbing, setLiveDubbing] = createSignal(false)
   const [layoutMode, setLayoutMode] = createSignal<"wrap" | "ellipsis" | "shrink" | "rollup">("rollup")
   const [vadMode, setVadMode] = createSignal<"auto" | "fixed">("auto")
@@ -71,13 +72,15 @@ export function LiveWorkspace(props: Props) {
     const h = await daemon.health()
     if (h?.ok) {
       setDaemonOnline(true)
-      const [devRes, stRes, qrRes, stateRes, cfgRes] = await Promise.all([
+      const [devRes, stRes, qrRes, stateRes, cfgRes, autoRes] = await Promise.all([
         daemon.devices(),
         daemon.liveStatus(),
         daemon.qr(),
         daemon.state(),
         daemon.pipelineGet(),
+        daemon.autostartGet(),
       ])
+      if (autoRes?.ok) setAutostart(autoRes.enabled)
       if (devRes?.devices) setDevices(devRes.devices)
       if (stRes) setListening(stRes.running)
       if (qrRes) {
@@ -98,20 +101,25 @@ export function LiveWorkspace(props: Props) {
       const drainSpeakQueue = async () => {
         if (speakingNow) return
         speakingNow = true
-        while (speakQueue.length > 0 && liveDubbing()) {
-          const txt = speakQueue.shift()
-          if (!txt) continue
-          const res = await daemon.ttsSpeak({ text: txt })
-          if (res.ok && res.data?.audio_b64 && res.data.mime) {
-            await new Promise<void>((resolve) => {
-              const audio = new Audio(`data:${res.data!.mime};base64,${res.data!.audio_b64}`)
-              audio.onended = () => resolve()
-              audio.onerror = () => resolve()
-              audio.play().catch(() => resolve())
-            })
+        void daemon.audioDuck(true)
+        try {
+          while (speakQueue.length > 0 && liveDubbing()) {
+            const txt = speakQueue.shift()
+            if (!txt) continue
+            const res = await daemon.ttsSpeak({ text: txt })
+            if (res.ok && res.data?.audio_b64 && res.data.mime) {
+              await new Promise<void>((resolve) => {
+                const audio = new Audio(`data:${res.data!.mime};base64,${res.data!.audio_b64}`)
+                audio.onended = () => resolve()
+                audio.onerror = () => resolve()
+                audio.play().catch(() => resolve())
+              })
+            }
           }
+        } finally {
+          void daemon.audioDuck(false)
+          speakingNow = false
         }
-        speakingNow = false
       }
 
       const evEs = new EventSource(`${DAEMON_BASE}/api/events`)
@@ -252,6 +260,21 @@ export function LiveWorkspace(props: Props) {
             >
               Click-Through: {clickThrough() ? "ON" : "OFF"}
             </button>
+            <button
+              type="button"
+              class={`${glassClass(autostart() ? "green" : "gray", { button: true, ripple: true })} g-btn g-btn--sm`}
+              aria-pressed={autostart()}
+              onClick={async () => {
+                const next = !autostart()
+                const r = await daemon.autostartSet(next)
+                if (r.ok) {
+                  setAutostart(Boolean(r.data?.enabled))
+                  props.onToast(`Windows Autostart: ${next ? "Enabled" : "Disabled"}`)
+                }
+              }}
+            >
+              Autostart: {autostart() ? "ON" : "OFF"}
+            </button>
           </div>
         </div>
 
@@ -329,7 +352,8 @@ export function LiveWorkspace(props: Props) {
               <option value="google">Google Gemini 2.5 Flash</option>
               <option value="anthropic">Anthropic Claude Sonnet 4.5</option>
               <option value="openrouter">OpenRouter</option>
-              <option value="openai-compatible">Local llama-server / Ollama</option>
+              <option value="local-gguf">Local GGUF (Supervised llama-server)</option>
+              <option value="openai-compatible">Custom Local / Ollama</option>
             </select>
           </div>
           <div class="sv-field">

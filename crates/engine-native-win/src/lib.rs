@@ -776,6 +776,380 @@ pub fn synthesize_windows_sapi_wav(_text: &str, _rate: i32) -> Result<Vec<u8>, N
     Ok(Vec::new())
 }
 
+// ── 8. Fast Pure-Rust BMP -> PNG Encoder (for VLM Vision OCR & Multimodal Context) ──
+
+pub fn bmp_to_png_bytes(bmp: &[u8]) -> Result<Vec<u8>, NativeError> {
+    use std::io::Cursor;
+    let img = image::load_from_memory_with_format(bmp, image::ImageFormat::Bmp)
+        .map_err(|e| NativeError::Os(format!("BMP decode failed: {e}")))?;
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png)
+        .map_err(|e| NativeError::Os(format!("PNG encode failed: {e}")))?;
+    Ok(out.into_inner())
+}
+
+// ── 9. Interactive Transparent Fullscreen Drag-to-Select OCR Region Picker ──
+
+#[cfg(windows)]
+pub fn pick_screen_region_interactive() -> Result<Option<(i32, i32, i32, i32)>, NativeError> {
+    let ps = r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$form = New-Object System.Windows.Forms.Form
+$form.FormBorderStyle = 'None'
+$form.StartPosition = 'Manual'
+$form.Location = New-Object System.Drawing.Point($vs.Left, $vs.Top)
+$form.Size = New-Object System.Drawing.Size($vs.Width, $vs.Height)
+$form.TopMost = $true
+$form.BackColor = [System.Drawing.Color]::FromArgb(14, 24, 26)
+$form.Opacity = 0.28
+$form.Cursor = [System.Windows.Forms.Cursors]::Cross
+$form.KeyPreview = $true
+
+$script:dragging = $false
+$script:startPt = [System.Drawing.Point]::Empty
+$script:curPt = [System.Drawing.Point]::Empty
+$script:picked = $null
+
+$form.Add_KeyDown({
+  if ($_.KeyCode -eq 'Escape') { $form.Close() }
+})
+$form.Add_MouseDown({
+  if ($_.Button -eq 'Left') {
+    $script:dragging = $true
+    $script:startPt = $_.Location
+    $script:curPt = $_.Location
+  }
+})
+$form.Add_MouseMove({
+  if ($script:dragging) {
+    $script:curPt = $_.Location
+    $form.Invalidate()
+  }
+})
+$form.Add_MouseUp({
+  if ($script:dragging) {
+    $script:dragging = $false
+    $x = [Math]::Min($script:startPt.X, $script:curPt.X) + $vs.Left
+    $y = [Math]::Min($script:startPt.Y, $script:curPt.Y) + $vs.Top
+    $w = [Math]::Abs($script:curPt.X - $script:startPt.X)
+    $h = [Math]::Abs($script:curPt.Y - $script:startPt.Y)
+    if ($w -ge 16 -and $h -ge 16) {
+      $script:picked = "$x,$y,$w,$h"
+    }
+    $form.Close()
+  }
+})
+$form.Add_Paint({
+  if ($script:dragging) {
+    $rx = [Math]::Min($script:startPt.X, $script:curPt.X)
+    $ry = [Math]::Min($script:startPt.Y, $script:curPt.Y)
+    $rw = [Math]::Abs($script:curPt.X - $script:startPt.X)
+    $rh = [Math]::Abs($script:curPt.Y - $script:startPt.Y)
+    $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(127, 232, 220), 3)
+    $_.Graphics.DrawRectangle($pen, $rx, $ry, $rw, $rh)
+    $pen.Dispose()
+  }
+})
+[void]$form.ShowDialog()
+if ($script:picked) { Write-Output $script:picked }
+"#;
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", ps])
+        .output()?;
+    if !out.status.success() {
+        return Err(NativeError::Os(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let parts: Vec<i32> = text.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+    if parts.len() == 4 {
+        Ok(Some((parts[0], parts[1], parts[2], parts[3])))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn pick_screen_region_interactive() -> Result<Option<(i32, i32, i32, i32)>, NativeError> {
+    Ok(None)
+}
+
+// ── 10. True Hold-to-Speak Global Listener (Ctrl+Alt+Space or Middle Mouse Button) ──
+
+pub struct HoldToSpeakHandle {
+    pub trigger_label: String,
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HoldToSpeakHandle {
+    #[cfg(windows)]
+    pub fn start(
+        use_middle_mouse: bool,
+        on_press: std::sync::Arc<dyn Fn() + Send + Sync + 'static>,
+        on_release: std::sync::Arc<dyn Fn() + Send + Sync + 'static>,
+    ) -> Self {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_CONTROL, VK_MBUTTON, VK_MENU, VK_SPACE,
+        };
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop_flag.clone();
+        let label = if use_middle_mouse {
+            "Hold Middle Mouse".to_string()
+        } else {
+            "Hold Ctrl + Alt + Space".to_string()
+        };
+
+        let join = std::thread::spawn(move || {
+            let mut held = false;
+            while !stop_clone.load(Ordering::Relaxed) {
+                let down = unsafe {
+                    if use_middle_mouse {
+                        (GetAsyncKeyState(VK_MBUTTON as i32) as u16 & 0x8000) != 0
+                    } else {
+                        ((GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0)
+                            && ((GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0)
+                            && ((GetAsyncKeyState(VK_SPACE as i32) as u16 & 0x8000) != 0)
+                    }
+                };
+                if down && !held {
+                    held = true;
+                    on_press();
+                } else if !down && held {
+                    held = false;
+                    on_release();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            if held {
+                on_release();
+            }
+        });
+
+        Self {
+            trigger_label: label,
+            stop_flag,
+            join: Some(join),
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn start(
+        use_middle_mouse: bool,
+        _on_press: std::sync::Arc<dyn Fn() + Send + Sync + 'static>,
+        _on_release: std::sync::Arc<dyn Fn() + Send + Sync + 'static>,
+    ) -> Self {
+        Self {
+            trigger_label: if use_middle_mouse {
+                "Hold Middle Mouse".into()
+            } else {
+                "Hold Ctrl + Alt + Space".into()
+            },
+            stop_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            join: None,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+impl Drop for HoldToSpeakHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+// ── 11. Windows System Audio Ducking (CoreAudio ISimpleAudioVolume for other apps) ──
+
+#[cfg(windows)]
+pub fn set_system_audio_ducking(duck: bool) -> Result<(), NativeError> {
+    let target_level = if duck { "0.28f" } else { "1.0f" };
+    let self_pid = std::process::id();
+    let cs = format!(
+        r#"
+using System;
+using System.Runtime.InteropServices;
+
+public static class SeaVoiceDucker {{
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
+    private class MMDeviceEnumeratorCom {{}}
+
+    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDeviceEnumerator {{
+        int NotImpl1();
+        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
+    }}
+
+    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IMMDevice {{
+        [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
+    }}
+
+    [Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionManager2 {{
+        int NotImpl1(); int NotImpl2();
+        [PreserveSig] int GetSessionEnumerator(out IAudioSessionEnumerator sessionEnum);
+    }}
+
+    [Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionEnumerator {{
+        [PreserveSig] int GetCount(out int sessionCount);
+        [PreserveSig] int GetSession(int sessionCount, out IAudioSessionControl2 session);
+    }}
+
+    [Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface IAudioSessionControl2 {{
+        int N1(); int N2(); int N3(); int N4(); int N5(); int N6(); int N7(); int N8(); int N9();
+        int N10(); int N11();
+        [PreserveSig] int GetProcessId(out uint pid);
+    }}
+
+    [Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    private interface ISimpleAudioVolume {{
+        [PreserveSig] int SetMasterVolume(float fLevel, ref Guid eventContext);
+    }}
+
+    public static void SetOtherSessionsVolume(float level, uint excludePid) {{
+        var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorCom());
+        IMMDevice dev;
+        if (enumerator.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return;
+        Guid iid = typeof(IAudioSessionManager2).GUID;
+        object o;
+        if (dev.Activate(ref iid, 23, IntPtr.Zero, out o) != 0 || o == null) return;
+        var mgr = (IAudioSessionManager2)o;
+        IAudioSessionEnumerator senum;
+        if (mgr.GetSessionEnumerator(out senum) != 0 || senum == null) return;
+        int count = 0;
+        senum.GetCount(out count);
+        Guid ctx = Guid.Empty;
+        for (int i = 0; i < count; i++) {{
+            IAudioSessionControl2 ctl;
+            if (senum.GetSession(i, out ctl) != 0 || ctl == null) continue;
+            uint pid = 0;
+            ctl.GetProcessId(out pid);
+            if (pid == 0 || pid == excludePid) continue;
+            var vol = ctl as ISimpleAudioVolume;
+            if (vol != null) vol.SetMasterVolume(level, ref ctx);
+        }}
+    }}
+}}
+"#
+    );
+    let ps = format!(
+        "Add-Type -TypeDefinition @'\n{cs}\n'@; [SeaVoiceDucker]::SetOtherSessionsVolume({target_level}, {self_pid})"
+    );
+    let _ = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
+        .output()?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn set_system_audio_ducking(_duck: bool) -> Result<(), NativeError> {
+    Ok(())
+}
+
+// ── 12. Windows Registry Autostart (HKCU\...\Run) & Single-Instance Mutex ──
+
+#[cfg(windows)]
+pub fn get_autostart_enabled() -> bool {
+    let ps = r#"if (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'SeaVoice' -ErrorAction SilentlyContinue) { '1' } else { '0' }"#;
+    std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
+        .unwrap_or(false)
+}
+
+#[cfg(not(windows))]
+pub fn get_autostart_enabled() -> bool {
+    false
+}
+
+#[cfg(windows)]
+pub fn set_autostart_enabled(enabled: bool, exe_path: &Path) -> Result<bool, NativeError> {
+    let ps = if enabled {
+        let safe = exe_path.to_string_lossy().replace('\'', "''");
+        format!(
+            "Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SeaVoice' -Value '\"{safe}\"'"
+        )
+    } else {
+        "Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SeaVoice' -ErrorAction SilentlyContinue".to_string()
+    };
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .output()?;
+    if !out.status.success() {
+        return Err(NativeError::Os(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(enabled)
+}
+
+#[cfg(not(windows))]
+pub fn set_autostart_enabled(enabled: bool, _exe_path: &Path) -> Result<bool, NativeError> {
+    Ok(enabled)
+}
+
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: isize,
+}
+
+impl SingleInstanceGuard {
+    #[cfg(windows)]
+    pub fn acquire(name: &str) -> Option<Self> {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+        use windows_sys::Win32::System::Threading::CreateMutexW;
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let h = CreateMutexW(std::ptr::null(), 0, wide.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(h);
+                return None;
+            }
+            Some(Self { handle: h as isize })
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn acquire(_name: &str) -> Option<Self> {
+        Some(Self {})
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+            if self.handle != 0 {
+                CloseHandle(self.handle as HANDLE);
+                self.handle = 0;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

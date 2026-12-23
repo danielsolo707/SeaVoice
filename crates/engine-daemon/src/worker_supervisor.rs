@@ -217,3 +217,145 @@ pub fn build_colab_bootstrap(idle_min: u32) -> Value {
         "bootstrap_script": script,
     })
 }
+
+// ── Local GGUF Translation/LLM Runtime Supervisor (`llama-server` via Win32 Job-Object) ──
+
+#[derive(Default)]
+pub struct LocalLlmServerManager {
+    proc: Option<ManagedProcess>,
+    pub model_id: Option<String>,
+    pub model_path: Option<PathBuf>,
+}
+
+impl LocalLlmServerManager {
+    pub fn is_running(&mut self) -> bool {
+        self.proc.as_mut().map(|p| p.is_running()).unwrap_or(false)
+    }
+
+    pub fn base_url(&mut self) -> Option<String> {
+        if self.is_running() {
+            self.proc
+                .as_ref()
+                .map(|p| format!("http://127.0.0.1:{}/v1", p.port))
+        } else {
+            None
+        }
+    }
+
+    pub fn port(&self) -> Option<u16> {
+        self.proc.as_ref().map(|p| p.port)
+    }
+
+    pub fn stop(&mut self) -> bool {
+        if let Some(mut p) = self.proc.take() {
+            p.stop();
+            self.model_id = None;
+            self.model_path = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn start(&mut self, data_dir: &Path, model_id: &str, gguf_path: &Path) -> Result<u16, String> {
+        if !gguf_path.is_file() {
+            return Err(format!("GGUF model file not found: {}", gguf_path.display()));
+        }
+        let exe = discover_llama_server(data_dir).ok_or_else(|| {
+            "llama-server.exe not found (place in %LOCALAPPDATA%\\SeaVoice\\bin\\ or set SEAVOICE_LLAMA_SERVER)".to_string()
+        })?;
+        self.stop();
+        let port = free_localhost_port().map_err(|e| e.to_string())?;
+        let args = vec![
+            "--model".into(),
+            gguf_path.to_string_lossy().into_owned(),
+            "--host".into(),
+            "127.0.0.1".into(),
+            "--port".into(),
+            port.to_string(),
+            "-ngl".into(),
+            "99".into(),
+            "-c".into(),
+            "2048".into(),
+        ];
+        let proc = ManagedProcess::spawn("seavoice-llama-server", &exe, &args, port)
+            .map_err(|e| format!("Failed to start llama-server: {e}"))?;
+        self.proc = Some(proc);
+        self.model_id = Some(model_id.to_string());
+        self.model_path = Some(gguf_path.to_path_buf());
+        Ok(port)
+    }
+}
+
+pub fn discover_llama_server(data_dir: &Path) -> Option<PathBuf> {
+    if let Ok(env_bin) = std::env::var("SEAVOICE_LLAMA_SERVER") {
+        let p = PathBuf::from(env_bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let local_bin = data_dir.join("bin").join("llama-server.exe");
+    if local_bin.is_file() {
+        return Some(local_bin);
+    }
+    for name in ["llama-server.exe", "llama-server"] {
+        if let Ok(out) = std::process::Command::new(name).arg("--version").output() {
+            if out.status.success() {
+                return Some(PathBuf::from(name));
+            }
+        }
+    }
+    None
+}
+
+/// Direct serverless GPU provisioning helper (RunPod / Modal REST API via DPAPI-stored credentials).
+pub async fn provision_serverless_gpu(
+    http: &reqwest::Client,
+    backend: &str,
+    api_key: &str,
+    gpu_type: &str,
+    endpoint_hint: Option<&str>,
+) -> Result<Value, String> {
+    if api_key.trim().is_empty() {
+        return Err(format!("Connect '{backend}' API key in Tier-2 DPAPI Vault first"));
+    }
+    match backend {
+        "runpod" => {
+            // Query RunPod GraphQL API for active pods / verify key cleanly
+            let resp = http
+                .post("https://api.runpod.io/graphql")
+                .bearer_auth(api_key)
+                .json(&json!({
+                    "query": "query { myself { id pods { id name runtime { gpus { id } } } } }"
+                }))
+                .timeout(Duration::from_secs(12))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("RunPod API HTTP {}", resp.status()));
+            }
+            let body: Value = resp.json().await.map_err(|e| e.to_string())?;
+            Ok(json!({
+                "ok": true,
+                "backend": "runpod",
+                "gpu_type": gpu_type,
+                "account": body["data"]["myself"],
+                "endpoint_url": endpoint_hint.unwrap_or(""),
+            }))
+        }
+        "modal" => {
+            let url = endpoint_hint
+                .filter(|u| !u.trim().is_empty())
+                .ok_or_else(|| "Provide your deployed Modal worker HTTPS URL (e.g. https://*.modal.run)".to_string())?;
+            let health = probe_worker_health(http, url, api_key).await;
+            Ok(json!({
+                "ok": health.is_some(),
+                "backend": "modal",
+                "endpoint_url": url,
+                "health": health,
+            }))
+        }
+        other => Err(format!("Unsupported serverless backend for direct provisioning: {other}")),
+    }
+}

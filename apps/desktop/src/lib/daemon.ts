@@ -233,11 +233,35 @@ export const daemon = {
     y: number
     width: number
     height: number
+    engine?: string
+    multimodal_context?: boolean
     source_lang?: string
     target_lang?: string
     translate?: boolean
     force?: boolean
   }) => postJson<OcrRegionResult>("/api/ocr/region", req),
+  ocrPickRegion: () =>
+    postJson<{ ok: boolean; picked?: boolean; x?: number; y?: number; width?: number; height?: number; error?: string }>(
+      "/api/ocr/pick-region",
+      {},
+    ),
+  audioDuck: (duck: boolean) => postJson<{ ok: boolean; ducking?: boolean }>("/api/audio/duck", { duck }),
+  autostartGet: () => getJson<{ ok: boolean; enabled: boolean }>("/api/system/autostart"),
+  autostartSet: (enabled: boolean) =>
+    postJson<{ ok: boolean; enabled?: boolean; error?: string }>("/api/system/autostart", { enabled }),
+  llmStatus: () =>
+    getJson<{ ok: boolean; running: boolean; port?: number | null; model_id?: string | null; llama_server_found: boolean }>(
+      "/api/llm/status",
+    ),
+  llmStart: (model_id: string, gguf_path?: string) =>
+    postJson<{ ok: boolean; port?: number; base_url?: string; error?: string }>("/api/llm/start", {
+      model_id,
+      gguf_path,
+    }),
+  llmStop: () => postJson<{ ok: boolean; stopped?: boolean }>("/api/llm/stop", {}),
+  workerProvision: (req: { backend: string; gpu_type?: string; endpoint_url?: string }) =>
+    postJson<{ ok: boolean; endpoint_url?: string; error?: string }>("/api/worker/provision", req),
+  mediaFileUrl: (filePath: string) => `${DAEMON_BASE}/api/media/file?path=${encodeURIComponent(filePath)}`,
   ocrLoopStart: (req: {
     x: number
     y: number
@@ -294,10 +318,10 @@ export const daemon = {
     ),
   workerColabBootstrap: (idleMin = 10) => getJson<ColabBootstrap>(`/api/worker/colab-bootstrap?idle_min=${idleMin}`),
   dictateStatus: () => getJson<DictateStatus>("/api/dictate/status"),
-  dictateHotkeyToggle: (enable?: boolean) =>
-    postJson<{ ok: boolean; hotkey_armed?: boolean; shortcut?: string; error?: string }>(
+  dictateHotkeyToggle: (opts?: { enable?: boolean; mode?: "hold" | "tap"; middle_mouse?: boolean }) =>
+    postJson<{ ok: boolean; hotkey_armed?: boolean; mode?: string; shortcut?: string; error?: string }>(
       "/api/dictate/hotkey/toggle",
-      enable === undefined ? {} : { enable },
+      opts ?? {},
     ),
   workerJob: (req: { worker_url?: string; token?: string; kind: string; model_id: string; params: Record<string, unknown> }) =>
     postJson<{ job_id?: string; outputs?: Record<string, unknown>; error?: string }>("/api/worker/proxy", req),

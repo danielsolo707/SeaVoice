@@ -469,3 +469,107 @@ pub async fn synthesize_speech_audio(state: &DaemonState, req: SpeakReq) -> Valu
         _ => json!({ "ok": false, "error": "Local speech synthesis unavailable" }),
     }
 }
+
+// ── 6. Vision LLM (VLM) OCR & Multimodal Visual Context ──
+
+pub async fn run_vlm_ocr_and_translate(
+    state: &DaemonState,
+    png_bytes: &[u8],
+    target_lang: &str,
+    translate: bool,
+    provider_hint: Option<&str>,
+) -> Result<(String, String), String> {
+    let pipe = state.pipeline_cfg.lock().clone();
+    let provider_id = provider_hint
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if state.vault.get_provider("openai").ok().flatten().is_some() {
+                "openai"
+            } else if state.vault.get_provider("openrouter").ok().flatten().is_some() {
+                "openrouter"
+            } else {
+                &pipe.translation_provider_id
+            }
+        });
+
+    let cred = state
+        .vault
+        .get_provider(provider_id)
+        .ok()
+        .flatten()
+        .ok_or_else(|| format!("Connect a Vision-capable provider (OpenAI / OpenRouter / Gemini) in Vault for VLM OCR (tried {provider_id})"))?;
+
+    let base = cred
+        .base_url
+        .clone()
+        .unwrap_or_else(|| match provider_id {
+            "openrouter" => "https://openrouter.ai/api/v1".into(),
+            "google" | "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai".into(),
+            _ => "https://api.openai.com/v1".into(),
+        });
+    let model = cred.default_model.clone().unwrap_or_else(|| match provider_id {
+        "openrouter" => "google/gemini-2.5-flash".into(),
+        "google" | "gemini" => "gemini-2.5-flash".into(),
+        _ => "gpt-4o-mini".into(),
+    });
+
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
+    let data_url = format!("data:image/png;base64,{b64}");
+    let instruction = if translate {
+        format!(
+            "Extract ALL visible text in this screenshot accurately, then translate it naturally into {target_lang}. \
+             Reply strictly as JSON: {{\"ocr_text\":\"...\",\"translation\":\"...\"}}."
+        )
+    } else {
+        "Extract ALL visible text in this screenshot accurately. Reply strictly as JSON: {\"ocr_text\":\"...\",\"translation\":\"\"}.".to_string()
+    };
+
+    let resp = state
+        .http
+        .post(format!("{}/chat/completions", base.trim_end_matches('/')))
+        .bearer_auth(&cred.api_key)
+        .json(&json!({
+            "model": model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": instruction },
+                        { "type": "image_url", "image_url": { "url": data_url } }
+                    ]
+                }
+            ],
+            "max_tokens": 512,
+        }))
+        .timeout(Duration::from_secs(25))
+        .send()
+        .await
+        .map_err(|e| engine_core::redact_secrets(&e.to_string()))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "VLM HTTP {code}: {}",
+            engine_core::redact_secrets(&body)
+        ));
+    }
+    let val: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let content = val["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("")
+        .trim();
+
+    // Parse strict JSON or clean markdown-fenced JSON
+    let cleaned = content
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    if let Ok(parsed) = serde_json::from_str::<Value>(cleaned) {
+        let ocr = parsed["ocr_text"].as_str().unwrap_or("").trim().to_string();
+        let tr = parsed["translation"].as_str().unwrap_or("").trim().to_string();
+        return Ok((ocr, tr));
+    }
+    Ok((content.to_string(), if translate { content.to_string() } else { String::new() }))
+}

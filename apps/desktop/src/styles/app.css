@@ -13,7 +13,7 @@
 }
 
 [data-sg-mode="dusk"] .sv-shell {
-  color: var(--ink, #e9e4db);
+  color: var(--ink, var(--sg-white-2));
 }
 
 .sv-topbar {

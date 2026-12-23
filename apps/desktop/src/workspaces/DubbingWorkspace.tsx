@@ -22,6 +22,22 @@ export function DubbingWorkspace(props: Props) {
   const [busy, setBusy] = createSignal(false)
   const [mediaProbe, setMediaProbe] = createSignal<string>("")
   const [cueAudioUrls, setCueAudioUrls] = createSignal<Record<number, string>>({})
+  const [previewVideoPath, setPreviewVideoPath] = createSignal<string>("")
+  const [castVoices, setCastVoices] = createSignal<Record<string, { engine: string; speedBias: number }>>({
+    "Speaker A": { engine: "omnivoice-gguf", speedBias: 1.0 },
+    "Speaker B": { engine: "cosyvoice-3", speedBias: 1.0 },
+  })
+  let videoRef: HTMLVideoElement | undefined
+
+  const uniqueSpeakers = () => Array.from(new Set(cues().map((c) => c.speaker)))
+  const totalTimelineSec = () => Math.max(10, ...cues().map((c) => c.end_sec))
+
+  const seekVideoTo = (sec: number) => {
+    if (videoRef) {
+      videoRef.currentTime = sec
+      void videoRef.play().catch(() => undefined)
+    }
+  }
 
   const refreshWorker = async () => {
     const st = await daemon.workerStatus()
@@ -212,6 +228,12 @@ export function DubbingWorkspace(props: Props) {
         },
       })
       if (res.ok && res.data?.outputs) {
+        const out = res.data.outputs as Record<string, unknown>
+        if (typeof out.output_mp4 === "string" && out.output_mp4) {
+          setPreviewVideoPath(out.output_mp4)
+        } else if (sourceInput().trim() && !sourceInput().trim().startsWith("http")) {
+          setPreviewVideoPath(sourceInput().trim())
+        }
         setWorkerPlanPreview(JSON.stringify(res.data.outputs, null, 2))
         props.onToast(
           preview60s
@@ -250,6 +272,10 @@ export function DubbingWorkspace(props: Props) {
         },
       })
       if (res.ok && res.data?.outputs) {
+        const out = res.data.outputs as Record<string, unknown>
+        if (typeof out.output_video === "string" && out.output_video) {
+          setPreviewVideoPath(out.output_video)
+        }
         setWorkerPlanPreview(JSON.stringify(res.data.outputs, null, 2))
         props.onToast(`Stage-3 Lip-Sync & FFmpeg 25fps remux completed (${lipsyncEngine()})`)
       } else {
@@ -374,6 +400,112 @@ export function DubbingWorkspace(props: Props) {
           </Show>
         </div>
       </section>
+
+      <div class="sv-grid-2">
+        <section class={`${glassClass("white")} sv-panel`}>
+          <div class="sv-panel__head">
+            <h3 class="sv-panel__title">Studio Video Preview & Cue Waveform Timeline</h3>
+            <span class={`${glassClass("teal", { still: true })} sv-badge`}>Click cue bar to scrub</span>
+          </div>
+          <Show
+            when={previewVideoPath() || (sourceInput().trim() && !sourceInput().trim().startsWith("http") && sourceInput().includes("\\"))}
+            fallback={
+              <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
+                <p class="sv-muted">
+                  Enter a local video path (or run Auto-Transcribe / Render Dub) to preview dubbed & lip-synced MP4 right inside SeaVoice.
+                </p>
+              </div>
+            }
+          >
+            <video
+              ref={(el) => (videoRef = el)}
+              controls
+              src={daemon.mediaFileUrl(previewVideoPath() || sourceInput().trim())}
+              style={{ width: "100%", "max-height": "220px", "border-radius": "12px", background: "var(--sg-bg)" }}
+            />
+          </Show>
+          <div class={`${glassClass("gray", { still: true })} sv-item-card`} style={{ gap: "6px" }}>
+            <span class="sv-muted sv-mono">Timeline ({totalTimelineSec().toFixed(1)}s) · Smart Fit ≤ 1.5×</span>
+            <div style={{ display: "flex", gap: "4px", height: "38px", "align-items": "flex-end" }}>
+              <For each={cues()}>
+                {(cue) => {
+                  const pct = Math.max(12, Math.round(((cue.end_sec - cue.start_sec) / totalTimelineSec()) * 100))
+                  return (
+                    <button
+                      type="button"
+                      title={`#${cue.index} ${cue.speaker} (${cue.time})`}
+                      class={`${glassClass(cue.index % 2 === 1 ? "mint" : "blue", { button: true, ripple: true })}`}
+                      style={{
+                        flex: `${pct} 1 0`,
+                        height: `${Math.min(36, 16 + (cue.index * 7) % 20)}px`,
+                        "font-size": "11px",
+                        padding: "0 6px",
+                        border: "none",
+                        cursor: "pointer",
+                      }}
+                      onClick={() => seekVideoTo(cue.start_sec)}
+                    >
+                      #{cue.index}
+                    </button>
+                  )
+                }}
+              </For>
+            </div>
+          </div>
+        </section>
+
+        <section class={`${glassClass("white")} sv-panel`}>
+          <div class="sv-panel__head">
+            <h3 class="sv-panel__title">Cast Panel (Per-Speaker Voice Profiles)</h3>
+            <span class={`${glassClass("blue", { still: true })} sv-badge`}>3–15s Per-Line Auto Reference</span>
+          </div>
+          <div class="sv-list">
+            <For each={uniqueSpeakers()}>
+              {(spk) => {
+                const prof = () => castVoices()[spk] ?? { engine: ttsEngine(), speedBias: 1.0 }
+                return (
+                  <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
+                    <div class="sv-row sv-space">
+                      <strong>{spk}</strong>
+                      <span class={`${glassClass("mint", { still: true })} sv-badge`}>
+                        Bias: {prof().speedBias.toFixed(2)}×
+                      </span>
+                    </div>
+                    <div class="sv-row">
+                      <select
+                        class="sv-select"
+                        aria-label={`Voice engine for ${spk}`}
+                        value={prof().engine}
+                        onChange={(e) => {
+                          const eng = e.currentTarget.value
+                          setCastVoices((prev) => ({ ...prev, [spk]: { ...prof(), engine: eng } }))
+                        }}
+                      >
+                        <option value="omnivoice-gguf">OmniVoice GGUF (CC-BY-NC)</option>
+                        <option value="cosyvoice-3">CosyVoice 3 (Apache-2.0)</option>
+                        <option value="qwen3-tts">Qwen3-TTS (Apache-2.0)</option>
+                        <option value="elevenlabs">ElevenLabs Cloud</option>
+                      </select>
+                      <input
+                        type="range"
+                        aria-label={`Speed bias for ${spk}`}
+                        min={0.85}
+                        max={1.25}
+                        step={0.05}
+                        value={prof().speedBias}
+                        onInput={(e) => {
+                          const b = Number(e.currentTarget.value)
+                          setCastVoices((prev) => ({ ...prev, [spk]: { ...prof(), speedBias: b } }))
+                        }}
+                      />
+                    </div>
+                  </div>
+                )
+              }}
+            </For>
+          </div>
+        </section>
+      </div>
 
       <div class="sv-grid-2">
         <section class={`${glassClass("white")} sv-panel`}>
