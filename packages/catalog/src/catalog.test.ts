@@ -47,3 +47,20 @@ describe("@seavoice/catalog", () => {
     expect(models[0].reasoning).toBe(true)
   })
 })
+
+describe("stress-test robustness fixes", () => {
+  test("NaN/missing/negative VRAM fails safe to cloud-gpu, never local heavy models", () => {
+    for (const vramGb of [Number.NaN, -4, 0]) {
+      const rec = recommendModelsForHardware({ vramGb, hasCuda: false, hasVulkan: false })
+      expect(rec.asr.route).toBe("cloud-gpu")
+      expect(rec.translation.route).toBe("cloud-gpu")
+      expect(rec.tts.route).toBe("cloud-gpu")
+      expect(rec.lipsync.route).toBe("cloud-gpu")
+    }
+  })
+
+  test("models.dev null payload returns empty list instead of throwing", async () => {
+    const mockFetch: typeof fetch = (async () => new Response("null", { status: 200 })) as unknown as typeof fetch
+    expect(await fetchModelsDevCatalog(mockFetch)).toEqual([])
+  })
+})

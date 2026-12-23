@@ -53,12 +53,16 @@ const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi, "$1***$3"],
 ]
 
+/** Hard cap so a huge provider error body can never freeze the live pipeline (ReDoS guard). */
+export const REDACT_MAX_CHARS = 4096
+
 export function redactSecrets(input: string): string {
-  let out = input
+  const truncated = input.length > REDACT_MAX_CHARS
+  let out = truncated ? input.slice(0, REDACT_MAX_CHARS) : input
   for (const [pattern, replacement] of SECRET_PATTERNS) {
     out = out.replace(pattern, replacement)
   }
-  return out
+  return truncated ? `${out}…[truncated]` : out
 }
 
 export function isGpt5Family(model: string): boolean {
@@ -82,7 +86,11 @@ export function buildOpenAIChatBody(params: {
     model: params.model,
     messages: params.messages,
   }
-  const maxTok = params.maxTokens ?? 512
+  const rawMax = params.maxTokens
+  const maxTok =
+    rawMax === undefined || !Number.isFinite(rawMax)
+      ? 512
+      : Math.min(128_000, Math.max(1, Math.floor(rawMax)))
   if (isGpt5Family(params.model)) {
     body.max_completion_tokens = maxTok
     if (params.model.toLowerCase().includes("mini") || params.model.toLowerCase().includes("nano")) {
@@ -93,8 +101,12 @@ export function buildOpenAIChatBody(params: {
   } else {
     body.max_tokens = maxTok
   }
-  if (!rejectsTemperature(params.model) && params.temperature !== undefined) {
-    body.temperature = params.temperature
+  if (
+    !rejectsTemperature(params.model) &&
+    params.temperature !== undefined &&
+    Number.isFinite(params.temperature)
+  ) {
+    body.temperature = Math.min(2, Math.max(0, params.temperature))
   }
   return body
 }
@@ -154,7 +166,13 @@ async function callSingleProvider(
 ): Promise<Omit<TranslateResult, "usedFallback">> {
   const start = performance.now()
   const provider = getProvider(creds.providerId)
-  const baseUrl = (creds.baseUrl || provider?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "")
+  if (!provider && !creds.baseUrl) {
+    // Never silently send another provider's API key to OpenAI on a typo'd providerId.
+    throw new Error(
+      `Unknown provider "${creds.providerId}": not in the registry and no explicit baseUrl given. Refusing to guess an endpoint for your API key.`,
+    )
+  }
+  const baseUrl = (creds.baseUrl || provider!.baseUrl).replace(/\/+$/, "")
   const headers = buildCleanHeaders(creds)
   const systemPrompt = buildSystemPrompt(req)
   const userContent =
@@ -184,8 +202,10 @@ async function callSingleProvider(
         content?: Array<{ text?: string }>
         usage?: { input_tokens?: number; output_tokens?: number }
       }
+      const text = (json.content?.[0]?.text ?? "").trim()
+      if (!text) throw new Error(`Empty response from provider "${creds.providerId}" (no content)`)
       return {
-        text: (json.content?.[0]?.text ?? "").trim(),
+        text,
         providerId: creds.providerId,
         model,
         promptTokens: json.usage?.input_tokens ?? 0,
@@ -215,8 +235,10 @@ async function callSingleProvider(
       choices?: Array<{ message?: { content?: string } }>
       usage?: { prompt_tokens?: number; completion_tokens?: number }
     }
+    const text = (json.choices?.[0]?.message?.content ?? "").trim()
+    if (!text) throw new Error(`Empty response from provider "${creds.providerId}" (no choices/content)`)
     return {
-      text: (json.choices?.[0]?.message?.content ?? "").trim(),
+      text,
       providerId: creds.providerId,
       model,
       promptTokens: json.usage?.prompt_tokens ?? 0,

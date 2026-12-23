@@ -27,6 +27,9 @@ interface Props {
 }
 
 export function LiveWorkspace(props: Props) {
+  const tf = (k: string, vars: Record<string, string>) =>
+    Object.entries(vars).reduce((acc, [name, v]) => acc.replaceAll(`{${name}}`, v), props.t(k))
+  const [showMore, setShowMore] = createSignal(false)
   const [listening, setListening] = createSignal(false)
   const [daemonOnline, setDaemonOnline] = createSignal(false)
   const [diagHint, setDiagHint] = createSignal("")
@@ -69,24 +72,7 @@ export function LiveWorkspace(props: Props) {
     dictate_paste_on_you: false,
   })
 
-  const [feed, setFeed] = createSignal<LiveCue[]>([
-    {
-      id: 1,
-      speaker: "them",
-      lang: "JA",
-      original: "みなさん、こんにちは！今日の配信へようこそ。",
-      translation: "سلام به همگی! به استریم امروز خیلی خوش آمدید.",
-      partial: false,
-    },
-    {
-      id: 2,
-      speaker: "them",
-      lang: "EN",
-      original: "LocalAgreement-2 eliminates subtitle flicker in live conversations.",
-      translation: "الگوریتم LocalAgreement-2 پرش و بازنویسی زیرنویس را در مکالمه زنده حذف می‌کند.",
-      partial: false,
-    },
-  ])
+  const [feed, setFeed] = createSignal<LiveCue[]>([])
 
   const refreshDiagnostics = async () => {
     const [d, ov] = await Promise.all([daemon.pipelineDiagnostics(), daemon.overlayPrefsGet()])
@@ -182,7 +168,7 @@ export function LiveWorkspace(props: Props) {
   const toggleCapture = async () => {
     if (!daemonOnline()) {
       setListening(!listening())
-      props.onToast("Preview mode — run `seavoice serve` or Tauri desktop for live WASAPI audio")
+      props.onToast(props.t("toast_preview_mode"))
       return
     }
     if (listening()) {
@@ -190,11 +176,7 @@ export function LiveWorkspace(props: Props) {
       setListening(false)
       setRmsLevel(0)
       setSpeaking(false)
-      props.onToast(
-        stopRes.data?.transcript_saved
-          ? "Stopped & saved transcript bundle cleanly"
-          : "Audio capture stopped & session saved",
-      )
+props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "toast_stopped"))
     } else {
       const appVal = targetApp()
       const res = await daemon.liveStart({
@@ -207,9 +189,11 @@ export function LiveWorkspace(props: Props) {
       props.onToast(
         res.data?.running
           ? appVal !== "all"
-            ? `Listening exclusively to ${appVal}`
-            : "Live system audio capture active"
-          : `Capture warning: ${(res.data?.warnings ?? ["no audio device"]).join(", ")}`,
+            ? tf("toast_listening_app", { app: appVal })
+            : props.t("toast_listening_all")
+          : tf("toast_capture_failed", {
+              reason: (res.data?.warnings ?? [props.t("toast_no_audio_device")]).join(", "),
+            }),
       )
     }
   }
@@ -222,7 +206,7 @@ export function LiveWorkspace(props: Props) {
       await daemon.pipelineSet(next)
       const src = (next.asr_language || "auto").toUpperCase()
       const tgt = (next.target_language || "en").toUpperCase()
-      props.onToast(`Translation: ${src} → ${tgt}`)
+      props.onToast(tf("toast_translation_pair", { src, tgt }))
     }
   }
 
@@ -237,11 +221,15 @@ export function LiveWorkspace(props: Props) {
 
   const sendToAnki = async (item: LiveCue) => {
     if (!daemonOnline()) {
-      props.onToast("Start daemon to push directly to AnkiConnect")
+      props.onToast(props.t("toast_anki_offline"))
       return
     }
     const res = await daemon.ankiAdd({ original: item.original, translation: item.translation })
-    props.onToast(res.ok ? `Added Anki card #${res.data?.note_id}` : `Anki: ${res.data?.error ?? "unreachable"}`)
+    props.onToast(
+      res.ok
+        ? tf("toast_anki_added", { id: String(res.data?.note_id ?? "") })
+        : tf("toast_anki_failed", { reason: res.data?.error ?? "unreachable" }),
+    )
   }
 
   const copy = async (text: string, label: string) => {
@@ -250,7 +238,7 @@ export function LiveWorkspace(props: Props) {
     } catch {
       /* ignore */
     }
-    props.onToast(`${label} copied`)
+    props.onToast(tf("toast_copied", { label }))
   }
 
   const activeDiagText = () => diagErr() || diagHint()
@@ -260,7 +248,7 @@ export function LiveWorkspace(props: Props) {
     await setTauriOverlayClickthrough(false)
     const cur = await daemon.overlayPrefsGet()
     await daemon.overlayPrefsSet({ ...(cur ?? DEFAULT_OVERLAY_PREFS), click_through: false })
-    props.onToast("Overlay unlocked")
+    props.onToast(props.t("toast_overlay_unlocked"))
   }
 
   const toggleFavorite = (id: number) => {
@@ -272,7 +260,7 @@ export function LiveWorkspace(props: Props) {
     if (daemonOnline()) {
       await daemon.liveClear()
     }
-    props.onToast("Live subtitles cleared")
+    props.onToast(props.t("toast_cleared"))
   }
 
   const exportLive = async (fmt: "srt" | "vtt" | "jsonl" | "txt") => {
@@ -293,7 +281,7 @@ export function LiveWorkspace(props: Props) {
     a.download = `seavoice-live-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.${fmt}`
     a.click()
     URL.revokeObjectURL(url)
-    props.onToast(`Exported live subtitles (.${fmt.toUpperCase()})`)
+    props.onToast(tf("toast_exported", { fmt: fmt.toUpperCase() }))
   }
 
   const filteredFeed = () => {
@@ -324,7 +312,7 @@ export function LiveWorkspace(props: Props) {
       if (r.ok && r.data?.summary) {
         setSummaryText(r.data.summary)
       } else {
-        setSummaryText(r.data?.error ?? "No finalized live subtitles to summarize yet.")
+        setSummaryText(r.data?.error ?? props.t("live_summary_none"))
       }
     } finally {
       setSummaryBusy(false)
@@ -379,8 +367,8 @@ export function LiveWorkspace(props: Props) {
               <button
                 type="button"
                 class="sv-banner-close"
-                aria-label="Dismiss alert"
-                title="Dismiss"
+                aria-label={props.t("live_dismiss")}
+                title={props.t("live_dismiss")}
                 onClick={() => setDismissedDiag(activeDiagText())}
               >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
@@ -404,17 +392,18 @@ export function LiveWorkspace(props: Props) {
           </div>
 
           <div class="sv-row sv-live-hero-actions">
-            {/* Per-App Audio Isolation Selector (All System Audio vs Specific App like Chrome / VLC) */}
+            {/* Secondary controls live behind "More" so a first-time user sees only language + Start. */}
+            <Show when={showMore()}>
             <select
-              aria-label="Target audio app"
-              title="Capture all system audio or filter to one specific app"
+              aria-label={props.t("live_target_app")}
+              title={props.t("live_target_app_hint")}
               class="sv-select sv-select--mini"
               style={{ "max-width": "165px" }}
               value={targetApp()}
               onFocus={() => void refreshAudioApps()}
               onChange={(e) => setTargetApp(e.currentTarget.value)}
             >
-              <option value="all">All System Audio</option>
+              <option value="all">{props.t("live_all_system_audio")}</option>
               <For each={audioApps()}>
                 {(a) => (
                   <option value={a.process_name}>
@@ -424,6 +413,7 @@ export function LiveWorkspace(props: Props) {
                 )}
               </For>
             </select>
+            </Show>
 
             {/* Source → Target Language Pair Pill */}
             <div class="sv-lang-pair" role="group" aria-label={props.t("live_lang_pair")}>
@@ -477,25 +467,36 @@ export function LiveWorkspace(props: Props) {
               </select>
             </div>
 
-            <Show when={overlayLocked()}>
+            <Show when={showMore() && overlayLocked()}>
               <button
                 type="button"
                 class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
                 onClick={() => void unlockOverlayNow()}
               >
-                Unlock Overlay
+                {props.t("live_unlock_overlay")}
+              </button>
+            </Show>
+
+            <Show when={showMore()}>
+              <button
+                type="button"
+                class={`${glassClass("teal", { button: true, ripple: true })} g-btn`}
+                onClick={async () => {
+                  await toggleTauriOverlay()
+                  props.onToast(props.t("toast_overlay_toggled"))
+                }}
+              >
+                {props.t("btn_movie_overlay")}
               </button>
             </Show>
 
             <button
               type="button"
-              class={`${glassClass("teal", { button: true, ripple: true })} g-btn`}
-              onClick={async () => {
-                await toggleTauriOverlay()
-                props.onToast("Movie Glass Overlay toggled")
-              }}
+              class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+              aria-expanded={showMore()}
+              onClick={() => setShowMore((v) => !v)}
             >
-              {props.t("btn_movie_overlay")}
+              {showMore() ? props.t("live_less") : props.t("live_more")}
             </button>
 
             <button
@@ -508,7 +509,7 @@ export function LiveWorkspace(props: Props) {
           </div>
         </div>
 
-        {/* Real dBFS + Peak-Hold Audio Level Strip + Hot-Swapped Device Name */}
+        <Show when={listening() || showMore()}>
         <div class="sv-audio-strip">
           <div class="sv-meter sv-meter--slim sv-meter--peak">
             <div class="sv-meter__fill" style={{ width: `${Math.max(rmsLevel(), dbfsPercent())}%` }} />
@@ -522,6 +523,7 @@ export function LiveWorkspace(props: Props) {
             {activeDeviceName() ? ` · ${activeDeviceName()}` : ""}
           </span>
         </div>
+        </Show>
       </section>
 
       {/* Full-width, distraction-free Live Transcript Stream with Search, Favorites & Quick Export */}
@@ -539,19 +541,20 @@ export function LiveWorkspace(props: Props) {
             </button>
           </div>
 
+          <Show when={feed().length > 0 || showMore()}>
           <div class="sv-row sv-live-toolbar" style={{ gap: "6px" }}>
             <input
               type="search"
               class="sv-input sv-input--compact"
-              placeholder="Search live subtitles..."
-              aria-label="Search live subtitles"
+              placeholder={props.t("live_search_ph")}
+              aria-label={props.t("live_search_ph")}
               value={searchQuery()}
               onInput={(e) => setSearchQuery(e.currentTarget.value)}
             />
             <button
               type="button"
               class={`${glassClass(onlyFavorites() ? "amber" : "white", { button: true, ripple: true })} g-btn g-btn--sm`}
-              title="Show bookmarked sentences only"
+              title={props.t("live_favorites_only")}
               onClick={() => setOnlyFavorites((v) => !v)}
             >
               ★ {Object.values(favorites()).filter(Boolean).length || ""}
@@ -559,21 +562,21 @@ export function LiveWorkspace(props: Props) {
             <button
               type="button"
               class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
-              title="Summarize this live session with AI"
+              title={props.t("live_ai_summary_hint")}
               onClick={() => void runLiveSummary()}
             >
-              AI Summary
+              {props.t("live_ai_summary")}
             </button>
             <button
               type="button"
               class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-              title="Browse past recorded live sessions"
+              title={props.t("live_history_hint")}
               onClick={() => void openHistoryModal()}
             >
-              History
+              {props.t("live_history")}
             </button>
             <select
-              aria-label="Export live subtitles"
+              aria-label={props.t("live_export_hint")}
               class="sv-select sv-select--mini"
               value=""
               onChange={(e) => {
@@ -584,7 +587,7 @@ export function LiveWorkspace(props: Props) {
                 }
               }}
             >
-              <option value="">Export</option>
+              <option value="">{props.t("live_export")}</option>
               <option value="srt">SRT Subtitles</option>
               <option value="vtt">WebVTT (.vtt)</option>
               <option value="jsonl">JSONL (.jsonl)</option>
@@ -595,15 +598,32 @@ export function LiveWorkspace(props: Props) {
               class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
               onClick={() => void clearFeed()}
             >
-              Clear
+              {props.t("live_clear")}
             </button>
           </div>
+          </Show>
         </div>
 
         <div class="sv-list sv-selectable">
           <For
             each={filteredFeed()}
-            fallback={<p class="sv-muted">{searchQuery() || onlyFavorites() ? "No matching subtitles." : props.t("live_empty_hint")}</p>}
+            fallback={
+              <Show
+                when={searchQuery() || onlyFavorites()}
+                fallback={
+                  <div class="sv-empty-state">
+                    <p class="sv-empty-state__title">{props.t("live_empty_title")}</p>
+                    <ol class="sv-empty-state__steps">
+                      <li>{props.t("live_empty_step1")}</li>
+                      <li>{props.t("live_empty_step2")}</li>
+                      <li>{props.t("live_empty_step3")}</li>
+                    </ol>
+                  </div>
+                }
+              >
+                <p class="sv-muted">{props.t("live_no_match")}</p>
+              </Show>
+            }
           >
             {(item) => {
               const isFav = () => Boolean(favorites()[item.id])
@@ -613,14 +633,14 @@ export function LiveWorkspace(props: Props) {
                     <div class="sv-row" style={{ gap: "6px" }}>
                       <span class="sv-muted sv-mono">[{item.lang.toUpperCase()}]</span>
                       <Show when={item.partial}>
-                        <span class="sv-mini-tag">Streaming...</span>
+                        <span class="sv-mini-tag">{props.t("live_streaming")}</span>
                       </Show>
                     </div>
                     <div class="sv-row sv-cue-actions">
                       <button
                         type="button"
                         class={`${glassClass(isFav() ? "amber" : "white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                        title="Bookmark sentence"
+                        title={props.t("live_bookmark")}
                         onClick={() => toggleFavorite(item.id)}
                       >
                         {isFav() ? "★" : "☆"}
@@ -628,7 +648,7 @@ export function LiveWorkspace(props: Props) {
                       <button
                         type="button"
                         class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                        onClick={() => copy(`${item.original}\n${item.translation}`, "Sentence")}
+                        onClick={() => copy(`${item.original}\n${item.translation}`, props.t("toast_sentence"))}
                       >
                         {props.t("btn_copy")}
                       </button>
@@ -637,7 +657,7 @@ export function LiveWorkspace(props: Props) {
                         class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
                         onClick={() => sendToAnki(item)}
                       >
-                        + Anki
+                        {props.t("live_add_anki")}
                       </button>
                     </div>
                   </div>
@@ -669,7 +689,7 @@ export function LiveWorkspace(props: Props) {
           class="sv-modal-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="Live Session AI Summary"
+          aria-label={props.t("live_summary_title")}
           onClick={(e) => {
             if (e.target === e.currentTarget) setSummaryOpen(false)
           }}
@@ -678,18 +698,18 @@ export function LiveWorkspace(props: Props) {
             <header class="sv-settings-head">
               <div>
                 <h2 class="sv-settings-head__title" style={{ "font-size": "17px" }}>
-                  Live Session AI Summary
+                  {props.t("live_summary_title")}
                 </h2>
-                <p class="sv-muted">Generated with {effectivePipe().translation_model}</p>
+                <p class="sv-muted">{props.t("live_summary_generated")} {effectivePipe().translation_model}</p>
               </div>
-              <button type="button" class="g-dialog__close" aria-label="Close" onClick={() => setSummaryOpen(false)}>
+              <button type="button" class="g-dialog__close" aria-label={props.t("live_close")} onClick={() => setSummaryOpen(false)}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
                   <path d="M18 6 6 18M6 6l12 12" />
                 </svg>
               </button>
             </header>
             <div class="sv-picker-list sv-selectable">
-              <Show when={!summaryBusy()} fallback={<p class="sv-muted">Summarizing live transcript...</p>}>
+              <Show when={!summaryBusy()} fallback={<p class="sv-muted">{props.t("live_summary_busy")}</p>}>
                 <div class="sv-summary-box sv-bidi" dir="auto">
                   {summaryText()}
                 </div>
@@ -701,14 +721,14 @@ export function LiveWorkspace(props: Props) {
                 class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
                 onClick={() => void runLiveSummary()}
               >
-                Regenerate
+                {props.t("live_regenerate")}
               </button>
               <button
                 type="button"
                 class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
-                onClick={() => copy(summaryText(), "AI Summary")}
+                onClick={() => copy(summaryText(), props.t("live_ai_summary"))}
               >
-                Copy Summary
+                {props.t("live_copy_summary")}
               </button>
             </div>
           </div>
@@ -723,7 +743,7 @@ export function LiveWorkspace(props: Props) {
           class="sv-modal-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="Past Live Sessions History"
+          aria-label={props.t("live_history_title")}
           onClick={(e) => {
             if (e.target === e.currentTarget) setHistoryOpen(false)
           }}
@@ -732,17 +752,17 @@ export function LiveWorkspace(props: Props) {
             <header class="sv-settings-head">
               <div class="sv-row" style={{ gap: "10px" }}>
                 <h2 class="sv-settings-head__title" style={{ "font-size": "17px" }}>
-                  Live Transcript History
+                  {props.t("live_history_title")}
                 </h2>
                 <input
                   type="search"
                   class="sv-input sv-input--compact"
-                  placeholder="Filter sessions..."
+                  placeholder={props.t("live_history_filter_ph")}
                   value={historyQuery()}
                   onInput={(e) => setHistoryQuery(e.currentTarget.value)}
                 />
               </div>
-              <button type="button" class="g-dialog__close" aria-label="Close" onClick={() => setHistoryOpen(false)}>
+              <button type="button" class="g-dialog__close" aria-label={props.t("live_close")} onClick={() => setHistoryOpen(false)}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
                   <path d="M18 6 6 18M6 6l12 12" />
                 </svg>
@@ -753,7 +773,7 @@ export function LiveWorkspace(props: Props) {
               <div class="sv-group-card sv-history-list">
                 <For
                   each={filteredHistorySessions()}
-                  fallback={<div class="sv-list-row"><span class="sv-muted">No recorded sessions yet.</span></div>}
+                  fallback={<div class="sv-list-row"><span class="sv-muted">{props.t("live_history_none")}</span></div>}
                 >
                   {(s) => (
                     <div
@@ -765,7 +785,7 @@ export function LiveWorkspace(props: Props) {
                           #{s.id} · {s.title}
                         </strong>
                         <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
-                          {s.mode} · {s.entry_count} lines · {new Date(s.started * 1000).toLocaleString()}
+                          {s.mode} · {s.entry_count} {props.t("live_history_lines")} · {new Date(s.started * 1000).toLocaleString()}
                         </span>
                       </div>
                       <span class="sv-chevron">›</span>
@@ -777,10 +797,10 @@ export function LiveWorkspace(props: Props) {
               <div class="sv-picker-list sv-selectable">
                 <Show
                   when={selectedHistoryId() !== null}
-                  fallback={<p class="sv-muted">Select a past session on the left to inspect or export its subtitles.</p>}
+                  fallback={<p class="sv-muted">{props.t("live_history_pick")}</p>}
                 >
                   <div class="sv-row sv-space" style={{ "margin-bottom": "6px" }}>
-                    <strong>Session #{selectedHistoryId()} ({selectedHistoryLines().length} lines)</strong>
+                    <strong>Session #{selectedHistoryId()} ({selectedHistoryLines().length} {props.t("live_history_lines")})</strong>
                     <div class="sv-row" style={{ gap: "6px" }}>
                       <button
                         type="button"
@@ -795,21 +815,21 @@ export function LiveWorkspace(props: Props) {
                             a.download = `seavoice-session-${selectedHistoryId()}.srt`
                             a.click()
                             URL.revokeObjectURL(u)
-                            props.onToast("Exported SRT")
+                            props.onToast(props.t("toast_exported_srt"))
                           }
                         }}
                       >
-                        Export SRT
+                        {props.t("live_export_srt")}
                       </button>
                       <button
                         type="button"
                         class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
                         onClick={async () => {
                           const exp = await daemon.exportSession(selectedHistoryId()!, "md")
-                          if (exp?.content) void copy(exp.content, "Markdown transcript")
+                          if (exp?.content) void copy(exp.content, props.t("toast_md_transcript"))
                         }}
                       >
-                        Copy MD
+                        {props.t("live_copy_md")}
                       </button>
                     </div>
                   </div>

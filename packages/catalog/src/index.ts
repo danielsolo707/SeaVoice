@@ -359,15 +359,18 @@ export interface HardwareProfile {
 export function recommendModelsForHardware(
   hw: HardwareProfile,
 ): Record<ModelCategory, { model: LocalModelSpec; route: "local" | "cloud-gpu" }> {
+  // A broken GPU probe (NaN/missing/negative VRAM) must fail safe to cloud,
+  // never recommend heavy local models. NaN comparisons are always false.
+  const vramGb = Number.isFinite(hw.vramGb) && hw.vramGb > 0 ? hw.vramGb : 0
   const pick = (cat: ModelCategory): { model: LocalModelSpec; route: "local" | "cloud-gpu" } => {
     const candidates = LOCAL_MODEL_CATALOG.filter((m) => m.category === cat)
     const fitting = candidates.filter((m) => {
-      if (m.minVramGb > hw.vramGb) return false
+      if (m.minVramGb > vramGb) return false
       if (!hw.hasCuda && !m.supportsVulkan && !m.supportsCpu) return false
       return true
     })
     const chosen = fitting[0] ?? candidates[0]
-    const route = chosen.minVramGb > hw.vramGb || chosen.cloudGpuRecommended ? "cloud-gpu" : "local"
+    const route = chosen.minVramGb > vramGb || chosen.cloudGpuRecommended ? "cloud-gpu" : "local"
     return { model: chosen, route }
   }
   return {
@@ -397,8 +400,9 @@ export async function fetchModelsDevCatalog(fetchImpl: typeof fetch = fetch): Pr
     headers: { "User-Agent": "SeaVoice/0.1" },
   })
   if (!resp.ok) throw new Error(`models.dev HTTP ${resp.status}`)
-  const raw = (await resp.json()) as Record<string, { models?: Record<string, Record<string, unknown>> }>
+  const raw = (await resp.json()) as Record<string, { models?: Record<string, Record<string, unknown>> }> | null
   const out: ModelsDevModel[] = []
+  if (!raw || typeof raw !== "object") return out
   for (const [providerId, pData] of Object.entries(raw)) {
     const models = pData?.models
     if (!models || typeof models !== "object") continue

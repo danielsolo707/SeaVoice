@@ -83,3 +83,102 @@ describe("@seavoice/ai (OpenCode-ported multi-provider engine)", () => {
     expect(res.text).toBe("سلام دنیا")
   })
 })
+
+describe("stress-test robustness fixes", () => {
+  test("redactSecrets caps input length so huge error bodies cannot freeze the pipeline", () => {
+    const huge = "x".repeat(1_000_000)
+    const t0 = performance.now()
+    const out = redactSecrets(huge)
+    expect(performance.now() - t0).toBeLessThan(1000)
+    expect(out.length).toBeLessThan(5000)
+    expect(out).toContain("[truncated]")
+  })
+
+  test("unknown provider throws instead of sending its key to OpenAI", async () => {
+    let fetched = false
+    const mockFetch: typeof fetch = (async () => {
+      fetched = true
+      return new Response("{}", { status: 200 })
+    }) as unknown as typeof fetch
+    await expect(
+      translateText({
+        text: "hi",
+        sourceLang: "en",
+        targetLang: "fa",
+        model: "whatever",
+        credentials: { providerId: "deepsek-typo", apiKey: "sk-1111111111111111" },
+        fetchImpl: mockFetch,
+      }),
+    ).rejects.toThrow(/Unknown provider/)
+    expect(fetched).toBe(false)
+  })
+
+  test("unknown provider with explicit baseUrl is allowed (custom endpoint)", async () => {
+    const mockFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      expect(String(input)).toStartWith("http://localhost:1234/v1/")
+      return new Response(JSON.stringify({ choices: [{ message: { content: "سلام" } }] }), { status: 200 })
+    }) as typeof fetch
+    const res = await translateText({
+      text: "hi",
+      sourceLang: "en",
+      targetLang: "fa",
+      model: "local-model",
+      credentials: { providerId: "my-local", baseUrl: "http://localhost:1234/v1" },
+      fetchImpl: mockFetch,
+    })
+    expect(res.text).toBe("سلام")
+  })
+
+  test("empty provider response is an error and activates fallback", async () => {
+    let calls = 0
+    const mockFetch: typeof fetch = (async (input: RequestInfo | URL) => {
+      calls++
+      if (String(input).includes("deepseek")) {
+        return new Response(JSON.stringify({ choices: [] }), { status: 200 })
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "سلام دنیا" } }] }),
+        { status: 200 },
+      )
+    }) as typeof fetch
+    const res = await translateText({
+      text: "Hello world",
+      sourceLang: "en",
+      targetLang: "fa",
+      model: "deepseek-flash",
+      credentials: { providerId: "deepseek", apiKey: "sk-1111111111111111" },
+      fallback: { model: "gemini-2.5-flash", credentials: { providerId: "google", apiKey: "sk-2222222222222222" } },
+      fetchImpl: mockFetch,
+    })
+    expect(calls).toBe(2)
+    expect(res.usedFallback).toBe(true)
+    expect(res.text).toBe("سلام دنیا")
+  })
+
+  test("empty response without fallback rejects instead of returning empty success", async () => {
+    const mockFetch: typeof fetch = (async () =>
+      new Response(JSON.stringify({ choices: [{ message: { content: null } }] }), { status: 200 })) as unknown as typeof fetch
+    await expect(
+      translateText({
+        text: "hi",
+        sourceLang: "en",
+        targetLang: "fa",
+        model: "deepseek-flash",
+        credentials: { providerId: "deepseek", apiKey: "sk-1111111111111111" },
+        fetchImpl: mockFetch,
+      }),
+    ).rejects.toThrow(/Empty response/)
+  })
+
+  test("buildOpenAIChatBody validates maxTokens and temperature", () => {
+    const msg = [{ role: "user" as const, content: "hi" }]
+    expect(buildOpenAIChatBody({ model: "deepseek-flash", messages: msg, maxTokens: -5 }).max_tokens).toBe(1)
+    expect(buildOpenAIChatBody({ model: "deepseek-flash", messages: msg, maxTokens: 0 }).max_tokens).toBe(1)
+    expect(buildOpenAIChatBody({ model: "deepseek-flash", messages: msg, maxTokens: Number.NaN }).max_tokens).toBe(512)
+    expect(buildOpenAIChatBody({ model: "deepseek-flash", messages: msg, temperature: 99 }).temperature).toBe(2)
+    expect(buildOpenAIChatBody({ model: "deepseek-flash", messages: msg, temperature: -1 }).temperature).toBe(0)
+    expect(
+      buildOpenAIChatBody({ model: "deepseek-flash", messages: msg, temperature: Number.NaN }).temperature,
+    ).toBeUndefined()
+  })
+})

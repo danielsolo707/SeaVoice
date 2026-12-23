@@ -28,6 +28,17 @@ fn get_daemon_url() -> String {
     "http://127.0.0.1:8787".to_string()
 }
 
+/// Per-install daemon auth token, delivered to the UI over Tauri IPC only.
+/// Mutating daemon endpoints require it; web pages never see it.
+#[tauri::command]
+fn get_daemon_token(state: tauri::State<'_, OverlayLockState>) -> Option<String> {
+    state
+        .daemon
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|d| d.auth_token.clone()))
+}
+
 fn position_overlay_for_style(win: &tauri::WebviewWindow, style: &str) {
     let (w, h): (f64, f64) = if style == "stream" {
         (520.0, 340.0)
@@ -421,6 +432,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_daemon_url,
+            get_daemon_token,
             toggle_overlay,
             set_overlay_visible,
             set_overlay_style_geometry,

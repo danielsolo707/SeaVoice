@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "seavoice", version, about = "SeaVoice — Local & Cloud Live Translation, Dictation, Meetings, OCR, Dubbing & Lip-Sync")]
+#[command(name = "seavoice", version, about = "SeaVoice — Real-Time Live Subtitle Translation (local & cloud)")]
 struct Cli {
     /// Custom SeaVoice data directory
     #[arg(long)]

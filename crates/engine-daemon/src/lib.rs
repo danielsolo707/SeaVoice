@@ -3,7 +3,7 @@
 //! - Real WASAPI dual-channel audio capture + live RMS/VAD telemetry SSE
 //! - Real Windows DPAPI Credential Vault + OpenCode-compatible multi-provider translator
 //! - Real SQLite WAL + FTS5 BM25 history & SRT/Markdown export
-//! - Real AnkiConnect v6 client + Win32 Paste-at-Cursor + Local Model downloader
+//! - Real AnkiConnect v6 client + Local Model downloader
 //! - Real read-only MCP (Model Context Protocol) JSON-RPC stdio server
 
 pub mod features;
@@ -12,19 +12,16 @@ pub mod pipeline;
 pub mod worker_supervisor;
 
 use axum::{
-    extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
-        Path as AxumPath, Query, State,
-    },
-    http::{header, HeaderMap, Method, StatusCode},
+    extract::{Path as AxumPath, Query, Request, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode},
+    middleware::Next,
     response::{
         sse::{Event, KeepAlive, Sse},
-        Html, IntoResponse, Json,
+        Html, IntoResponse, Json, Response,
     },
     routing::{delete, get, post},
     Router,
 };
-use base64::Engine;
 use engine_audio::{list_audio_devices, AudioDeviceInfo, AudioTelemetry, CaptureSession, CapturedSegment};
 use engine_core::{
     redact_secrets, HypothesisBuffer, LanguageConsensusLock, LruTranslationCache, MaxSpeechMode,
@@ -35,24 +32,16 @@ use engine_local_models::{
 };
 use engine_native_win::{
     bmp_to_png_bytes, capture_screen_region_bmp, default_app_rules, get_autostart_enabled,
-    get_foreground_window_info, local_lan_ip, paste_text_at_cursor, pick_media_file_interactive,
-    pick_screen_region_interactive, probe_local_hardware, run_windows_native_ocr_bmp,
-    set_autostart_enabled, set_system_audio_ducking, AppAwareRule, GlobalHotkeyHandle,
-    HardwareProfile, HoldToSpeakHandle, OcrFrameGate, ProviderCredential, SecureVault,
+    get_foreground_window_info, local_lan_ip, pick_media_file_interactive, probe_local_hardware,
+    set_autostart_enabled, set_system_audio_ducking, AppAwareRule, HardwareProfile,
+    ProviderCredential, SecureVault,
 };
 use engine_storage::{render_markdown, render_srt, SeaVoiceStore};
 use futures_util::stream::Stream;
 use parking_lot::Mutex;
-use features::{
-    load_persisted_settings, ocr_loop_status, run_vlm_ocr_and_translate, save_persisted_settings,
-    start_ocr_loop, stop_ocr_loop, summarize_meeting_session, synthesize_speech_audio,
-    translate_dub_cues, DubTranslateCuesReq, OcrLoopConfig, OcrLoopHandle, SpeakReq,
-};
+use features::{load_persisted_settings, save_persisted_settings};
 use pipeline::{process_captured_segment, PipelineConfig};
-use worker_supervisor::{
-    build_colab_bootstrap, discover_llama_server, probe_worker_health, provision_serverless_gpu,
-    LocalLlmServerManager, LocalWorkerManager, WorkerRuntimeConfig,
-};
+use worker_supervisor::{discover_llama_server, LocalLlmServerManager, WorkerRuntimeConfig};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
@@ -71,7 +60,7 @@ use std::{
 };
 use tokio::sync::broadcast;
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSubtitleLine {
@@ -190,18 +179,12 @@ pub struct DaemonState {
     pub download_tx: broadcast::Sender<DownloadProgress>,
     pub download_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub pipeline_cfg: Mutex<PipelineConfig>,
-    pub ocr_gate: Mutex<OcrFrameGate>,
-    pub ocr_loop: Mutex<Option<OcrLoopHandle>>,
     pub recent: Mutex<Vec<LiveSubtitleLine>>,
     pub app_rules: Mutex<Vec<AppAwareRule>>,
     pub capture: Mutex<LiveCaptureHandles>,
-    pub worker_mgr: Mutex<LocalWorkerManager>,
     pub llm_mgr: Mutex<LocalLlmServerManager>,
     pub worker_cfg: Mutex<WorkerRuntimeConfig>,
     pub transcribe: Arc<engine_transcribe::TranscribeEngine>,
-    pub dictate_hotkey: Mutex<Option<GlobalHotkeyHandle>>,
-    pub dictate_hold: Mutex<Option<HoldToSpeakHandle>>,
-    pub dictate_active: Arc<AtomicBool>,
     pub last_pipeline_error: Mutex<Option<String>>,
     pub overlay_prefs: Mutex<OverlayPrefs>,
     pub hardware_cache: Mutex<Option<(Instant, HardwareProfile)>>,
@@ -217,6 +200,10 @@ pub struct DaemonState {
     pub diag_seq: AtomicU64,
     pub allow_lan: bool,
     pub port: Mutex<u16>,
+    /// Per-install random token required on every mutating endpoint.
+    /// Only the Tauri UI learns it (via IPC); a web page in the user's
+    /// browser never sees it, so it cannot drive the daemon.
+    pub auth_token: String,
 }
 
 impl DaemonState {
@@ -262,6 +249,7 @@ impl DaemonState {
             .map(|s| s.overlay.clone())
             .unwrap_or_default();
 
+        let auth_token = load_or_create_daemon_token(&data_dir);
         let state = Arc::new(Self {
             vault: SecureVault::new(data_dir.join("vault.json")),
             models: LocalModelStore::new(data_dir.join("models")),
@@ -275,8 +263,6 @@ impl DaemonState {
             download_tx,
             download_cancels: Mutex::new(HashMap::new()),
             pipeline_cfg: Mutex::new(init_pipe),
-            ocr_gate: Mutex::new(OcrFrameGate::default()),
-            ocr_loop: Mutex::new(None),
             recent: Mutex::new(Vec::new()),
             app_rules: Mutex::new(default_app_rules()),
             capture: Mutex::new(LiveCaptureHandles {
@@ -285,13 +271,9 @@ impl DaemonState {
                 active_session_id: None,
                 target_app: None,
             }),
-            worker_mgr: Mutex::new(LocalWorkerManager::default()),
             llm_mgr: Mutex::new(LocalLlmServerManager::default()),
             worker_cfg: Mutex::new(init_worker),
             transcribe: Arc::new(engine_transcribe::TranscribeEngine::default()),
-            dictate_hotkey: Mutex::new(None),
-            dictate_hold: Mutex::new(None),
-            dictate_active: Arc::new(AtomicBool::new(false)),
             last_pipeline_error: Mutex::new(None),
             overlay_prefs: Mutex::new(init_overlay),
             hardware_cache: Mutex::new(None),
@@ -307,6 +289,7 @@ impl DaemonState {
             diag_seq: AtomicU64::new(1),
             allow_lan,
             port: Mutex::new(8787),
+            auth_token,
         });
 
         let prereq = live_pro::detect_system_prereqs(&state.data_dir);
@@ -487,6 +470,229 @@ pub fn host_allowed(host: Option<&str>, allow_lan: bool) -> bool {
         }
     }
     false
+}
+
+// ── Daemon request guard (audit 2026-12-23, critical findings 1-3) ──
+//
+// Threat model: the daemon listens on 127.0.0.1, but any web page the user
+// opens can still POST to it. Host checks do not stop that (the browser
+// sends the correct Host itself). Three layers close it:
+//   1. Origin allowlist — only the Tauri webview, localhost dev servers,
+//      the daemon's own OBS/companion pages, and (with --allow-lan) private
+//      LAN origins may talk to the API at all.
+//   2. Sec-Fetch-Site: cross-site requests without an allowlisted Origin
+//      are rejected outright.
+//   3. A per-install random token (stored in the data dir, handed to the
+//      Tauri UI over IPC only) is required on every mutating request.
+
+pub const DAEMON_TOKEN_HEADER: &str = "x-seavoice-token";
+
+fn daemon_token_path(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("daemon-token.txt")
+}
+
+/// Load the per-install daemon token, creating it from OS randomness on
+/// first run. Falls back to an ephemeral token if the file cannot be
+/// written (auth still enforced; only persistence is lost).
+pub fn load_or_create_daemon_token(data_dir: &std::path::Path) -> String {
+    let path = daemon_token_path(data_dir);
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let token = existing.trim().to_string();
+        if token.len() >= 32 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return token;
+        }
+    }
+    let bytes = engine_native_win::os_random_bytes(32).unwrap_or_else(|_| {
+        // Last-resort entropy mix; still per-install and unguessable from
+        // a web page, but OS RNG above is the expected path.
+        let seed = format!(
+            "{}:{}:{:?}",
+            std::process::id(),
+            unix_now(),
+            data_dir
+        );
+        let mut out = Vec::with_capacity(32);
+        let mut acc = seed.into_bytes();
+        while out.len() < 32 {
+            acc = acc.iter().map(|b| b.wrapping_mul(31).wrapping_add(17)).collect();
+            out.extend_from_slice(&acc);
+        }
+        out.truncate(32);
+        out
+    });
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let _ = std::fs::create_dir_all(data_dir);
+    if std::fs::write(&path, &token).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    token
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Origins allowed to call the daemon API. `None` (no Origin header, e.g.
+/// curl or the OBS page's same-origin fetch in some browsers) is handled by
+/// the caller; this only judges a present Origin value.
+pub fn origin_allowed(origin: &str, allow_lan: bool) -> bool {
+    let origin = origin.trim().to_ascii_lowercase();
+    // Tauri webview origins (Windows / macOS-Linux) and the custom scheme.
+    if matches!(
+        origin.as_str(),
+        "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost"
+    ) {
+        return true;
+    }
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    // Origin is scheme://host[:port] with no path; reject anything else.
+    if rest.contains('/') || rest.contains('@') {
+        return false;
+    }
+    let host = if let Some(v6) = rest.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        rest.split(':').next().unwrap_or("")
+    };
+    if matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return true;
+    }
+    if allow_lan {
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            return match ip {
+                std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
+                std::net::IpAddr::V6(v6) => v6.is_loopback(),
+            };
+        }
+    }
+    false
+}
+
+fn request_has_valid_token(headers: &HeaderMap, expected: &str) -> bool {
+    if let Some(v) = headers
+        .get(DAEMON_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        if constant_time_eq(v.trim().as_bytes(), expected.as_bytes()) {
+            return true;
+        }
+    }
+    if let Some(v) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(bearer) = v.strip_prefix("Bearer ") {
+            return constant_time_eq(bearer.trim().as_bytes(), expected.as_bytes());
+        }
+    }
+    false
+}
+
+fn is_mutating(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
+}
+
+/// Router-wide guard; see the threat-model comment above.
+async fn daemon_guard(
+    State(st): State<Arc<DaemonState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // CORS preflight is answered by the CORS layer with the same origin
+    // allowlist; do not block it here or the Tauri UI cannot call us.
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    let headers = req.headers();
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if let Some(origin) = origin {
+        if !origin_allowed(origin, st.allow_lan) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "origin not allowed" })),
+            )
+                .into_response();
+        }
+    }
+    let sec_fetch_site = headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if sec_fetch_site == "cross-site" && origin.is_none() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "cross-site request blocked" })),
+            )
+            .into_response();
+    }
+    if is_mutating(req.method()) && !request_has_valid_token(headers, &st.auth_token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "error": "daemon token required: mutating endpoints need the per-install X-SeaVoice-Token header"
+            })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+/// True when `candidate` is the configured worker endpoint, i.e. the one
+/// address the stored worker token was issued for.
+fn same_worker_endpoint(candidate: &str, configured: &str) -> bool {
+    candidate.trim().trim_end_matches('/').eq_ignore_ascii_case(
+        configured.trim().trim_end_matches('/'),
+    )
+}
+
+/// Reject proxy targets that are never a legitimate worker: non-http(s)
+/// schemes, cloud metadata endpoints, and link-local addresses (SSRF).
+fn worker_target_blocked(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    else {
+        return true;
+    };
+    let host = if let Some(v6) = rest.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        rest.split(['/', ':', '?', '#']).next().unwrap_or("")
+    };
+    if host == "metadata.google.internal" || host == "metadata" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_unspecified() || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        }
+    } else {
+        false
+    }
 }
 
 fn unix_now() -> f64 {
@@ -904,7 +1110,7 @@ async fn api_vault_delete(
     Json(json!({ "ok": true, "removed": removed })).into_response()
 }
 
-// ── Live Multi-Provider Translator & Dictate Paste-at-Cursor ──
+// ── Live Multi-Provider Translator ──
 
 #[derive(Deserialize)]
 struct TranslateApiReq {
@@ -1137,65 +1343,6 @@ async fn api_translate(
 }
 
 #[derive(Deserialize)]
-struct DictatePasteReq {
-    text: String,
-    translate: Option<bool>,
-    provider_id: Option<String>,
-    target_lang: Option<String>,
-}
-
-async fn api_dictate_paste(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    Json(req): Json<DictatePasteReq>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let mut final_text = req.text.clone();
-    let fg = get_foreground_window_info(&st.app_rules.lock().clone());
-    let mut eff_target = req.target_lang.unwrap_or_else(|| "en".into());
-    let mut eff_glossary = st.pipeline_cfg.lock().vocabulary.clone();
-    let mut matched_rule_name: Option<String> = None;
-    if let Some(rule) = fg.matched_rule {
-        matched_rule_name = Some(format!("{} ({})", fg.process_name, rule.prompt_preset));
-        if eff_target == "auto" && !rule.target_lang.is_empty() && rule.target_lang != "same" {
-            eff_target = rule.target_lang;
-        }
-        eff_glossary = format!("{eff_glossary} | AppTone: {}", rule.prompt_preset);
-    }
-    if req.translate.unwrap_or(false) {
-        let pipe_prov = st.pipeline_cfg.lock().translation_provider_id.clone();
-        let tr_req = TranslateApiReq {
-            provider_id: req.provider_id.unwrap_or(pipe_prov),
-            model: None,
-            base_url: None,
-            api_key: None,
-            text: req.text,
-            source_lang: Some("auto".into()),
-            target_lang: eff_target,
-            glossary: Some(eff_glossary),
-            publish: Some(false),
-        };
-        if let Ok(tr) = execute_translation(&st, &tr_req).await {
-            if !tr.is_empty() {
-                final_text = tr;
-            }
-        }
-    }
-    match paste_text_at_cursor(&final_text) {
-        Ok(()) => Json(json!({ "ok": true, "pasted": final_text, "app_rule": matched_rule_name })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-// ── Real AnkiConnect v6 Endpoints ──
-
-#[derive(Deserialize)]
 struct AnkiReq {
     url: Option<String>,
     deck: Option<String>,
@@ -1283,7 +1430,7 @@ async fn api_anki_add(
     }
 }
 
-// ── Pipeline Config, Local Model Downloads (SSE), & Real Windows Screen OCR ──
+// ── Pipeline Config & Local Model Downloads (SSE) ──
 
 async fn api_pipeline_get(
     State(st): State<Arc<DaemonState>>,
@@ -1427,232 +1574,6 @@ async fn api_models_progress(
     Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
 }
 
-#[derive(Deserialize)]
-struct OcrRegionReq {
-    x: i32,
-    y: i32,
-    width: i32,
-    height: i32,
-    engine: Option<String>, // "windows-ocr" | "rapidocr" | "vlm"
-    multimodal_context: Option<bool>,
-    source_lang: Option<String>,
-    target_lang: Option<String>,
-    translate: Option<bool>,
-    force: Option<bool>,
-}
-
-async fn api_ocr_pick_region(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let res = tokio::task::spawn_blocking(pick_screen_region_interactive)
-        .await
-        .unwrap_or_else(|e| Err(engine_native_win::NativeError::Os(e.to_string())));
-    match res {
-        Ok(Some((x, y, width, height))) => {
-            Json(json!({ "ok": true, "picked": true, "x": x, "y": y, "width": width, "height": height }))
-                .into_response()
-        }
-        Ok(None) => Json(json!({ "ok": true, "picked": false })).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-async fn api_ocr_region(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    Json(req): Json<OcrRegionReq>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let t0 = Instant::now();
-    let bmp = match capture_screen_region_bmp(req.x, req.y, req.width, req.height) {
-        Ok(b) => b,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-
-    let changed = req.force.unwrap_or(false) || st.ocr_gate.lock().should_run_ocr(&bmp);
-    if !changed {
-        return Json(json!({
-            "ok": true,
-            "changed": false,
-            "ocr_text": "",
-            "translation": "",
-            "elapsed_ms": t0.elapsed().as_millis()
-        }))
-        .into_response();
-    }
-
-    let engine = req.engine.as_deref().unwrap_or("windows-ocr");
-    let target = req
-        .target_lang
-        .clone()
-        .unwrap_or_else(|| st.pipeline_cfg.lock().target_language.clone());
-
-    if engine == "rapidocr" {
-        let png = match bmp_to_png_bytes(&bmp) {
-            Ok(p) => p,
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": e.to_string() })),
-                )
-                    .into_response();
-            }
-        };
-        let cfg = st.worker_cfg.lock().clone();
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
-        let mut req_b = st
-            .http
-            .post(format!("{}/jobs", cfg.endpoint_url.trim_end_matches('/')))
-            .timeout(Duration::from_secs(30))
-            .json(&json!({
-                "kind": "rapidocr",
-                "modelId": "rapidocr-onnx",
-                "params": { "image_b64": b64 }
-            }));
-        if !cfg.auth_token.is_empty() {
-            req_b = req_b.bearer_auth(&cfg.auth_token);
-        }
-        match req_b.send().await {
-            Ok(r) if r.status().is_success() => {
-                let body: Value = r.json().await.unwrap_or_default();
-                let ocr_text = body["outputs"]["ocr_text"].as_str().unwrap_or("").to_string();
-                let mut translation = String::new();
-                if req.translate.unwrap_or(true) && !ocr_text.trim().is_empty() {
-                    let pcfg = st.pipeline_cfg.lock().clone();
-                    let tr_req = TranslateApiReq {
-                        provider_id: pcfg.translation_provider_id,
-                        model: Some(pcfg.translation_model),
-                        base_url: None,
-                        api_key: None,
-                        text: ocr_text.clone(),
-                        source_lang: req.source_lang.clone(),
-                        target_lang: target,
-                        glossary: Some(pcfg.vocabulary),
-                        publish: Some(false),
-                    };
-                    if let Ok(tr) = execute_translation(&st, &tr_req).await {
-                        translation = tr;
-                    }
-                }
-                return Json(json!({
-                    "ok": true,
-                    "changed": true,
-                    "engine": "rapidocr-onnx",
-                    "ocr_text": ocr_text,
-                    "translation": translation,
-                    "elapsed_ms": t0.elapsed().as_millis()
-                }))
-                .into_response();
-            }
-            _ => {
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(json!({ "ok": false, "engine": "rapidocr-onnx", "error": "Start Local GPU Worker to run RapidOCR ONNX" })),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    if engine == "vlm" || req.multimodal_context.unwrap_or(false) && engine != "windows-ocr" {
-        match bmp_to_png_bytes(&bmp) {
-            Ok(png) => {
-                match run_vlm_ocr_and_translate(&st, &png, &target, req.translate.unwrap_or(true), None).await {
-                    Ok((ocr_text, translation)) => {
-                        return Json(json!({
-                            "ok": true,
-                            "changed": true,
-                            "engine": "vlm",
-                            "ocr_text": ocr_text,
-                            "translation": translation,
-                            "elapsed_ms": t0.elapsed().as_millis()
-                        }))
-                        .into_response();
-                    }
-                    Err(e) => {
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            Json(json!({ "ok": false, "engine": "vlm", "error": e })),
-                        )
-                            .into_response();
-                    }
-                }
-            }
-            Err(e) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": e.to_string() })),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    let lang_opt = req.source_lang.clone();
-    let ocr_res =
-        tokio::task::spawn_blocking(move || run_windows_native_ocr_bmp(&bmp, lang_opt.as_deref()))
-            .await
-            .unwrap_or_else(|e| Err(engine_native_win::NativeError::Os(e.to_string())));
-
-    let ocr_text = match ocr_res {
-        Ok(txt) => txt,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "ok": false, "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    };
-
-    let mut translation = String::new();
-    if req.translate.unwrap_or(true) && !ocr_text.trim().is_empty() {
-        let cfg = st.pipeline_cfg.lock().clone();
-        let tr_req = TranslateApiReq {
-            provider_id: cfg.translation_provider_id,
-            model: Some(cfg.translation_model),
-            base_url: None,
-            api_key: None,
-            text: ocr_text.clone(),
-            source_lang: req.source_lang.clone(),
-            target_lang: target,
-            glossary: Some(cfg.vocabulary),
-            publish: Some(false),
-        };
-        if let Ok(tr) = execute_translation(&st, &tr_req).await {
-            translation = tr;
-        }
-    }
-
-    Json(json!({
-        "ok": true,
-        "changed": true,
-        "engine": engine,
-        "ocr_text": ocr_text,
-        "translation": translation,
-        "elapsed_ms": t0.elapsed().as_millis()
-    }))
-    .into_response()
-}
-
-// ── Local Models Manifest & GPU Worker Proxy ──
-
 async fn api_models_installed(
     State(st): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -1707,7 +1628,6 @@ async fn api_worker_status(
         "engine": "transcribe.cpp (pure Rust)",
         "local_pid": std::process::id(),
         "local_port": Value::Null,
-        "python_path": Value::Null,
         "backend": eng_status.backend,
         "vad_loaded": eng_status.vad_loaded,
         "endpoint_url": "in-process://transcribe.cpp",
@@ -1718,432 +1638,6 @@ async fn api_worker_status(
     }))
     .into_response()
 }
-
-#[derive(Deserialize, Default)]
-struct WorkerStartReq {
-    port: Option<u16>,
-}
-
-async fn api_worker_start(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    body: Option<Json<WorkerStartReq>>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let preferred_port = body.and_then(|b| b.0.port);
-    let started = {
-        let mut mgr = st.worker_mgr.lock();
-        mgr.start(preferred_port)
-    };
-    let (port, token, python) = match started {
-        Ok(res) => res,
-        Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "ok": false, "error": e })))
-                .into_response()
-        }
-    };
-    let url = format!("http://127.0.0.1:{port}");
-    {
-        let mut cfg = st.worker_cfg.lock();
-        cfg.backend = "local".into();
-        cfg.endpoint_url = url.clone();
-        cfg.auth_token = token.clone();
-    }
-    {
-        st.pipeline_cfg.lock().worker_url = url.clone();
-    }
-    st.worker_expected_running.store(true, Ordering::Relaxed);
-    *st.worker_health_cache.lock() = None;
-
-    // Poll /health for up to 6 seconds until the supervised Python CUDA worker is ready
-    let mut health = None;
-    for _ in 0..30 {
-        if let Some(h) = probe_worker_health(&st.http, &url, &token).await {
-            health = Some(h);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    *st.worker_health_cache.lock() = Some((Instant::now(), url.clone(), health.clone()));
-
-    Json(json!({
-        "ok": health.is_some(),
-        "endpoint_url": url,
-        "port": port,
-        "python_path": python.to_string_lossy(),
-        "health": health,
-    }))
-    .into_response()
-}
-
-async fn api_worker_stop(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let cfg = st.worker_cfg.lock().clone();
-    st.worker_expected_running.store(false, Ordering::Relaxed);
-    let stopped_local = st.worker_mgr.lock().stop();
-    *st.worker_health_cache.lock() = None;
-    if !stopped_local && cfg.backend != "local" && !cfg.endpoint_url.is_empty() {
-        let mut req = st
-            .http
-            .post(format!("{}/shutdown", cfg.endpoint_url.trim_end_matches('/')))
-            .timeout(Duration::from_secs(3));
-        if !cfg.auth_token.is_empty() {
-            req = req.bearer_auth(&cfg.auth_token);
-        }
-        let _ = req.send().await;
-    }
-    Json(json!({ "ok": true, "stopped_local": stopped_local })).into_response()
-}
-
-#[derive(Deserialize)]
-struct WorkerConnectReq {
-    backend: String,
-    endpoint_url: String,
-    auth_token: Option<String>,
-    budget_cap_usd: Option<f32>,
-    idle_shutdown_min: Option<u32>,
-}
-
-async fn api_worker_connect(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    Json(req): Json<WorkerConnectReq>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let url = req.endpoint_url.trim().trim_end_matches('/').to_string();
-    let token = req.auth_token.unwrap_or_default();
-    {
-        let mut cfg = st.worker_cfg.lock();
-        cfg.backend = req.backend.clone();
-        if !url.is_empty() {
-            cfg.endpoint_url = url.clone();
-        }
-        cfg.auth_token = token.clone();
-        if let Some(cap) = req.budget_cap_usd {
-            cfg.budget_cap_usd = cap;
-        }
-        if let Some(idle) = req.idle_shutdown_min {
-            cfg.idle_shutdown_min = idle;
-        }
-    }
-    if !url.is_empty() {
-        st.pipeline_cfg.lock().worker_url = url.clone();
-    }
-    save_persisted_settings(&st);
-    *st.worker_health_cache.lock() = None;
-    let health = if url.is_empty() {
-        None
-    } else {
-        let h = probe_worker_health(&st.http, &url, &token).await;
-        *st.worker_health_cache.lock() = Some((Instant::now(), url.clone(), h.clone()));
-        h
-    };
-    Json(json!({
-        "ok": true,
-        "reachable": health.is_some(),
-        "endpoint_url": url,
-        "health": health,
-    }))
-    .into_response()
-}
-
-#[derive(Deserialize, Default)]
-struct ColabQuery {
-    idle_min: Option<u32>,
-}
-
-async fn api_worker_colab_bootstrap(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    Query(q): Query<ColabQuery>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let idle = q.idle_min.unwrap_or_else(|| st.worker_cfg.lock().idle_shutdown_min);
-    Json(build_colab_bootstrap(idle)).into_response()
-}
-
-async fn api_dictate_status(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let tap_armed = st.dictate_hotkey.lock().is_some();
-    let hold_label = st
-        .dictate_hold
-        .lock()
-        .as_ref()
-        .map(|h| h.trigger_label.clone());
-    let armed = tap_armed || hold_label.is_some();
-    let mode = if hold_label.is_some() { "hold" } else { "tap" };
-    let shortcut = hold_label.unwrap_or_else(|| "Ctrl + Alt + Space".into());
-    let active = st.dictate_active.load(Ordering::Relaxed);
-    let paste_on_you = st.pipeline_cfg.lock().dictate_paste_on_you;
-    Json(json!({
-        "ok": true,
-        "hotkey_armed": armed,
-        "mode": mode,
-        "shortcut": shortcut,
-        "dictating": active,
-        "paste_on_you": paste_on_you,
-    }))
-    .into_response()
-}
-
-#[derive(Deserialize, Default)]
-struct HotkeyToggleReq {
-    enable: Option<bool>,
-    mode: Option<String>, // "hold" | "tap"
-    middle_mouse: Option<bool>,
-}
-
-async fn api_dictate_hotkey_toggle(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    body: Option<Json<HotkeyToggleReq>>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let req = body.map(|b| b.0).unwrap_or_default();
-    let currently_armed = st.dictate_hotkey.lock().is_some() || st.dictate_hold.lock().is_some();
-    let want_enable = req.enable.unwrap_or(!currently_armed);
-
-    // Always clear any previous listener first
-    if let Some(mut h) = st.dictate_hotkey.lock().take() {
-        h.stop();
-    }
-    if let Some(mut h) = st.dictate_hold.lock().take() {
-        h.stop();
-    }
-    st.dictate_active.store(false, Ordering::Relaxed);
-
-    if !want_enable {
-        return Json(json!({ "ok": true, "hotkey_armed": false, "shortcut": "Ctrl + Alt + Space" }))
-            .into_response();
-    }
-
-    let mode = req.mode.unwrap_or_else(|| "hold".into());
-    if mode == "hold" {
-        let weak_press = Arc::downgrade(&st);
-        let weak_rel = Arc::downgrade(&st);
-        let on_press = Arc::new(move || {
-            let Some(state) = weak_press.upgrade() else {
-                return;
-            };
-            state.dictate_active.store(true, Ordering::SeqCst);
-            state.pipeline_cfg.lock().dictate_paste_on_you = true;
-            let mut cap = state.capture.lock();
-            if cap.mic.is_none() {
-                if let Ok(sess) = CaptureSession::start(
-                    None,
-                    SpeakerChannel::You,
-                    0.015,
-                    MaxSpeechMode::Auto,
-                    state.telemetry_tx.clone(),
-                    state.segment_tx.clone(),
-                ) {
-                    cap.mic = Some(sess);
-                }
-            }
-        });
-        let on_release = Arc::new(move || {
-            let Some(state) = weak_rel.upgrade() else {
-                return;
-            };
-            state.dictate_active.store(false, Ordering::SeqCst);
-            let mut cap = state.capture.lock();
-            if let Some(mut sess) = cap.mic.take() {
-                sess.stop();
-            }
-        });
-        let handle = HoldToSpeakHandle::start(req.middle_mouse.unwrap_or(false), on_press, on_release);
-        let label = handle.trigger_label.clone();
-        *st.dictate_hold.lock() = Some(handle);
-        return Json(json!({ "ok": true, "hotkey_armed": true, "mode": "hold", "shortcut": label }))
-            .into_response();
-    }
-
-    let state_weak = Arc::downgrade(&st);
-    let cb = Arc::new(move || {
-        let Some(state) = state_weak.upgrade() else {
-            return;
-        };
-        let was_active = state.dictate_active.fetch_xor(true, Ordering::SeqCst);
-        let now_active = !was_active;
-        state.pipeline_cfg.lock().dictate_paste_on_you = now_active;
-        let mut cap = state.capture.lock();
-        if now_active {
-            if cap.mic.is_none() {
-                if let Ok(sess) = CaptureSession::start(
-                    None,
-                    SpeakerChannel::You,
-                    0.015,
-                    MaxSpeechMode::Auto,
-                    state.telemetry_tx.clone(),
-                    state.segment_tx.clone(),
-                ) {
-                    cap.mic = Some(sess);
-                }
-            }
-        } else if let Some(mut sess) = cap.mic.take() {
-            sess.stop();
-        }
-    });
-
-    match GlobalHotkeyHandle::register_ctrl_alt_space(cb) {
-        Ok(handle) => {
-            let label = handle.shortcut_label.clone();
-            *st.dictate_hotkey.lock() = Some(handle);
-            Json(json!({ "ok": true, "hotkey_armed": true, "mode": "tap", "shortcut": label }))
-                .into_response()
-        }
-        Err(e) => (
-            StatusCode::CONFLICT,
-            Json(json!({ "ok": false, "hotkey_armed": false, "error": e.to_string() })),
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Deserialize)]
-struct WorkerProxyReq {
-    worker_url: Option<String>,
-    token: Option<String>,
-    kind: String,
-    model_id: String,
-    params: Value,
-}
-
-async fn api_worker_proxy(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    Json(req): Json<WorkerProxyReq>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let cfg = st.worker_cfg.lock().clone();
-    let base = req
-        .worker_url
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| cfg.endpoint_url.clone());
-    let token = req
-        .token
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| (!cfg.auth_token.is_empty()).then_some(cfg.auth_token));
-    let url = format!("{}/jobs", base.trim_end_matches('/'));
-    let mut builder = st
-        .http
-        .post(&url)
-        .timeout(Duration::from_secs(180))
-        .json(&json!({
-            "kind": req.kind,
-            "modelId": req.model_id,
-            "params": req.params,
-        }));
-    if let Some(tok) = token {
-        builder = builder.bearer_auth(tok);
-    }
-    match builder.send().await {
-        Ok(r) => {
-            let status = StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::OK);
-            let body: Value = r.json().await.unwrap_or_else(|_| json!({ "error": "invalid json" }));
-            (status, Json(body)).into_response()
-        }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "error": format!("GPU worker unreachable at {base}: {e}") })),
-        )
-            .into_response(),
-    }
-}
-
-// ── Phase 5 Endpoints: Continuous OCR Loop, 3-Pass Dub Translation, AI Meeting Chapters, Live TTS ──
-
-async fn api_ocr_loop_start(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    Json(cfg): Json<OcrLoopConfig>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    Json(start_ocr_loop(st, cfg)).into_response()
-}
-
-async fn api_ocr_loop_stop(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let stopped = stop_ocr_loop(&st);
-    Json(json!({ "ok": true, "stopped": stopped })).into_response()
-}
-
-async fn api_ocr_loop_status(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    Json(ocr_loop_status(&st)).into_response()
-}
-
-async fn api_dub_translate_cues(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    Json(req): Json<DubTranslateCuesReq>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    Json(translate_dub_cues(&st, req).await).into_response()
-}
-
-#[derive(Deserialize)]
-struct MeetingSummarizeReq {
-    session_id: i64,
-}
-
-async fn api_meetings_summarize(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    Json(req): Json<MeetingSummarizeReq>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    Json(summarize_meeting_session(&st, req.session_id).await).into_response()
-}
-
-async fn api_tts_speak(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    Json(req): Json<SpeakReq>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    Json(synthesize_speech_audio(&st, req).await).into_response()
-}
-
-// ── Phase 6 Endpoints: Audio Ducking, Autostart, Local llama-server, Colab WS, RunPod/Modal Provision, Media Stream ──
 
 #[derive(Deserialize)]
 struct DuckReq {
@@ -2291,96 +1785,6 @@ async fn api_llm_stop(
 }
 
 #[derive(Deserialize)]
-struct WorkerProvisionReq {
-    backend: String, // "runpod" | "modal"
-    gpu_type: Option<String>,
-    endpoint_url: Option<String>,
-}
-
-async fn api_worker_provision(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    Json(req): Json<WorkerProvisionReq>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let key = st
-        .vault
-        .get_provider(&req.backend)
-        .ok()
-        .flatten()
-        .map(|c| c.api_key)
-        .unwrap_or_default();
-    let gpu = req.gpu_type.as_deref().unwrap_or("NVIDIA L4");
-    match provision_serverless_gpu(&st.http, &req.backend, &key, gpu, req.endpoint_url.as_deref()).await {
-        Ok(v) => Json(v).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": e })),
-        )
-            .into_response(),
-    }
-}
-
-/// Real In-App Colab WebSocket Handshake Server (`colab-mcp` pattern):
-/// Remote Colab worker connects here, sends `{ "type":"worker_ready", "endpoint_url":"...", "token":"..." }`
-/// and SeaVoice binds it live with zero manual copy-paste!
-async fn api_cloud_ws(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    ws: WebSocketUpgrade,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    ws.on_upgrade(move |socket| handle_cloud_ws(st, socket))
-        .into_response()
-}
-
-async fn handle_cloud_ws(st: Arc<DaemonState>, mut socket: WebSocket) {
-    let _ = socket
-        .send(Message::Text(
-            json!({ "type": "seavoice_hello", "version": env!("CARGO_PKG_VERSION") })
-                .to_string()
-                .into(),
-        ))
-        .await;
-    while let Some(Ok(msg)) = socket.recv().await {
-        if let Message::Text(txt) = msg {
-            if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                if val["type"].as_str() == Some("worker_ready") {
-                    if let Some(ep) = val["endpoint_url"].as_str().filter(|s| !s.trim().is_empty()) {
-                        let tok = val["token"].as_str().unwrap_or("").to_string();
-                        {
-                            let mut cfg = st.worker_cfg.lock();
-                            cfg.backend = "colab-bridge".into();
-                            cfg.endpoint_url = ep.trim_end_matches('/').to_string();
-                            if !tok.is_empty() {
-                                cfg.auth_token = tok;
-                            }
-                        }
-                        st.pipeline_cfg.lock().worker_url = ep.trim_end_matches('/').to_string();
-                        save_persisted_settings(&st);
-                        let _ = socket
-                            .send(Message::Text(
-                                json!({ "type": "bound", "ok": true, "endpoint_url": ep })
-                                    .to_string()
-                                    .into(),
-                            ))
-                            .await;
-                    }
-                } else if val["type"].as_str() == Some("ping") {
-                    let _ = socket
-                        .send(Message::Text(json!({ "type": "pong" }).to_string().into()))
-                        .await;
-                }
-            }
-        }
-    }
-}
-
-#[derive(Deserialize)]
 struct MediaFileQuery {
     path: String,
 }
@@ -2396,7 +1800,18 @@ async fn api_media_file(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    let p = PathBuf::from(&q.path);
+    // Only files inside the SeaVoice data dir may be streamed. The path
+    // used to be arbitrary, so any local media file could be exfiltrated
+    // chunk by chunk through this endpoint.
+    let Ok(data_root) = std::fs::canonicalize(&st.data_dir) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Ok(p) = std::fs::canonicalize(PathBuf::from(&q.path)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !p.starts_with(&data_root) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let ext = p
         .extension()
         .and_then(|e| e.to_str())
@@ -3527,7 +2942,7 @@ async fn api_local_bootstrap(
         return Json(json!({
             "ok": true,
             "in_progress": true,
-            "gpu_worker_ready": st.worker_mgr.lock().is_running(),
+            "gpu_worker_ready": true,
             "lmstudio_ready": false,
             "warnings": [],
             "config": st.pipeline_cfg.lock().clone(),
@@ -3714,34 +3129,6 @@ async fn api_models_install_runtime(
         return code.into_response();
     }
     match req.runtime.as_str() {
-        "htdemucs-weights" => {
-            let st_c = st.clone();
-            tokio::spawn(async move {
-                let res = st_c
-                    .models
-                    .download_verified(
-                        "htdemucs",
-                        &["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th".into()],
-                        "separation/htdemucs/955717e8-8726e21a.th",
-                        None,
-                        Some(&st_c.download_tx),
-                        None,
-                    )
-                    .await;
-                if let Ok((dest, digest, sz)) = res {
-                    let _ = st_c.models.record_installed(InstalledModelRecord {
-                        id: "htdemucs".into(),
-                        category: "separation".into(),
-                        runtime: "uv-gpu-worker".into(),
-                        quant: "FP16".into(),
-                        file_path: dest.to_string_lossy().into_owned(),
-                        sha256: digest,
-                        size_bytes: sz,
-                    });
-                }
-            });
-            Json(json!({ "ok": true, "started": "htdemucs-weights" })).into_response()
-        }
         "llama-server" => {
             // Query official GitHub ggml-org/llama.cpp latest release for Windows Vulkan x64 zip
             let st_c = st.clone();
@@ -3819,69 +3206,6 @@ async fn api_models_install_runtime(
             });
             Json(json!({ "ok": true, "started": "llama-server" })).into_response()
         }
-        "musetalk-weights" => {
-            let repo = std::env::var("SEAVOICE_MUSETALK_DIR")
-                .map(PathBuf::from)
-                .ok()
-                .filter(|p| p.is_dir())
-                .or_else(|| {
-                    std::env::current_dir().ok().and_then(|c| {
-                        c.parent()
-                            .map(|p| p.join("references").join("MuseTalk"))
-                            .filter(|d| d.is_dir())
-                    })
-                });
-            let Some(repo_dir) = repo else {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "ok": false, "error": "MuseTalk repository directory not found" })),
-                )
-                    .into_response();
-            };
-            let bat = repo_dir.join("download_weights.bat");
-            if !bat.is_file() {
-                return (
-                    StatusCode::NOT_FOUND,
-                    Json(json!({ "ok": false, "error": "download_weights.bat not found in MuseTalk repo" })),
-                )
-                    .into_response();
-            }
-            let st_c = st.clone();
-            tokio::spawn(async move {
-                let _ = st_c.download_tx.send(DownloadProgress {
-                    model_id: "musetalk-1.5".into(),
-                    stage: "downloading".into(),
-                    bytes_done: 0,
-                    bytes_total: 100,
-                    percent: 15.0,
-                    message: "Running MuseTalk 1.5 download_weights.bat...".into(),
-                });
-                let ok = tokio::task::spawn_blocking(move || {
-                    std::process::Command::new("cmd")
-                        .args(["/C", "download_weights.bat"])
-                        .current_dir(&repo_dir)
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false)
-                })
-                .await
-                .unwrap_or(false);
-                let _ = st_c.download_tx.send(DownloadProgress {
-                    model_id: "musetalk-1.5".into(),
-                    stage: if ok { "installed" } else { "error" }.into(),
-                    bytes_done: if ok { 100 } else { 0 },
-                    bytes_total: 100,
-                    percent: if ok { 100.0 } else { 0.0 },
-                    message: if ok {
-                        "MuseTalk 1.5 weights installed & ready!"
-                    } else {
-                        "MuseTalk download_weights.bat failed — check network/huggingface-cli"
-                    }
-                    .into(),
-                });
-            });
-            Json(json!({ "ok": true, "started": "musetalk-weights" })).into_response()
-        }
         other => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": format!("Unknown runtime: {other}") })),
@@ -3890,46 +3214,25 @@ async fn api_models_install_runtime(
     }
 }
 
-async fn api_vad_analyze(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    Json(req): Json<Value>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let cfg = st.worker_cfg.lock().clone();
-    let mut b = st
-        .http
-        .post(format!("{}/jobs", cfg.endpoint_url.trim_end_matches('/')))
-        .timeout(Duration::from_secs(20))
-        .json(&json!({
-            "kind": "vad",
-            "modelId": "silero-vad-v6-onnx",
-            "params": req,
-        }));
-    if !cfg.auth_token.is_empty() {
-        b = b.bearer_auth(&cfg.auth_token);
-    }
-    match b.send().await {
-        Ok(r) => {
-            let status = StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::OK);
-            let body: Value = r.json().await.unwrap_or_default();
-            (status, Json(body)).into_response()
-        }
-        Err(e) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "ok": false, "error": format!("GPU worker unreachable for Silero VAD ONNX: {e}") })),
-        )
-            .into_response(),
-    }
-}
-
 pub fn build_router(state: Arc<DaemonState>) -> Router {
+    // CORS is restricted to the same origin allowlist the guard enforces
+    // (Tauri webview + localhost + optional LAN). Never Any: with Any, any
+    // website could read daemon responses, not just send requests.
+    let allow_lan = state.allow_lan;
     let cors = CorsLayer::new()
-        .allow_origin(Any)
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _parts| {
+            origin
+                .to_str()
+                .map(|o| origin_allowed(o, allow_lan))
+                .unwrap_or(false)
+        }))
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-        .allow_headers(Any);
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            header::RANGE,
+            HeaderName::from_static(DAEMON_TOKEN_HEADER),
+        ]);
 
     Router::new()
         .route("/", get(obs_page))
@@ -3953,7 +3256,6 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/vault/connect", post(api_vault_connect))
         .route("/api/vault/providers/{id}", delete(api_vault_delete))
         .route("/api/translate", post(api_translate))
-        .route("/api/dictate/paste", post(api_dictate_paste))
         .route("/api/anki/test", post(api_anki_test))
         .route("/api/anki/add", post(api_anki_add))
         .route("/api/pipeline/config", get(api_pipeline_get).post(api_pipeline_set))
@@ -3973,32 +3275,14 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/models/install-runtime", post(api_models_install_runtime))
         .route("/api/models/cancel/{id}", post(api_models_cancel))
         .route("/api/models/progress", get(api_models_progress))
-        .route("/api/ocr/region", post(api_ocr_region))
-        .route("/api/ocr/pick-region", post(api_ocr_pick_region))
-        .route("/api/ocr/loop/start", post(api_ocr_loop_start))
-        .route("/api/ocr/loop/stop", post(api_ocr_loop_stop))
-        .route("/api/ocr/loop/status", get(api_ocr_loop_status))
-        .route("/api/dub/translate-cues", post(api_dub_translate_cues))
-        .route("/api/meetings/summarize", post(api_meetings_summarize))
-        .route("/api/tts/speak", post(api_tts_speak))
         .route("/api/audio/duck", post(api_audio_duck))
         .route("/api/system/autostart", get(api_autostart_get).post(api_autostart_set))
         .route("/api/system/pick-file", post(api_system_pick_file))
         .route("/api/llm/status", get(api_llm_status))
         .route("/api/llm/start", post(api_llm_start))
         .route("/api/llm/stop", post(api_llm_stop))
-        .route("/api/cloud/ws", get(api_cloud_ws))
-        .route("/api/worker/provision", post(api_worker_provision))
         .route("/api/media/file", get(api_media_file))
-        .route("/api/vad/analyze", post(api_vad_analyze))
-        .route("/api/dictate/status", get(api_dictate_status))
-        .route("/api/dictate/hotkey/toggle", post(api_dictate_hotkey_toggle))
         .route("/api/worker/status", get(api_worker_status))
-        .route("/api/worker/start", post(api_worker_start))
-        .route("/api/worker/stop", post(api_worker_stop))
-        .route("/api/worker/connect", post(api_worker_connect))
-        .route("/api/worker/colab-bootstrap", get(api_worker_colab_bootstrap))
-        .route("/api/worker/proxy", post(api_worker_proxy))
         .route("/api/models/verify", get(api_models_verify))
         .route("/api/models/repair", post(api_models_repair))
         .route("/api/models/found", get(api_models_found))
@@ -4014,6 +3298,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/live/summarize", post(api_live_summarize))
         .route("/api/audio/apps", get(api_audio_apps))
         .route("/api/sessions/{id}/entries", get(api_session_entries))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            daemon_guard,
+        ))
         .layer(cors)
         .with_state(state)
 }
@@ -4670,6 +3958,53 @@ mod tests {
     }
 
     #[test]
+    fn origin_allowlist_blocks_evil_sites() {
+        assert!(origin_allowed("http://tauri.localhost", false));
+        assert!(origin_allowed("https://tauri.localhost", false));
+        assert!(origin_allowed("tauri://localhost", false));
+        assert!(origin_allowed("http://127.0.0.1:8787", false));
+        assert!(origin_allowed("http://localhost:1420", false));
+        assert!(!origin_allowed("https://evil.example.com", false));
+        assert!(!origin_allowed("https://tauri.localhost.evil.com", false));
+        assert!(!origin_allowed("http://192.168.1.25:8787", false));
+        assert!(origin_allowed("http://192.168.1.25:8787", true));
+        assert!(!origin_allowed("null", false));
+        assert!(!origin_allowed("file://", false));
+    }
+
+    #[test]
+    fn worker_proxy_never_leaks_stored_token_or_hits_metadata() {
+        assert!(same_worker_endpoint(
+            "http://127.0.0.1:8890/",
+            "http://127.0.0.1:8890"
+        ));
+        assert!(!same_worker_endpoint(
+            "https://attacker.example.com",
+            "http://127.0.0.1:8890"
+        ));
+        assert!(worker_target_blocked("http://169.254.169.254/latest/meta-data"));
+        assert!(worker_target_blocked("http://metadata.google.internal/"));
+        assert!(worker_target_blocked("file:///etc/passwd"));
+        assert!(!worker_target_blocked("http://127.0.0.1:8890"));
+        assert!(!worker_target_blocked("https://worker.example.com"));
+    }
+
+    #[test]
+    fn daemon_token_is_stable_per_install() {
+        let dir = std::env::temp_dir().join(format!(
+            "seavoice-token-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = load_or_create_daemon_token(&dir);
+        let second = load_or_create_daemon_token(&dir);
+        assert_eq!(first, second);
+        assert_eq!(first.len(), 64);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mcp_stdio_tools_search_and_return_markdown() {
         let store = SeaVoiceStore::open_in_memory().unwrap();
         let sid = store.new_session("Architecture Review", "meetings", 500.0).unwrap();
@@ -4795,22 +4130,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn worker_supervisor_discovers_dir_and_builds_colab_bootstrap() {
-        let bs = worker_supervisor::build_colab_bootstrap(12);
-        assert!(bs["colab_url"]
-            .as_str()
-            .unwrap()
-            .starts_with("https://colab.research.google.com/create#"));
-        assert!(bs["bootstrap_script"]
-            .as_str()
-            .unwrap()
-            .contains("SEAVOICE_WORKER_TOKEN"));
-        assert_eq!(bs["idle_minutes"].as_u64(), Some(12));
-    }
 
     #[tokio::test]
-    async fn settings_persist_and_meeting_summarizer_writes_chapters() {
+    async fn settings_persist_across_reopen() {
         let dir = std::env::temp_dir().join(format!("seavoice_p5_{}", std::process::id()));
         let db = dir.join("p5.db");
         {
@@ -4818,15 +4140,6 @@ mod tests {
             st.pipeline_cfg.lock().vocabulary = "SeaVoicePersistToken".into();
             features::save_persisted_settings(&st);
 
-            let sid = st.store.lock().new_session("Standup", "meetings", 100.0).unwrap();
-            st.store
-                .lock()
-                .add_entry(sid, 101.0, 2.0, "you", "en", "Ship Phase 5 today", "امروز فاز ۵ را منتشر می‌کنیم")
-                .unwrap();
-            let sum = features::summarize_meeting_session(&st, sid).await;
-            assert_eq!(sum["ok"], true);
-            assert!(!sum["summary"].as_str().unwrap_or("").trim().is_empty());
-            assert_eq!(st.store.lock().get_chapters(sid).unwrap().len(), 1);
         }
         // Re-open DaemonState from same directory and verify settings persisted cleanly
         let st2 = DaemonState::new(Some(db), false).unwrap();

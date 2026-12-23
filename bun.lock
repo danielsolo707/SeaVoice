@@ -11,11 +11,10 @@
     },
     "apps/desktop": {
       "name": "@seavoice/desktop",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@seavoice/ai": "workspace:*",
         "@seavoice/catalog": "workspace:*",
-        "@seavoice/cloud-bridge": "workspace:*",
         "@seavoice/protocol": "workspace:*",
         "@seavoice/sea-glass-kit": "workspace:*",
         "solid-js": "^1.9.5",
@@ -27,35 +26,28 @@
     },
     "packages/ai": {
       "name": "@seavoice/ai",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@seavoice/protocol": "workspace:*",
       },
     },
     "packages/catalog": {
       "name": "@seavoice/catalog",
-      "version": "0.1.0",
-      "dependencies": {
-        "@seavoice/protocol": "workspace:*",
-      },
-    },
-    "packages/cloud-bridge": {
-      "name": "@seavoice/cloud-bridge",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "@seavoice/protocol": "workspace:*",
       },
     },
     "packages/protocol": {
       "name": "@seavoice/protocol",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "dependencies": {
         "zod": "^3.24.2",
       },
     },
     "packages/sea-glass-kit": {
       "name": "@seavoice/sea-glass-kit",
-      "version": "0.1.0",
+      "version": "0.2.0",
     },
   },
   "packages": {
@@ -212,8 +204,6 @@
     "@seavoice/ai": ["@seavoice/ai@workspace:packages/ai"],
 
     "@seavoice/catalog": ["@seavoice/catalog@workspace:packages/catalog"],
-
-    "@seavoice/cloud-bridge": ["@seavoice/cloud-bridge@workspace:packages/cloud-bridge"],
 
     "@seavoice/desktop": ["@seavoice/desktop@workspace:apps/desktop"],
 

@@ -1796,3 +1796,24 @@ input[type="range"]::-webkit-slider-thumb:hover {
     grid-template-columns: 1fr;
   }
 }
+
+/* Honest first-run empty state (no fake sample subtitles) */
+.sv-empty-state {
+  padding: 18px 6px 10px;
+  text-align: center;
+}
+.sv-empty-state__title {
+  margin: 0 0 10px;
+  font-size: 15px;
+  font-weight: 700;
+}
+.sv-empty-state__steps {
+  margin: 0 auto;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  opacity: 0.82;
+  line-height: 1.6;
+}

@@ -321,6 +321,39 @@ pub fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, NativeError> {
     Ok(plain.to_vec())
 }
 
+/// Cryptographically secure random bytes from the OS RNG
+/// (BCryptGenRandom on Windows, /dev/urandom elsewhere).
+/// Used for the per-install daemon auth token; never use a PRNG for this.
+#[cfg(windows)]
+pub fn os_random_bytes(len: usize) -> Result<Vec<u8>, NativeError> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    };
+    let mut buf = vec![0u8; len];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(NativeError::Os(format!(
+            "BCryptGenRandom failed: {status:#x}"
+        )));
+    }
+    Ok(buf)
+}
+
+#[cfg(not(windows))]
+pub fn os_random_bytes(len: usize) -> Result<Vec<u8>, NativeError> {
+    use std::io::Read;
+    let mut buf = vec![0u8; len];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
 #[cfg(not(windows))]
 pub fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, NativeError> {
     Ok(cipher.to_vec())

@@ -53,7 +53,7 @@ Most live subtitle apps either force you into slow Python/Electron bundles eatin
 
 Inspired by and directly matching [**Hex**](https://github.com/anomalyco/hex)'s native architecture (`anomalyco/transcribe.cpp` v0.6.0):
 
-- **Zero Python Processes**: Speech-to-text and Voice Activity Detection run entirely in-process inside the Rust daemon via `crates/engine-transcribe`.
+- **Zero Python Processes**: Speech-to-text and Voice Activity Detection run entirely in-process inside the Rust daemon via `crates/engine-transcribe`; the repository contains no Python code at all (the legacy GPU worker was deleted in v0.2.0). Typical RAM use measured in real use is **~42 MB**.
 - **21 Pinned GGUF Models**: Exact HuggingFace repo, commit revision, byte size, SHA-256 hash, speed/accuracy benchmarks, and Hex's exact `choices_for_language(lang)` 3-column comparison matrix (`Parakeet Unified English`, `Qwen3-ASR 0.6B / 1.7B`, `Whisper large-v3-turbo`, `Cohere Transcribe 2`, `GigaAM v3`, `Granite Speech 5`, and more).
 - **Silero VAD v6.2 GGUF (`1.2 MB`)**: Ultra-fast speech gate drops silence, music, and digital noise before calling ASR (`MIN_SPEECH_MS = 160`, `THRESHOLD = 0.4`).
 - **Read-Only Shared Hex Cache**: Models already verified in `%LOCALAPPDATA%\hex\models\` appear immediately as **`Shared from Hex`** without re-downloading or modifying Hex's directory.

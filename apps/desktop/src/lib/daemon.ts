@@ -5,6 +5,34 @@
 
 export const DAEMON_BASE = "http://127.0.0.1:8787"
 
+// Per-install daemon token (mutating endpoints require it). Fetched once
+// over Tauri IPC; in a plain browser preview there is no token and the
+// daemon will refuse mutations, which is the intended safe default.
+let daemonToken: string | null = null
+let daemonTokenPromise: Promise<string | null> | null = null
+
+async function fetchDaemonToken(): Promise<string | null> {
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: (cmd: string) => Promise<unknown> }
+  }
+  if (!win.__TAURI_INTERNALS__?.invoke) return null
+  try {
+    const tok = await win.__TAURI_INTERNALS__.invoke("get_daemon_token")
+    return typeof tok === "string" && tok.length >= 32 ? tok : null
+  } catch {
+    return null
+  }
+}
+
+async function authHeaders(): Promise<Record<string, string>> {
+  if (!daemonToken) {
+    daemonTokenPromise ??= fetchDaemonToken()
+    daemonToken = await daemonTokenPromise
+    if (!daemonToken) daemonTokenPromise = null // daemon may still be starting; retry next call
+  }
+  return daemonToken ? { "X-SeaVoice-Token": daemonToken } : {}
+}
+
 export interface SystemPrereqs {
   ok: boolean
   gpu_name: string
@@ -207,14 +235,6 @@ export interface DownloadProgress {
   message: string
 }
 
-export interface OcrRegionResult {
-  ok: boolean
-  changed?: boolean
-  ocr_text?: string
-  translation?: string
-  elapsed_ms?: number
-  error?: string
-}
 
 export interface WorkerHealth {
   ok: boolean
@@ -251,7 +271,6 @@ export interface WorkerStatus {
   vad_loaded?: boolean
   local_pid?: number | null
   local_port?: number | null
-  python_path?: string | null
   backend: string
   endpoint_url: string
   budget_cap_usd: number
@@ -260,12 +279,6 @@ export interface WorkerStatus {
   health?: WorkerHealth | null
 }
 
-export interface ColabBootstrap {
-  token: string
-  idle_minutes: number
-  colab_url: string
-  bootstrap_script: string
-}
 
 export interface DiscoveredLocalModel {
   id: string
@@ -350,17 +363,10 @@ export const DEFAULT_OVERLAY_PREFS: OverlayPrefs = {
   translation_color: "",
 }
 
-export interface DictateStatus {
-  ok: boolean
-  hotkey_armed: boolean
-  shortcut: string
-  dictating: boolean
-  paste_on_you: boolean
-}
 
 async function getJson<T>(path: string): Promise<T | null> {
   try {
-    const r = await fetch(`${DAEMON_BASE}${path}`)
+    const r = await fetch(`${DAEMON_BASE}${path}`, { headers: await authHeaders() })
     if (!r.ok) return null
     return (await r.json()) as T
   } catch {
@@ -372,7 +378,7 @@ async function postJson<T>(path: string, body: unknown): Promise<{ ok: boolean; 
   try {
     const r = await fetch(`${DAEMON_BASE}${path}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(await authHeaders()) },
       body: JSON.stringify(body),
     })
     const data = (await r.json().catch(() => null)) as T | null
@@ -428,7 +434,7 @@ export const daemon = {
     postJson<{ ok: boolean; error?: string }>("/api/vault/connect", cred),
   vaultRemove: async (id: string) => {
     try {
-      const r = await fetch(`${DAEMON_BASE}/api/vault/providers/${encodeURIComponent(id)}`, { method: "DELETE" })
+      const r = await fetch(`${DAEMON_BASE}/api/vault/providers/${encodeURIComponent(id)}`, { method: "DELETE", headers: await authHeaders() })
       return r.ok
     } catch {
       return false
@@ -442,8 +448,6 @@ export const daemon = {
     target_lang: string
     publish?: boolean
   }) => postJson<{ ok: boolean; translation?: string; error?: string }>("/api/translate", req),
-  dictatePaste: (req: { text: string; translate?: boolean; provider_id?: string; target_lang?: string }) =>
-    postJson<{ ok: boolean; pasted?: string; error?: string }>("/api/dictate/paste", req),
   ankiTest: (url = "http://127.0.0.1:8765") =>
     postJson<{ ok: boolean; version?: number; error?: string }>("/api/anki/test", { url }),
   ankiAdd: (req: { original: string; translation: string; deck?: string; model?: string; url?: string }) =>
@@ -456,23 +460,6 @@ export const daemon = {
     postJson<{ ok: boolean; started?: string; error?: string }>("/api/models/download", { model_id }),
   modelCancel: (model_id: string) =>
     postJson<{ ok: boolean; cancelled?: boolean }>(`/api/models/cancel/${encodeURIComponent(model_id)}`, {}),
-  ocrRegion: (req: {
-    x: number
-    y: number
-    width: number
-    height: number
-    engine?: string
-    multimodal_context?: boolean
-    source_lang?: string
-    target_lang?: string
-    translate?: boolean
-    force?: boolean
-  }) => postJson<OcrRegionResult>("/api/ocr/region", req),
-  ocrPickRegion: () =>
-    postJson<{ ok: boolean; picked?: boolean; x?: number; y?: number; width?: number; height?: number; error?: string }>(
-      "/api/ocr/pick-region",
-      {},
-    ),
   audioDuck: (duck: boolean) => postJson<{ ok: boolean; ducking?: boolean }>("/api/audio/duck", { duck }),
   autostartGet: () => getJson<{ ok: boolean; enabled: boolean }>("/api/system/autostart"),
   autostartSet: (enabled: boolean) =>
@@ -487,8 +474,6 @@ export const daemon = {
       gguf_path,
     }),
   llmStop: () => postJson<{ ok: boolean; stopped?: boolean }>("/api/llm/stop", {}),
-  workerProvision: (req: { backend: string; gpu_type?: string; endpoint_url?: string }) =>
-    postJson<{ ok: boolean; endpoint_url?: string; error?: string }>("/api/worker/provision", req),
   systemPickFile: () =>
     postJson<{ ok: boolean; picked?: boolean; path?: string; error?: string }>("/api/system/pick-file", {}),
   pipelineDiagnostics: () =>
@@ -559,7 +544,7 @@ export const daemon = {
     ),
   modelsDeleteCustom: async (id: string) => {
     try {
-      const r = await fetch(`${DAEMON_BASE}/api/models/custom/${encodeURIComponent(id)}`, { method: "DELETE" })
+      const r = await fetch(`${DAEMON_BASE}/api/models/custom/${encodeURIComponent(id)}`, { method: "DELETE", headers: await authHeaders() })
       return (await r.json().catch(() => null)) as { ok: boolean; freed_bytes?: number; models?: VerifiedAsrModel[]; error?: string } | null
     } catch {
       return null
@@ -597,72 +582,9 @@ export const daemon = {
   diagnosticsClear: () => postJson<{ ok: boolean }>("/api/diagnostics/clear", {}),
   overlayPrefsGet: () => getJson<OverlayPrefs>("/api/overlay/prefs"),
   overlayPrefsSet: (prefs: OverlayPrefs) => postJson<{ ok: boolean; prefs?: OverlayPrefs }>("/api/overlay/prefs", prefs),
-  installRuntime: (runtime: "htdemucs-weights" | "llama-server" | "musetalk-weights") =>
+  installRuntime: (runtime: "llama-server") =>
     postJson<{ ok: boolean; started?: string; error?: string }>("/api/models/install-runtime", { runtime }),
-  mediaFileUrl: (filePath: string) => `${DAEMON_BASE}/api/media/file?path=${encodeURIComponent(filePath)}`,
-  ocrLoopStart: (req: {
-    x: number
-    y: number
-    width: number
-    height: number
-    interval_ms: number
-    source_lang: string
-    target_lang: string
-    translate: boolean
-    publish_overlay: boolean
-  }) => postJson<{ ok: boolean; running?: boolean; interval_ms?: number }>("/api/ocr/loop/start", req),
-  ocrLoopStop: () => postJson<{ ok: boolean; stopped?: boolean }>("/api/ocr/loop/stop", {}),
-  ocrLoopStatus: () =>
-    getJson<{ running: boolean; frames_checked: number; hits_emitted: number }>("/api/ocr/loop/status"),
-  dubTranslateCues: (req: {
-    cues: Array<{ index: number; start_sec: number; end_sec: number; original_text: string }>
-    target_lang: string
-    strategy?: string
-    provider_id?: string
-  }) =>
-    postJson<{
-      ok: boolean
-      strategy?: string
-      cues?: Array<{ index: number; translated_text: string }>
-      warnings?: string[]
-    }>("/api/dub/translate-cues", req),
-  meetingsSummarize: (session_id: number) =>
-    postJson<{ ok: boolean; title?: string; summary?: string; source?: string; error?: string }>(
-      "/api/meetings/summarize",
-      { session_id },
-    ),
-  ttsSpeak: (req: { text: string; provider_id?: string; voice?: string; rate?: number }) =>
-    postJson<{ ok: boolean; provider?: string; mime?: string; audio_b64?: string; error?: string }>(
-      "/api/tts/speak",
-      req,
-    ),
   workerStatus: () => getJson<WorkerStatus>("/api/worker/status"),
-  workerStart: (port?: number) =>
-    postJson<{ ok: boolean; endpoint_url?: string; port?: number; health?: WorkerHealth | null; error?: string }>(
-      "/api/worker/start",
-      port ? { port } : {},
-    ),
-  workerStop: () => postJson<{ ok: boolean; stopped_local?: boolean }>("/api/worker/stop", {}),
-  workerConnect: (req: {
-    backend: string
-    endpoint_url: string
-    auth_token?: string
-    budget_cap_usd?: number
-    idle_shutdown_min?: number
-  }) =>
-    postJson<{ ok: boolean; reachable?: boolean; endpoint_url?: string; health?: WorkerHealth | null; error?: string }>(
-      "/api/worker/connect",
-      req,
-    ),
-  workerColabBootstrap: (idleMin = 10) => getJson<ColabBootstrap>(`/api/worker/colab-bootstrap?idle_min=${idleMin}`),
-  dictateStatus: () => getJson<DictateStatus>("/api/dictate/status"),
-  dictateHotkeyToggle: (opts?: { enable?: boolean; mode?: "hold" | "tap"; middle_mouse?: boolean }) =>
-    postJson<{ ok: boolean; hotkey_armed?: boolean; mode?: string; shortcut?: string; error?: string }>(
-      "/api/dictate/hotkey/toggle",
-      opts ?? {},
-    ),
-  workerJob: (req: { worker_url?: string; token?: string; kind: string; model_id: string; params: Record<string, unknown> }) =>
-    postJson<{ job_id?: string; outputs?: Record<string, unknown>; error?: string }>("/api/worker/proxy", req),
 }
 
 export async function toggleTauriOverlay(): Promise<boolean> {

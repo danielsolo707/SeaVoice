@@ -15,12 +15,13 @@ All notable changes to **SeaVoice** are documented in this file.
 - **Focused Live Translate Experience & Sea Glass UI Polish**:
   - Streamlined the app strictly to **Live** + **Compute & Models** + clean 5-tab **Settings** (`Ctrl+K` search) — removed incomplete Dictate/Meetings/OCR/Dubbing/Cloud GPU workspaces.
   - Wrapped every modal (`SettingsModal`, `SpeechModelPickerModal`, `StartupSplash`, `History`, `AI Summary`) in SolidJS `<Portal>` so full-viewport frosted blur uniformly blurs the entire window without panel clipping.
+  - Physically deleted the dead Dictate/Dubbing/Meetings/OCR/Colab code paths: 19 daemon endpoints, the OCR/dubbing/meeting/TTS engines in `features.rs`, the Python `workers/gpu-worker`, the `@seavoice/cloud-bridge` package, and the removed-workspace screenshots. The product now contains zero Python files, so the "zero Python" claim is literal, and every manifest reports version `0.2.0`.
   - Fixed `SpeechModelPickerModal` header alignment (`align-items: stretch`), language switch race condition (`refreshSeq`), comparison footer height parity, and widened topbar status chip (`320px`).
 
 ## [0.1.0] - 2026-12-23 — Initial Public Release
 
 ### Highlights
-- **Native Tauri v2 Desktop App (17.44 MB Release / 10.80 MB Portable Zip)** with embedded Rust Engine Daemon (**12.27 MB idle RAM**), Windows System Tray, Single-Instance Mutex, Windows Registry Autostart, and Draggable Click-Through Floating Sea Glass Overlay.
+- **Native Tauri v2 Desktop App (17.44 MB Release / 10.80 MB Portable Zip)** with embedded Rust Engine Daemon (**~42 MB RAM measured in real use**), Windows System Tray, Single-Instance Mutex, Windows Registry Autostart, and Draggable Click-Through Floating Sea Glass Overlay.
 - **100% Authentic Sea Glass UI**: official `sea-glass.css` & `sea-glass-components.css`, single light source cursor tracking, 3 rooms (`sea`, `dune`, `mineral`) + `Dusk` twilight mode, opt-in Web Audio Foley, and complete **English / Persian (RTL) / Chinese** localization (`10/10` automated compliance audit).
 - **Zero-PowerShell Native Windows Core**:
   - In-process Rust WinRT OCR (`39 ms` E2E, `0 VRAM`, zero temp files)

@@ -1,7 +1,7 @@
 {
   "name": "seavoice",
-  "version": "0.1.0",
-  "description": "Real-Time Translation, Global Hold-to-Speak Dictation, Dual-Channel Meetings, Screen OCR, and Video Dubbing & Lip-Sync Studio with Authentic Sea Glass UI and 3-Tier Compute Mesh",
+  "version": "0.2.0",
+  "description": "Real-Time Live Subtitle Translation with native Rust transcribe.cpp, Silero VAD, local/cloud LLM translation, and authentic Sea Glass UI",
   "private": true,
   "type": "module",
   "license": "MIT",
