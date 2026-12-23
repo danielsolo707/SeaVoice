@@ -47,6 +47,8 @@ pub struct AudioTelemetry {
 
 #[derive(Debug, Clone)]
 pub struct CapturedSegment {
+    pub utterance_id: u64,
+    pub partial: bool,
     pub channel: SpeakerChannel,
     pub sample_rate: u32,
     pub samples: Vec<f32>,
@@ -147,10 +149,13 @@ pub struct SpeechSegmenter {
     pub channel: SpeakerChannel,
     pub energy_threshold: f32,
     pub silence_limit_sec: f32,
+    pub partial_interval_sec: f32,
     pub adaptive: AdaptiveMaxSpeech,
     buffer: Vec<f32>,
     speaking: bool,
     silence_samples: usize,
+    utterance_id: u64,
+    last_partial_samples: usize,
 }
 
 impl SpeechSegmenter {
@@ -159,10 +164,13 @@ impl SpeechSegmenter {
             channel,
             energy_threshold,
             silence_limit_sec: 0.75,
+            partial_interval_sec: 1.2,
             adaptive: AdaptiveMaxSpeech::new(mode, 0.6, 8.0),
             buffer: Vec::new(),
             speaking: false,
             silence_samples: 0,
+            utterance_id: 1,
+            last_partial_samples: 0,
         }
     }
 
@@ -185,8 +193,24 @@ impl SpeechSegmenter {
         }
 
         let buf_sec = self.buffer.len() as f32 / TARGET_SAMPLE_RATE as f32;
-        if self.speaking && buf_sec >= self.adaptive.current_max_sec {
+        if emitted.is_none() && self.speaking && buf_sec >= self.adaptive.current_max_sec {
             emitted = self.flush(true);
+        }
+
+        // Emit streaming partial snapshots during ongoing speech for live LocalAgreement-2
+        if emitted.is_none() && self.speaking {
+            let step_samples = (self.partial_interval_sec * TARGET_SAMPLE_RATE as f32) as usize;
+            if self.buffer.len() >= self.last_partial_samples + step_samples {
+                self.last_partial_samples = self.buffer.len();
+                emitted = Some(CapturedSegment {
+                    utterance_id: self.utterance_id,
+                    partial: true,
+                    channel: self.channel,
+                    sample_rate: TARGET_SAMPLE_RATE,
+                    samples: self.buffer.clone(),
+                    duration_sec: buf_sec,
+                });
+            }
         }
 
         let telemetry = AudioTelemetry {
@@ -203,13 +227,18 @@ impl SpeechSegmenter {
     pub fn flush(&mut self, forced: bool) -> Option<CapturedSegment> {
         self.speaking = false;
         self.silence_samples = 0;
+        self.last_partial_samples = 0;
         let samples = std::mem::take(&mut self.buffer);
         let dur = samples.len() as f32 / TARGET_SAMPLE_RATE as f32;
         if dur < self.adaptive.min_speech_sec {
             return None;
         }
+        let uid = self.utterance_id;
+        self.utterance_id = self.utterance_id.wrapping_add(1).max(1);
         self.adaptive.record_utterance(dur, forced);
         Some(CapturedSegment {
+            utterance_id: uid,
+            partial: false,
             channel: self.channel,
             sample_rate: TARGET_SAMPLE_RATE,
             samples,

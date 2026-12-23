@@ -25,14 +25,14 @@ use axum::{
 };
 use base64::Engine;
 use engine_audio::{list_audio_devices, AudioTelemetry, CaptureSession, CapturedSegment};
-use engine_core::{redact_secrets, MaxSpeechMode, SpeakerChannel};
+use engine_core::{redact_secrets, HypothesisBuffer, MaxSpeechMode, SpeakerChannel};
 use engine_local_models::{
     builtin_downloadable_catalog, DownloadProgress, InstalledModelRecord, LocalModelStore,
 };
 use engine_native_win::{
     bmp_to_png_bytes, capture_screen_region_bmp, default_app_rules, get_autostart_enabled,
-    get_foreground_window_info, local_lan_ip, paste_text_at_cursor,
-    pick_screen_region_interactive, probe_local_hardware, run_windows_native_ocr,
+    get_foreground_window_info, local_lan_ip, paste_text_at_cursor, pick_media_file_interactive,
+    pick_screen_region_interactive, probe_local_hardware, run_windows_native_ocr_bmp,
     set_autostart_enabled, set_system_audio_ducking, AppAwareRule, GlobalHotkeyHandle,
     HoldToSpeakHandle, OcrFrameGate, ProviderCredential, SecureVault,
 };
@@ -85,6 +85,27 @@ pub struct LiveCaptureHandles {
     pub active_session_id: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayPrefs {
+    pub layout_mode: String, // "wrap" | "ellipsis" | "shrink" | "rollup"
+    pub font_size: u32,
+    pub opacity: f32,
+    pub theme: String, // "sea" | "dune" | "mineral"
+    pub mode: String,  // "day" | "dusk"
+}
+
+impl Default for OverlayPrefs {
+    fn default() -> Self {
+        Self {
+            layout_mode: "rollup".into(),
+            font_size: 17,
+            opacity: 0.94,
+            theme: "sea".into(),
+            mode: "day".into(),
+        }
+    }
+}
+
 pub struct DaemonState {
     pub data_dir: PathBuf,
     pub store: Mutex<SeaVoiceStore>,
@@ -108,6 +129,8 @@ pub struct DaemonState {
     pub dictate_hotkey: Mutex<Option<GlobalHotkeyHandle>>,
     pub dictate_hold: Mutex<Option<HoldToSpeakHandle>>,
     pub dictate_active: Arc<AtomicBool>,
+    pub last_pipeline_error: Mutex<Option<String>>,
+    pub overlay_prefs: Mutex<OverlayPrefs>,
     pub allow_lan: bool,
     pub port: Mutex<u16>,
 }
@@ -172,6 +195,8 @@ impl DaemonState {
             dictate_hotkey: Mutex::new(None),
             dictate_hold: Mutex::new(None),
             dictate_active: Arc::new(AtomicBool::new(false)),
+            last_pipeline_error: Mutex::new(None),
+            overlay_prefs: Mutex::new(OverlayPrefs::default()),
             allow_lan,
             port: Mutex::new(8787),
         });
@@ -228,9 +253,20 @@ pub fn spawn_live_pipeline(state: Arc<DaemonState>) {
     let mut rx = state.segment_tx.subscribe();
     tokio::spawn(async move {
         let mut recent_them = Vec::new();
+        let mut hyp_them = HypothesisBuffer::new();
+        let mut hyp_you = HypothesisBuffer::new();
         loop {
             match rx.recv().await {
-                Ok(seg) => process_captured_segment(&state, seg, &mut recent_them).await,
+                Ok(seg) => {
+                    process_captured_segment(
+                        &state,
+                        seg,
+                        &mut recent_them,
+                        &mut hyp_them,
+                        &mut hyp_you,
+                    )
+                    .await
+                }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             }
@@ -1269,22 +1305,9 @@ async fn api_ocr_region(
         }
     }
 
-    let tmp_path = st.data_dir.join("ocr_capture.bmp");
-    if let Some(p) = tmp_path.parent() {
-        let _ = std::fs::create_dir_all(p);
-    }
-    if let Err(e) = std::fs::write(&tmp_path, &bmp) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "ok": false, "error": e.to_string() })),
-        )
-            .into_response();
-    }
-
     let lang_opt = req.source_lang.clone();
-    let path_clone = tmp_path.clone();
     let ocr_res =
-        tokio::task::spawn_blocking(move || run_windows_native_ocr(&path_clone, lang_opt.as_deref()))
+        tokio::task::spawn_blocking(move || run_windows_native_ocr_bmp(&bmp, lang_opt.as_deref()))
             .await
             .unwrap_or_else(|e| Err(engine_native_win::NativeError::Os(e.to_string())));
 
@@ -2039,11 +2062,14 @@ struct MediaFileQuery {
     path: String,
 }
 
+/// True HTTP 206 Partial Content (`Range: bytes=start-end`) media streaming for fast seeking on multi-GB MP4/WAV files.
 async fn api_media_file(
     State(st): State<Arc<DaemonState>>,
     headers: HeaderMap,
     Query(q): Query<MediaFileQuery>,
 ) -> impl IntoResponse {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
@@ -2062,9 +2088,364 @@ async fn api_media_file(
         "m4a" => "audio/mp4",
         _ => return StatusCode::FORBIDDEN.into_response(),
     };
-    match tokio::fs::read(&p).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    let Ok(mut file) = tokio::fs::File::open(&p).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let total = meta.len();
+    if total == 0 {
+        return ([(header::CONTENT_TYPE, mime)], Vec::<u8>::new()).into_response();
+    }
+
+    const MAX_CHUNK: u64 = 4 * 1024 * 1024; // 4 MB cap per Range request keeps RAM tiny even on 4GB videos
+    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+            let mut parts = spec.split('-');
+            let start = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(total - 1);
+            let req_end = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or_else(|| (start + MAX_CHUNK - 1).min(total - 1));
+            let end = req_end.min(total - 1).min(start + MAX_CHUNK - 1);
+            let len = (end - start + 1) as usize;
+            if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+                let mut buf = vec![0u8; len];
+                if file.read_exact(&mut buf).await.is_ok() {
+                    return (
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            (header::CONTENT_TYPE, mime.to_string()),
+                            (header::ACCEPT_RANGES, "bytes".to_string()),
+                            (header::CONTENT_LENGTH, len.to_string()),
+                            (header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}")),
+                        ],
+                        buf,
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    // Initial non-range request: cap read to 4 MB or full file if smaller, advertising Accept-Ranges: bytes
+    let read_len = total.min(MAX_CHUNK) as usize;
+    let mut buf = vec![0u8; read_len];
+    if file.read_exact(&mut buf).await.is_ok() {
+        let status = if (read_len as u64) < total {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        };
+        return (
+            status,
+            [
+                (header::CONTENT_TYPE, mime.to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_LENGTH, read_len.to_string()),
+                (
+                    header::CONTENT_RANGE,
+                    format!("bytes 0-{}/{total}", read_len.saturating_sub(1)),
+                ),
+            ],
+            buf,
+        )
+            .into_response();
+    }
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+async fn api_system_pick_file(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let res = tokio::task::spawn_blocking(pick_media_file_interactive)
+        .await
+        .unwrap_or_else(|e| Err(engine_native_win::NativeError::Os(e.to_string())));
+    match res {
+        Ok(Some(path)) => Json(json!({ "ok": true, "picked": true, "path": path })).into_response(),
+        Ok(None) => Json(json!({ "ok": true, "picked": false })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn api_pipeline_diagnostics(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let cfg = st.pipeline_cfg.lock().clone();
+    let connected = st.vault.list_connected_ids().unwrap_or_default();
+    let local_worker = st.worker_mgr.lock().is_running();
+    let llm_running = st.llm_mgr.lock().is_running();
+    let last_err = st.last_pipeline_error.lock().clone();
+
+    let asr_ready = if cfg.asr_tier == "local" || cfg.asr_tier == "cloud-gpu" {
+        local_worker || cfg.asr_tier == "cloud-gpu"
+    } else {
+        connected.iter().any(|id| id == &cfg.asr_provider_id)
+    };
+    let mt_ready = if cfg.translation_provider_id == "local-gguf" {
+        llm_running
+    } else {
+        connected.iter().any(|id| id == &cfg.translation_provider_id)
+    };
+
+    let hint = if !asr_ready && !mt_ready {
+        format!(
+            "Connect '{}' + '{}' in Cloud APIs Vault, OR click Start Local RTX 4070 CUDA Worker for offline ASR.",
+            cfg.asr_provider_id, cfg.translation_provider_id
+        )
+    } else if !asr_ready {
+        format!(
+            "ASR '{}' needs a saved API key in Cloud APIs Vault (or switch Live ASR Backend to Local GPU Worker).",
+            cfg.asr_provider_id
+        )
+    } else if !mt_ready {
+        format!(
+            "Translator '{}' needs a saved API key in Cloud APIs Vault (or launch local llama-server).",
+            cfg.translation_provider_id
+        )
+    } else {
+        String::new()
+    };
+
+    Json(json!({
+        "ok": true,
+        "asr_ready": asr_ready,
+        "translation_ready": mt_ready,
+        "local_worker_running": local_worker,
+        "llm_running": llm_running,
+        "connected_providers": connected,
+        "last_error": last_err,
+        "hint": hint,
+    }))
+    .into_response()
+}
+
+async fn api_overlay_prefs_get(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(st.overlay_prefs.lock().clone()).into_response()
+}
+
+async fn api_overlay_prefs_set(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(prefs): Json<OverlayPrefs>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    *st.overlay_prefs.lock() = prefs.clone();
+    Json(json!({ "ok": true, "prefs": prefs })).into_response()
+}
+
+#[derive(Deserialize)]
+struct InstallRuntimeReq {
+    runtime: String, // "htdemucs-weights" | "llama-server" | "musetalk-weights"
+}
+
+async fn api_models_install_runtime(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<InstallRuntimeReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    match req.runtime.as_str() {
+        "htdemucs-weights" => {
+            let st_c = st.clone();
+            tokio::spawn(async move {
+                let res = st_c
+                    .models
+                    .download_verified(
+                        "htdemucs",
+                        &["https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th".into()],
+                        "separation/htdemucs/955717e8-8726e21a.th",
+                        None,
+                        Some(&st_c.download_tx),
+                        None,
+                    )
+                    .await;
+                if let Ok((dest, digest, sz)) = res {
+                    let _ = st_c.models.record_installed(InstalledModelRecord {
+                        id: "htdemucs".into(),
+                        category: "separation".into(),
+                        runtime: "uv-gpu-worker".into(),
+                        quant: "FP16".into(),
+                        file_path: dest.to_string_lossy().into_owned(),
+                        sha256: digest,
+                        size_bytes: sz,
+                    });
+                }
+            });
+            Json(json!({ "ok": true, "started": "htdemucs-weights" })).into_response()
+        }
+        "llama-server" => {
+            // Query official GitHub ggml-org/llama.cpp latest release for Windows Vulkan x64 zip
+            let st_c = st.clone();
+            tokio::spawn(async move {
+                let _ = st_c.download_tx.send(DownloadProgress {
+                    model_id: "llama-server".into(),
+                    stage: "downloading".into(),
+                    bytes_done: 0,
+                    bytes_total: 100,
+                    percent: 5.0,
+                    message: "Fetching latest ggml-org/llama.cpp Windows Vulkan release...".into(),
+                });
+                let rel_url = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest";
+                let asset_url = match st_c.http.get(rel_url).send().await {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<Value>()
+                        .await
+                        .ok()
+                        .and_then(|v| {
+                            v["assets"].as_array().and_then(|arr| {
+                                arr.iter().find_map(|a| {
+                                    let name = a["name"].as_str()?;
+                                    if name.contains("win-vulkan-x64") && name.ends_with(".zip") {
+                                        a["browser_download_url"].as_str().map(String::from)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            })
+                        }),
+                    _ => None,
+                };
+                let Some(url) = asset_url else {
+                    let _ = st_c.download_tx.send(DownloadProgress {
+                        model_id: "llama-server".into(),
+                        stage: "error".into(),
+                        bytes_done: 0,
+                        bytes_total: 0,
+                        percent: 0.0,
+                        message: "Could not resolve llama.cpp GitHub release asset".into(),
+                    });
+                    return;
+                };
+                let zip_res = st_c
+                    .models
+                    .download_verified(
+                        "llama-server",
+                        &[url],
+                        "bin/llama-vulkan-win64.zip",
+                        None,
+                        Some(&st_c.download_tx),
+                        None,
+                    )
+                    .await;
+                if let Ok((zip_path, _, _)) = zip_res {
+                    let bin_dir = st_c.data_dir.join("bin");
+                    let _ = std::fs::create_dir_all(&bin_dir);
+                    let _ = std::process::Command::new("tar")
+                        .args([
+                            "-xf",
+                            &zip_path.to_string_lossy(),
+                            "-C",
+                            &bin_dir.to_string_lossy(),
+                        ])
+                        .status();
+                    let _ = st_c.download_tx.send(DownloadProgress {
+                        model_id: "llama-server".into(),
+                        stage: "installed".into(),
+                        bytes_done: 100,
+                        bytes_total: 100,
+                        percent: 100.0,
+                        message: format!("Extracted llama-server into {}", bin_dir.display()),
+                    });
+                }
+            });
+            Json(json!({ "ok": true, "started": "llama-server" })).into_response()
+        }
+        "musetalk-weights" => {
+            let repo = std::env::var("SEAVOICE_MUSETALK_DIR")
+                .map(PathBuf::from)
+                .ok()
+                .filter(|p| p.is_dir())
+                .or_else(|| {
+                    std::env::current_dir().ok().and_then(|c| {
+                        c.parent()
+                            .map(|p| p.join("reference-repos").join("MuseTalk"))
+                            .filter(|d| d.is_dir())
+                    })
+                });
+            let Some(repo_dir) = repo else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "MuseTalk repository directory not found" })),
+                )
+                    .into_response();
+            };
+            let bat = repo_dir.join("download_weights.bat");
+            if !bat.is_file() {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "download_weights.bat not found in MuseTalk repo" })),
+                )
+                    .into_response();
+            }
+            let st_c = st.clone();
+            tokio::spawn(async move {
+                let _ = st_c.download_tx.send(DownloadProgress {
+                    model_id: "musetalk-1.5".into(),
+                    stage: "downloading".into(),
+                    bytes_done: 0,
+                    bytes_total: 100,
+                    percent: 15.0,
+                    message: "Running MuseTalk 1.5 download_weights.bat...".into(),
+                });
+                let ok = tokio::task::spawn_blocking(move || {
+                    std::process::Command::new("cmd")
+                        .args(["/C", "download_weights.bat"])
+                        .current_dir(&repo_dir)
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false);
+                let _ = st_c.download_tx.send(DownloadProgress {
+                    model_id: "musetalk-1.5".into(),
+                    stage: if ok { "installed" } else { "error" }.into(),
+                    bytes_done: if ok { 100 } else { 0 },
+                    bytes_total: 100,
+                    percent: if ok { 100.0 } else { 0.0 },
+                    message: if ok {
+                        "MuseTalk 1.5 weights installed & ready!"
+                    } else {
+                        "MuseTalk download_weights.bat failed — check network/huggingface-cli"
+                    }
+                    .into(),
+                });
+            });
+            Json(json!({ "ok": true, "started": "musetalk-weights" })).into_response()
+        }
+        other => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("Unknown runtime: {other}") })),
+        )
+            .into_response(),
     }
 }
 
@@ -2135,9 +2516,12 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/anki/test", post(api_anki_test))
         .route("/api/anki/add", post(api_anki_add))
         .route("/api/pipeline/config", get(api_pipeline_get).post(api_pipeline_set))
+        .route("/api/pipeline/diagnostics", get(api_pipeline_diagnostics))
+        .route("/api/overlay/prefs", get(api_overlay_prefs_get).post(api_overlay_prefs_set))
         .route("/api/models/installed", get(api_models_installed))
         .route("/api/models/catalog", get(api_models_catalog))
         .route("/api/models/download", post(api_models_download))
+        .route("/api/models/install-runtime", post(api_models_install_runtime))
         .route("/api/models/cancel/{id}", post(api_models_cancel))
         .route("/api/models/progress", get(api_models_progress))
         .route("/api/ocr/region", post(api_ocr_region))
@@ -2150,6 +2534,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/tts/speak", post(api_tts_speak))
         .route("/api/audio/duck", post(api_audio_duck))
         .route("/api/system/autostart", get(api_autostart_get).post(api_autostart_set))
+        .route("/api/system/pick-file", post(api_system_pick_file))
         .route("/api/llm/status", get(api_llm_status))
         .route("/api/llm/start", post(api_llm_start))
         .route("/api/llm/stop", post(api_llm_stop))

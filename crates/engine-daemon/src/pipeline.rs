@@ -5,7 +5,10 @@
 
 use base64::Engine;
 use engine_audio::CapturedSegment;
-use engine_core::{is_likely_mic_echo, redact_secrets, MeetingTurn, SpeakerChannel};
+use engine_core::{
+    detokenize, is_likely_mic_echo, redact_secrets, tokenize, HypothesisBuffer, MeetingTurn,
+    SpeakerChannel,
+};
 use engine_native_win::{paste_text_at_cursor, SecureVault};
 use reqwest::multipart;
 use serde::{Deserialize, Serialize};
@@ -221,6 +224,8 @@ pub async fn process_captured_segment(
     state: &crate::DaemonState,
     seg: CapturedSegment,
     recent_them: &mut Vec<MeetingTurn>,
+    hyp_them: &mut HypothesisBuffer,
+    hyp_you: &mut HypothesisBuffer,
 ) {
     let cfg = state.pipeline_cfg.lock().clone();
     let wav = encode_wav_16k_mono(&seg.samples, seg.sample_rate);
@@ -233,18 +238,67 @@ pub async fn process_captured_segment(
         None,
         if stored_token.is_empty() { None } else { Some(stored_token.as_str()) },
     )
-    .await {
-        Ok(res) if !res.text.is_empty() => res,
+    .await
+    {
+        Ok(res) if !res.text.is_empty() => {
+            *state.last_pipeline_error.lock() = None;
+            res
+        }
         Ok(_) => return,
         Err(e) => {
-            tracing::debug!("Live ASR skipped/error: {e}");
+            let msg = format!("ASR ({}/{}) error: {e}", cfg.asr_tier, cfg.asr_provider_id);
+            *state.last_pipeline_error.lock() = Some(msg.clone());
+            tracing::debug!("{msg}");
             return;
         }
     };
 
+    let hyp = match seg.channel {
+        SpeakerChannel::Them => hyp_them,
+        SpeakerChannel::You => hyp_you,
+    };
+    let speaker = match seg.channel {
+        SpeakerChannel::You => "you",
+        SpeakerChannel::Them => "them",
+    };
+
+    if seg.partial {
+        let tokens = tokenize(&asr.text);
+        let _ = hyp.insert(&tokens);
+        let stable = hyp.confirmed_text();
+        let display_orig = if stable.is_empty() { asr.text.clone() } else { stable };
+        state.record_and_broadcast(crate::LiveSubtitleLine {
+            id: seg.utterance_id,
+            speaker: speaker.into(),
+            original: display_orig.clone(),
+            translation: display_orig,
+            lang: asr.language,
+            partial: true,
+        });
+        return;
+    }
+
+    let tokens = tokenize(&asr.text);
+    let _ = hyp.insert(&tokens);
+    let _ = hyp.flush();
+    let finalized_text = {
+        let confirmed = hyp.confirmed_text();
+        hyp.reset();
+        if confirmed.trim().is_empty() {
+            asr.text
+        } else {
+            let clean = detokenize(&tokenize(&confirmed));
+            if clean.len() + 4 < asr.text.len() {
+                asr.text
+            } else {
+                clean
+            }
+        }
+    };
+
     let now = crate::unix_now();
-    if seg.channel == SpeakerChannel::You && is_likely_mic_echo(&asr.text, now, recent_them, 2.5) {
-        tracing::debug!("Echo guard suppressed mic bleed: {}", asr.text);
+    if seg.channel == SpeakerChannel::You && is_likely_mic_echo(&finalized_text, now, recent_them, 2.5) {
+        tracing::debug!("Echo guard suppressed mic bleed: {}", finalized_text);
         return;
     }
 
@@ -267,14 +321,14 @@ pub async fn process_captured_segment(
         && asr.language.to_lowercase().starts_with(&eff_target.to_lowercase());
 
     let translated = if same_lang {
-        asr.text.clone()
+        finalized_text.clone()
     } else {
         let primary_req = crate::TranslateApiReq {
             provider_id: cfg.translation_provider_id.clone(),
             model: Some(cfg.translation_model.clone()),
             base_url: None,
             api_key: None,
-            text: asr.text.clone(),
+            text: finalized_text.clone(),
             source_lang: Some(asr.language.clone()),
             target_lang: eff_target,
             glossary: Some(eff_vocab),
@@ -282,20 +336,32 @@ pub async fn process_captured_segment(
         };
         match crate::execute_translation(state, &primary_req).await {
             Ok(tr) if !tr.is_empty() => tr,
-            _ => {
+            Err(primary_err) => {
                 if let Some(fb_id) = cfg.fallback_provider_id.clone() {
                     let fb_req = crate::TranslateApiReq {
                         provider_id: fb_id,
                         model: cfg.fallback_model.clone(),
                         ..primary_req
                     };
-                    crate::execute_translation(state, &fb_req)
-                        .await
-                        .unwrap_or_else(|_| asr.text.clone())
+                    match crate::execute_translation(state, &fb_req).await {
+                        Ok(tr) if !tr.is_empty() => tr,
+                        _ => {
+                            *state.last_pipeline_error.lock() = Some(format!(
+                                "Translation ({}) failed: {primary_err}",
+                                cfg.translation_provider_id
+                            ));
+                            finalized_text.clone()
+                        }
+                    }
                 } else {
-                    asr.text.clone()
+                    *state.last_pipeline_error.lock() = Some(format!(
+                        "Translation ({}) failed: {primary_err}",
+                        cfg.translation_provider_id
+                    ));
+                    finalized_text.clone()
                 }
             }
+            Ok(_) => finalized_text.clone(),
         }
     };
 
@@ -303,7 +369,7 @@ pub async fn process_captured_segment(
         recent_them.push(MeetingTurn {
             channel: SpeakerChannel::Them,
             ts_sec: now,
-            text: asr.text.clone(),
+            text: finalized_text.clone(),
             translation: Some(translated.clone()),
         });
         if recent_them.len() > 20 {
@@ -311,15 +377,10 @@ pub async fn process_captured_segment(
         }
     }
 
-    let speaker = match seg.channel {
-        SpeakerChannel::You => "you",
-        SpeakerChannel::Them => "them",
-    };
-
     let line = crate::LiveSubtitleLine {
-        id: (now * 1000.0) as u64,
+        id: seg.utterance_id,
         speaker: speaker.into(),
-        original: asr.text,
+        original: finalized_text,
         translation: translated.clone(),
         lang: asr.language,
         partial: false,

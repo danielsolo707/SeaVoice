@@ -101,15 +101,15 @@ export function DictateWorkspace(props: Props) {
               onClick={toggleGlobalHotkey}
             >
               {dictStat()?.hotkey_armed
-                ? `Hotkey ARMED · ${dictStat()?.shortcut ?? "Ctrl+Alt+Space"}`
-                : "Arm Global Hotkey (Ctrl+Alt+Space)"}
+                ? `${props.t("dictate_armed")} · ${dictStat()?.shortcut ?? "Ctrl+Alt+Space"}`
+                : props.t("dictate_arm_hotkey")}
             </button>
           </div>
         </div>
 
         <div class="sv-row">
           <div class="sv-field">
-            <label for="dict-mode">Trigger Mode</label>
+            <label for="dict-mode">{props.t("dictate_trigger_mode")}</label>
             <select
               id="dict-mode"
               class="sv-select"
@@ -122,7 +122,7 @@ export function DictateWorkspace(props: Props) {
             </select>
           </div>
           <div class="sv-field">
-            <label for="dict-target">Output Paste Language</label>
+            <label for="dict-target">{props.t("dictate_output_lang")}</label>
             <select
               id="dict-target"
               class="sv-select"
@@ -148,7 +148,7 @@ export function DictateWorkspace(props: Props) {
 
         <div class="sv-row">
           <div class="sv-field">
-            <label for="dict-test">Live Translate & Win32 Paste Sandbox</label>
+            <label for="dict-test">{props.t("dictate_sandbox")}</label>
             <input
               id="dict-test"
               class="sv-input sv-bidi"
@@ -162,7 +162,7 @@ export function DictateWorkspace(props: Props) {
             class={`${glassClass("teal", { button: true, ripple: true })} g-btn`}
             onClick={runTranslatePaste}
           >
-            Translate & Paste Now
+            {props.t("dictate_paste_now")}
           </button>
         </div>
       </section>
@@ -190,7 +190,7 @@ export function DictateWorkspace(props: Props) {
 
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
-            <h3 class="sv-panel__title">ASR Vocabulary Injection</h3>
+            <h3 class="sv-panel__title">{props.t("dictate_vocab_title")}</h3>
             <span class={`${glassClass("green", { still: true })} sv-badge`}>Whisper / Qwen3-ASR Prompt</span>
           </div>
           <p class="sv-muted">
@@ -208,7 +208,7 @@ export function DictateWorkspace(props: Props) {
               class={`${glassClass("mint", { button: true, ripple: true })} g-btn`}
               onClick={saveVocabularyToDaemon}
             >
-              Save Vocabulary
+              {props.t("dictate_save_vocab")}
             </button>
           </div>
         </section>

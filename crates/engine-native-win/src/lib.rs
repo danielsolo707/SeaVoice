@@ -6,6 +6,9 @@
 //! - Real Local LAN IPv4 Discovery (for Mobile QR Companion)
 //! - Diff-throttled Screen OCR Frame Gate
 
+#[cfg(windows)]
+mod winrt_native;
+
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -590,43 +593,22 @@ pub fn capture_screen_region_bmp(_x: i32, _y: i32, _w: i32, _h: i32) -> Result<V
     Ok(Vec::new())
 }
 
-/// Run built-in Windows 10/11 WinRT `Windows.Media.Ocr.OcrEngine` on an image file (zero VRAM, zero downloads).
+/// Run built-in Windows 10/11 WinRT `Windows.Media.Ocr.OcrEngine` directly on BMP bytes in RAM (zero PowerShell, <20ms).
+#[cfg(windows)]
+pub fn run_windows_native_ocr_bmp(bmp: &[u8], lang_tag: Option<&str>) -> Result<String, NativeError> {
+    winrt_native::run_winrt_ocr_bmp(bmp, lang_tag)
+}
+
+#[cfg(not(windows))]
+pub fn run_windows_native_ocr_bmp(_bmp: &[u8], _lang_tag: Option<&str>) -> Result<String, NativeError> {
+    Ok(String::new())
+}
+
+/// Run built-in Windows 10/11 WinRT `Windows.Media.Ocr.OcrEngine` on an image file (pure native Rust, zero PowerShell).
 #[cfg(windows)]
 pub fn run_windows_native_ocr(image_path: &Path, lang_tag: Option<&str>) -> Result<String, NativeError> {
-    let p_str = image_path.to_string_lossy().replace('\'', "''");
-    let engine_expr = match lang_tag.filter(|s| !s.is_empty() && *s != "auto") {
-        Some(tag) => {
-            let safe_tag = tag.replace('\'', "");
-            format!("[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('{safe_tag}'))")
-        }
-        None => "[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()".to_string(),
-    };
-    let ps = format!(
-        "$OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-         Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
-         $null = [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]; \
-         $null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]; \
-         $null = [Windows.Media.Ocr.OcrEngine,Windows.Media.Ocr,ContentType=WindowsRuntime]; \
-         $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]; \
-         function Await($op, $type) {{ $t = $asTaskGeneric.MakeGenericMethod($type).Invoke($null, @($op)); $t.Wait(); return $t.Result }}; \
-         $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{p_str}')) ([Windows.Storage.StorageFile]); \
-         $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); \
-         $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
-         $bmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
-         $ocr = {engine_expr}; \
-         if (-not $ocr) {{ $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }}; \
-         $res = Await ($ocr.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]); \
-         Write-Output $res.Text"
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-        .output()?;
-    if !out.status.success() {
-        return Err(NativeError::Os(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let bytes = std::fs::read(image_path)?;
+    winrt_native::run_winrt_ocr_bmp(&bytes, lang_tag)
 }
 
 #[cfg(not(windows))]
@@ -731,44 +713,7 @@ impl Drop for GlobalHotkeyHandle {
 
 #[cfg(windows)]
 pub fn synthesize_windows_sapi_wav(text: &str, rate: i32) -> Result<Vec<u8>, NativeError> {
-    let clean = text.trim();
-    if clean.is_empty() {
-        return Ok(Vec::new());
-    }
-    let tmp = std::env::temp_dir().join(format!(
-        "seavoice_sapi_{}_{}.wav",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let safe_path = tmp.to_string_lossy().replace('\'', "''");
-    let safe_text = clean
-        .replace('\'', "''")
-        .replace('\r', " ")
-        .replace('\n', " ");
-    let clamped_rate = rate.clamp(-6, 6);
-    let ps = format!(
-        "Add-Type -AssemblyName System.Speech; \
-         $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-         $s.Rate = {clamped_rate}; \
-         $s.SetOutputToWaveFile('{safe_path}'); \
-         $s.Speak('{safe_text}'); \
-         $s.Dispose()"
-    );
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-        .output()?;
-    if !out.status.success() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(NativeError::Os(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
-    }
-    let bytes = std::fs::read(&tmp)?;
-    let _ = std::fs::remove_file(&tmp);
-    Ok(bytes)
+    winrt_native::synthesize_winrt_wav(text, rate)
 }
 
 #[cfg(not(windows))]
@@ -792,87 +737,17 @@ pub fn bmp_to_png_bytes(bmp: &[u8]) -> Result<Vec<u8>, NativeError> {
 
 #[cfg(windows)]
 pub fn pick_screen_region_interactive() -> Result<Option<(i32, i32, i32, i32)>, NativeError> {
-    let ps = r#"
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
-$form = New-Object System.Windows.Forms.Form
-$form.FormBorderStyle = 'None'
-$form.StartPosition = 'Manual'
-$form.Location = New-Object System.Drawing.Point($vs.Left, $vs.Top)
-$form.Size = New-Object System.Drawing.Size($vs.Width, $vs.Height)
-$form.TopMost = $true
-$form.BackColor = [System.Drawing.Color]::FromArgb(14, 24, 26)
-$form.Opacity = 0.28
-$form.Cursor = [System.Windows.Forms.Cursors]::Cross
-$form.KeyPreview = $true
+    winrt_native::pick_screen_region_win32()
+}
 
-$script:dragging = $false
-$script:startPt = [System.Drawing.Point]::Empty
-$script:curPt = [System.Drawing.Point]::Empty
-$script:picked = $null
+#[cfg(windows)]
+pub fn pick_media_file_interactive() -> Result<Option<String>, NativeError> {
+    winrt_native::pick_media_file_dialog()
+}
 
-$form.Add_KeyDown({
-  if ($_.KeyCode -eq 'Escape') { $form.Close() }
-})
-$form.Add_MouseDown({
-  if ($_.Button -eq 'Left') {
-    $script:dragging = $true
-    $script:startPt = $_.Location
-    $script:curPt = $_.Location
-  }
-})
-$form.Add_MouseMove({
-  if ($script:dragging) {
-    $script:curPt = $_.Location
-    $form.Invalidate()
-  }
-})
-$form.Add_MouseUp({
-  if ($script:dragging) {
-    $script:dragging = $false
-    $x = [Math]::Min($script:startPt.X, $script:curPt.X) + $vs.Left
-    $y = [Math]::Min($script:startPt.Y, $script:curPt.Y) + $vs.Top
-    $w = [Math]::Abs($script:curPt.X - $script:startPt.X)
-    $h = [Math]::Abs($script:curPt.Y - $script:startPt.Y)
-    if ($w -ge 16 -and $h -ge 16) {
-      $script:picked = "$x,$y,$w,$h"
-    }
-    $form.Close()
-  }
-})
-$form.Add_Paint({
-  if ($script:dragging) {
-    $rx = [Math]::Min($script:startPt.X, $script:curPt.X)
-    $ry = [Math]::Min($script:startPt.Y, $script:curPt.Y)
-    $rw = [Math]::Abs($script:curPt.X - $script:startPt.X)
-    $rh = [Math]::Abs($script:curPt.Y - $script:startPt.Y)
-    $pen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(127, 232, 220), 3)
-    $_.Graphics.DrawRectangle($pen, $rx, $ry, $rw, $rh)
-    $pen.Dispose()
-  }
-})
-[void]$form.ShowDialog()
-if ($script:picked) { Write-Output $script:picked }
-"#;
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", ps])
-        .output()?;
-    if !out.status.success() {
-        return Err(NativeError::Os(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() {
-        return Ok(None);
-    }
-    let parts: Vec<i32> = text.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-    if parts.len() == 4 {
-        Ok(Some((parts[0], parts[1], parts[2], parts[3])))
-    } else {
-        Ok(None)
-    }
+#[cfg(not(windows))]
+pub fn pick_media_file_interactive() -> Result<Option<String>, NativeError> {
+    Ok(None)
 }
 
 #[cfg(not(windows))]
@@ -978,85 +853,7 @@ impl Drop for HoldToSpeakHandle {
 
 #[cfg(windows)]
 pub fn set_system_audio_ducking(duck: bool) -> Result<(), NativeError> {
-    let target_level = if duck { "0.28f" } else { "1.0f" };
-    let self_pid = std::process::id();
-    let cs = format!(
-        r#"
-using System;
-using System.Runtime.InteropServices;
-
-public static class SeaVoiceDucker {{
-    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
-    private class MMDeviceEnumeratorCom {{}}
-
-    [Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDeviceEnumerator {{
-        int NotImpl1();
-        [PreserveSig] int GetDefaultAudioEndpoint(int dataFlow, int role, out IMMDevice ppDevice);
-    }}
-
-    [Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMMDevice {{
-        [PreserveSig] int Activate(ref Guid iid, int dwClsCtx, IntPtr pActivationParams, [MarshalAs(UnmanagedType.IUnknown)] out object ppInterface);
-    }}
-
-    [Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioSessionManager2 {{
-        int NotImpl1(); int NotImpl2();
-        [PreserveSig] int GetSessionEnumerator(out IAudioSessionEnumerator sessionEnum);
-    }}
-
-    [Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioSessionEnumerator {{
-        [PreserveSig] int GetCount(out int sessionCount);
-        [PreserveSig] int GetSession(int sessionCount, out IAudioSessionControl2 session);
-    }}
-
-    [Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAudioSessionControl2 {{
-        int N1(); int N2(); int N3(); int N4(); int N5(); int N6(); int N7(); int N8(); int N9();
-        int N10(); int N11();
-        [PreserveSig] int GetProcessId(out uint pid);
-    }}
-
-    [Guid("87CE5498-68D6-44E5-9215-6DA47EF883D8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ISimpleAudioVolume {{
-        [PreserveSig] int SetMasterVolume(float fLevel, ref Guid eventContext);
-    }}
-
-    public static void SetOtherSessionsVolume(float level, uint excludePid) {{
-        var enumerator = (IMMDeviceEnumerator)(new MMDeviceEnumeratorCom());
-        IMMDevice dev;
-        if (enumerator.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return;
-        Guid iid = typeof(IAudioSessionManager2).GUID;
-        object o;
-        if (dev.Activate(ref iid, 23, IntPtr.Zero, out o) != 0 || o == null) return;
-        var mgr = (IAudioSessionManager2)o;
-        IAudioSessionEnumerator senum;
-        if (mgr.GetSessionEnumerator(out senum) != 0 || senum == null) return;
-        int count = 0;
-        senum.GetCount(out count);
-        Guid ctx = Guid.Empty;
-        for (int i = 0; i < count; i++) {{
-            IAudioSessionControl2 ctl;
-            if (senum.GetSession(i, out ctl) != 0 || ctl == null) continue;
-            uint pid = 0;
-            ctl.GetProcessId(out pid);
-            if (pid == 0 || pid == excludePid) continue;
-            var vol = ctl as ISimpleAudioVolume;
-            if (vol != null) vol.SetMasterVolume(level, ref ctx);
-        }}
-    }}
-}}
-"#
-    );
-    let ps = format!(
-        "Add-Type -TypeDefinition @'\n{cs}\n'@; [SeaVoiceDucker]::SetOtherSessionsVolume({target_level}, {self_pid})"
-    );
-    let _ = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps])
-        .output()?;
-    Ok(())
+    winrt_native::set_coreaudio_ducking(duck)
 }
 
 #[cfg(not(windows))]
@@ -1068,12 +865,7 @@ pub fn set_system_audio_ducking(_duck: bool) -> Result<(), NativeError> {
 
 #[cfg(windows)]
 pub fn get_autostart_enabled() -> bool {
-    let ps = r#"if (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'SeaVoice' -ErrorAction SilentlyContinue) { '1' } else { '0' }"#;
-    std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "1")
-        .unwrap_or(false)
+    winrt_native::reg_get_autostart()
 }
 
 #[cfg(not(windows))]
@@ -1083,23 +875,7 @@ pub fn get_autostart_enabled() -> bool {
 
 #[cfg(windows)]
 pub fn set_autostart_enabled(enabled: bool, exe_path: &Path) -> Result<bool, NativeError> {
-    let ps = if enabled {
-        let safe = exe_path.to_string_lossy().replace('\'', "''");
-        format!(
-            "Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SeaVoice' -Value '\"{safe}\"'"
-        )
-    } else {
-        "Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'SeaVoice' -ErrorAction SilentlyContinue".to_string()
-    };
-    let out = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-        .output()?;
-    if !out.status.success() {
-        return Err(NativeError::Os(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
-    }
-    Ok(enabled)
+    winrt_native::reg_set_autostart(enabled, exe_path)
 }
 
 #[cfg(not(windows))]

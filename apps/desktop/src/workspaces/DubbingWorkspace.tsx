@@ -286,8 +286,32 @@ export function DubbingWorkspace(props: Props) {
     }
   }
 
+  const browseVideoFile = async () => {
+    const r = await daemon.systemPickFile()
+    if (r.ok && r.data?.picked && r.data.path) {
+      setSourceInput(r.data.path)
+      setPreviewVideoPath(r.data.path)
+      props.onToast(`Selected video: ${r.data.path}`)
+    } else if (!r.ok) {
+      props.onToast(r.data?.error ?? "Start SeaVoice daemon to open native Windows file picker")
+    }
+  }
+
   return (
-    <div class="sv-main">
+    <div
+      class="sv-main"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault()
+        const file = e.dataTransfer?.files?.[0] as (File & { path?: string }) | undefined
+        if (file) {
+          const p = file.path || file.name
+          setSourceInput(p)
+          if (file.path) setPreviewVideoPath(file.path)
+          props.onToast(`Dropped media: ${file.name}`)
+        }
+      }}
+    >
       <section class={`${glassClass("card")} sv-panel`}>
         <div class="sv-panel__head">
           <div>
@@ -303,10 +327,18 @@ export function DubbingWorkspace(props: Props) {
             <button
               type="button"
               disabled={busy()}
+              class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={browseVideoFile}
+            >
+              {props.t("dub_browse")}
+            </button>
+            <button
+              type="button"
+              disabled={busy()}
               class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
               onClick={probeSourceMedia}
             >
-              Probe Media
+              {props.t("dub_probe")}
             </button>
             <button
               type="button"
@@ -314,7 +346,7 @@ export function DubbingWorkspace(props: Props) {
               class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
               onClick={autoTranscribeVideo}
             >
-              Auto-Transcribe (yt-dlp/CUDA)
+              {props.t("dub_auto_transcribe")}
             </button>
             <button
               type="button"
@@ -322,7 +354,7 @@ export function DubbingWorkspace(props: Props) {
               class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
               onClick={translateAllCues}
             >
-              3-Pass Translate Cues
+              {props.t("dub_translate_cues")}
             </button>
             <button
               type="button"
@@ -404,7 +436,7 @@ export function DubbingWorkspace(props: Props) {
       <div class="sv-grid-2">
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
-            <h3 class="sv-panel__title">Studio Video Preview & Cue Waveform Timeline</h3>
+            <h3 class="sv-panel__title">{props.t("dub_video_title")}</h3>
             <span class={`${glassClass("teal", { still: true })} sv-badge`}>Click cue bar to scrub</span>
           </div>
           <Show
@@ -456,7 +488,7 @@ export function DubbingWorkspace(props: Props) {
 
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
-            <h3 class="sv-panel__title">Cast Panel (Per-Speaker Voice Profiles)</h3>
+            <h3 class="sv-panel__title">{props.t("dub_cast_title")}</h3>
             <span class={`${glassClass("blue", { still: true })} sv-badge`}>3–15s Per-Line Auto Reference</span>
           </div>
           <div class="sv-list">
@@ -510,7 +542,7 @@ export function DubbingWorkspace(props: Props) {
       <div class="sv-grid-2">
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
-            <h3 class="sv-panel__title">Editable Cue Timeline & Multi-Take Regeneration</h3>
+            <h3 class="sv-panel__title">{props.t("dub_timeline_title")}</h3>
             <span class={`${glassClass("mint", { still: true })} sv-badge`}>Edit 1 line without full re-render</span>
           </div>
           <div class="sv-list">
@@ -531,7 +563,7 @@ export function DubbingWorkspace(props: Props) {
                         class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
                         onClick={() => regenerateCue(cue.index)}
                       >
-                        Re-take Line
+                        {props.t("dub_retake")}
                       </button>
                     </div>
                   </div>
@@ -558,7 +590,7 @@ export function DubbingWorkspace(props: Props) {
 
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
-            <h3 class="sv-panel__title">Stage 3: Visual Lip-Sync & FFmpeg Ambience Remux</h3>
+            <h3 class="sv-panel__title">{props.t("dub_lipsync_title")}</h3>
             <span class={`${glassClass("magenta", { still: true })} sv-badge`}>Clean Vocal WAV → Lip-Sync → BGM Remux</span>
           </div>
           <p class="sv-muted">

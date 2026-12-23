@@ -133,7 +133,7 @@ export function OcrWorkspace(props: Props) {
               class={`${glassClass(loopRunning() ? "coral" : "blue", { button: true, ripple: true })} g-btn`}
               onClick={toggleLiveLoop}
             >
-              {loopRunning() ? "Stop Live OCR Loop" : "Start Live OCR Loop → Overlay"}
+              {loopRunning() ? props.t("ocr_stop_loop") : props.t("ocr_start_loop")}
             </button>
             <button
               type="button"
@@ -141,7 +141,7 @@ export function OcrWorkspace(props: Props) {
               class={`${glassClass("amber", { button: true, ripple: true })} g-btn`}
               onClick={pickRegionOnScreen}
             >
-              Drag-Select Region
+              {props.t("ocr_drag_pick")}
             </button>
             <button
               type="button"
@@ -149,14 +149,14 @@ export function OcrWorkspace(props: Props) {
               class={`${glassClass("mint", { button: true, ripple: true })} g-btn`}
               onClick={captureNow}
             >
-              {busy() ? "Capturing..." : "Capture Once"}
+              {busy() ? "..." : props.t("ocr_capture_once")}
             </button>
           </div>
         </div>
 
         <div class="sv-row">
           <div class="sv-field">
-            <label for="ocr-engine">OCR / Vision Engine</label>
+            <label for="ocr-engine">{props.t("ocr_engine_label")}</label>
             <select
               id="ocr-engine"
               class="sv-select"
@@ -169,7 +169,7 @@ export function OcrWorkspace(props: Props) {
             </select>
           </div>
           <div class="sv-field">
-            <label for="ocr-poll">Diff-Throttled Interval ({intervalMs()} ms)</label>
+            <label for="ocr-poll">{props.t("ocr_interval_label")} ({intervalMs()} ms)</label>
             <input
               id="ocr-poll"
               type="range"
@@ -213,7 +213,7 @@ export function OcrWorkspace(props: Props) {
       <Show when={ocrText() || ocrTranslation()}>
         <section class={`${glassClass("white")} sv-panel sv-selectable`}>
           <div class="sv-panel__head">
-            <h3 class="sv-panel__title">Recognized Screen Text & Translation</h3>
+            <h3 class="sv-panel__title">{props.t("ocr_result_title")}</h3>
             <Show when={elapsedMs() !== null}>
               <span class={`${glassClass("green", { still: true })} sv-badge`}>{elapsedMs()} ms</span>
             </Show>

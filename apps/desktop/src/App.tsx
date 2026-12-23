@@ -51,6 +51,19 @@ export function App() {
     onCleanup(teardown)
   })
 
+  const syncOverlayTheme = (nextTheme: ThemeId, nextMode: ModeId) => {
+    void import("./lib/daemon.js").then(async ({ daemon }) => {
+      const cur = await daemon.overlayPrefsGet()
+      await daemon.overlayPrefsSet({
+        layout_mode: cur?.layout_mode ?? "rollup",
+        font_size: cur?.font_size ?? 17,
+        opacity: cur?.opacity ?? 0.94,
+        theme: nextTheme,
+        mode: nextMode,
+      })
+    })
+  }
+
   const navItems: ReadonlyArray<{ id: WorkspaceId; labelKey: string; slot: "mint" | "blue" | "teal" | "amber" | "magenta" | "green" }> = [
     { id: "live", labelKey: "ws_live", slot: "mint" },
     { id: "dictate", labelKey: "ws_dictate", slot: "blue" },
@@ -88,6 +101,7 @@ export function App() {
                   onClick={(e) => {
                     setTheme(item.id)
                     applyTheme(item.id, { x: e.clientX, y: e.clientY })
+                    syncOverlayTheme(item.id, mode())
                   }}
                 />
               )}
@@ -103,6 +117,7 @@ export function App() {
               const next: ModeId = mode() === "day" ? "dusk" : "day"
               setMode(next)
               applyMode(next, { x: e.clientX, y: e.clientY })
+              syncOverlayTheme(theme(), next)
             }}
           >
             {mode() === "day" ? t("mode_day") : t("mode_dusk")}
@@ -183,7 +198,15 @@ export function App() {
 
       <main class="sv-main">
         <Show when={workspace() === "live"}>
-          <LiveWorkspace t={t} activeTier={activeTier()} onToast={showToast} />
+          <LiveWorkspace
+            t={t}
+            activeTier={activeTier()}
+            onOpenHub={(tier) => {
+              setActiveTier(tier)
+              setWorkspace("hub")
+            }}
+            onToast={showToast}
+          />
         </Show>
         <Show when={workspace() === "dictate"}>
           <DictateWorkspace t={t} onToast={showToast} />

@@ -261,6 +261,32 @@ export const daemon = {
   llmStop: () => postJson<{ ok: boolean; stopped?: boolean }>("/api/llm/stop", {}),
   workerProvision: (req: { backend: string; gpu_type?: string; endpoint_url?: string }) =>
     postJson<{ ok: boolean; endpoint_url?: string; error?: string }>("/api/worker/provision", req),
+  systemPickFile: () =>
+    postJson<{ ok: boolean; picked?: boolean; path?: string; error?: string }>("/api/system/pick-file", {}),
+  pipelineDiagnostics: () =>
+    getJson<{
+      ok: boolean
+      asr_ready: boolean
+      translation_ready: boolean
+      local_worker_running: boolean
+      llm_running: boolean
+      connected_providers: string[]
+      last_error?: string | null
+      hint: string
+    }>("/api/pipeline/diagnostics"),
+  overlayPrefsGet: () =>
+    getJson<{ layout_mode: string; font_size: number; opacity: number; theme: string; mode: string }>(
+      "/api/overlay/prefs",
+    ),
+  overlayPrefsSet: (prefs: {
+    layout_mode: string
+    font_size: number
+    opacity: number
+    theme: string
+    mode: string
+  }) => postJson<{ ok: boolean }>("/api/overlay/prefs", prefs),
+  installRuntime: (runtime: "htdemucs-weights" | "llama-server" | "musetalk-weights") =>
+    postJson<{ ok: boolean; started?: string; error?: string }>("/api/models/install-runtime", { runtime }),
   mediaFileUrl: (filePath: string) => `${DAEMON_BASE}/api/media/file?path=${encodeURIComponent(filePath)}`,
   ocrLoopStart: (req: {
     x: number

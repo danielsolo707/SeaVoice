@@ -254,10 +254,44 @@ export function ComputeHubWorkspace(props: Props) {
                 {workerBusy()
                   ? "Working..."
                   : workerStat()?.local_running
-                    ? "Stop Local GPU Worker"
-                    : "Start Local GPU Worker"}
+                    ? props.t("hub_stop_worker")
+                    : props.t("hub_start_worker")}
               </button>
             </div>
+          </div>
+
+          {/* 1-Click Local Runtime & Heavy Neural Weights Installer */}
+          <div class="sv-row">
+            <button
+              type="button"
+              class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={async () => {
+                const r = await daemon.installRuntime("llama-server")
+                props.onToast(r.ok ? "Downloading official llama-server Vulkan binary (watch SSE progress)..." : (r.data?.error ?? "Daemon offline"))
+              }}
+            >
+              {props.t("hub_install_llama")}
+            </button>
+            <button
+              type="button"
+              class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={async () => {
+                const r = await daemon.installRuntime("htdemucs-weights")
+                props.onToast(r.ok ? "Downloading HTDemucs separation weights..." : (r.data?.error ?? "Daemon offline"))
+              }}
+            >
+              {props.t("hub_install_demucs")}
+            </button>
+            <button
+              type="button"
+              class={`${glassClass("magenta", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={async () => {
+                const r = await daemon.installRuntime("musetalk-weights")
+                props.onToast(r.ok ? "Started MuseTalk 1.5 weights installer in background..." : (r.data?.error ?? "MuseTalk repo not found"))
+              }}
+            >
+              {props.t("hub_install_musetalk")}
+            </button>
           </div>
 
           <div class="sv-row">

@@ -7,7 +7,8 @@
 
 use base64::Engine;
 use engine_native_win::{
-    capture_screen_region_bmp, run_windows_native_ocr, synthesize_windows_sapi_wav, OcrFrameGate,
+    capture_screen_region_bmp, run_windows_native_ocr_bmp, synthesize_windows_sapi_wav,
+    OcrFrameGate,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -93,64 +94,57 @@ pub fn start_ocr_loop(state: Arc<DaemonState>, cfg: OcrLoopConfig) -> Value {
     tokio::spawn(async move {
         let mut gate = OcrFrameGate::default();
         let mut last_text = String::new();
-        let tmp_img = state.data_dir.join("ocr_loop_frame.bmp");
 
         while !stop_flag.load(Ordering::Relaxed) {
             frames_checked.fetch_add(1, Ordering::Relaxed);
             let bmp_res = capture_screen_region_bmp(cfg.x, cfg.y, cfg.width, cfg.height);
             if let Ok(bmp) = bmp_res {
                 if !bmp.is_empty() && gate.should_run_ocr(&bmp) {
-                    if let Some(parent) = tmp_img.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if std::fs::write(&tmp_img, &bmp).is_ok() {
-                        let img_clone = tmp_img.clone();
-                        let src_lang = cfg.source_lang.clone();
-                        let ocr_res = tokio::task::spawn_blocking(move || {
-                            let tag = if src_lang.is_empty() || src_lang == "auto" {
-                                None
-                            } else {
-                                Some(src_lang.as_str())
-                            };
-                            run_windows_native_ocr(&img_clone, tag)
-                        })
-                        .await;
+                    let src_lang = cfg.source_lang.clone();
+                    let ocr_res = tokio::task::spawn_blocking(move || {
+                        let tag = if src_lang.is_empty() || src_lang == "auto" {
+                            None
+                        } else {
+                            Some(src_lang.as_str())
+                        };
+                        run_windows_native_ocr_bmp(&bmp, tag)
+                    })
+                    .await;
 
-                        if let Ok(Ok(text)) = ocr_res {
-                            let trimmed = text.trim().to_string();
-                            if !trimmed.is_empty() && trimmed != last_text {
-                                last_text = trimmed.clone();
-                                let pipe = state.pipeline_cfg.lock().clone();
-                                let translation = if cfg.translate {
-                                    let req = TranslateApiReq {
-                                        provider_id: pipe.translation_provider_id.clone(),
-                                        model: Some(pipe.translation_model.clone()),
-                                        base_url: None,
-                                        api_key: None,
-                                        text: trimmed.clone(),
-                                        source_lang: Some(cfg.source_lang.clone()),
-                                        target_lang: cfg.target_lang.clone(),
-                                        glossary: Some(pipe.vocabulary.clone()),
-                                        publish: Some(false),
-                                    };
-                                    crate::execute_translation(&state, &req)
-                                        .await
-                                        .unwrap_or_else(|_| trimmed.clone())
-                                } else {
-                                    trimmed.clone()
+                    if let Ok(Ok(text)) = ocr_res {
+                        let trimmed = text.trim().to_string();
+                        if !trimmed.is_empty() && trimmed != last_text {
+                            last_text = trimmed.clone();
+                            let pipe = state.pipeline_cfg.lock().clone();
+                            let translation = if cfg.translate {
+                                let req = TranslateApiReq {
+                                    provider_id: pipe.translation_provider_id.clone(),
+                                    model: Some(pipe.translation_model.clone()),
+                                    base_url: None,
+                                    api_key: None,
+                                    text: trimmed.clone(),
+                                    source_lang: Some(cfg.source_lang.clone()),
+                                    target_lang: cfg.target_lang.clone(),
+                                    glossary: Some(pipe.vocabulary.clone()),
+                                    publish: Some(false),
                                 };
+                                crate::execute_translation(&state, &req)
+                                    .await
+                                    .unwrap_or_else(|_| trimmed.clone())
+                            } else {
+                                trimmed.clone()
+                            };
 
-                                hits_emitted.fetch_add(1, Ordering::Relaxed);
-                                if cfg.publish_overlay {
-                                    state.record_and_broadcast(LiveSubtitleLine {
-                                        id: (crate::unix_now() * 1000.0) as u64,
-                                        speaker: "ocr".into(),
-                                        original: trimmed,
-                                        translation,
-                                        lang: cfg.source_lang.clone(),
-                                        partial: false,
-                                    });
-                                }
+                            hits_emitted.fetch_add(1, Ordering::Relaxed);
+                            if cfg.publish_overlay {
+                                state.record_and_broadcast(LiveSubtitleLine {
+                                    id: (crate::unix_now() * 1000.0) as u64,
+                                    speaker: "ocr".into(),
+                                    original: trimmed,
+                                    translation,
+                                    lang: cfg.source_lang.clone(),
+                                    partial: false,
+                                });
                             }
                         }
                     }

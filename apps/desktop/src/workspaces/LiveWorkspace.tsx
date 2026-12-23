@@ -15,6 +15,7 @@ import {
 interface Props {
   t: (k: string) => string
   activeTier: ComputeTier
+  onOpenHub?: (tier: ComputeTier) => void
   onToast: (msg: string) => void
 }
 
@@ -23,6 +24,17 @@ export function LiveWorkspace(props: Props) {
   const [daemonOnline, setDaemonOnline] = createSignal(false)
   const [clickThrough, setClickThrough] = createSignal(false)
   const [autostart, setAutostart] = createSignal(false)
+  const [diagHint, setDiagHint] = createSignal("")
+  const [diagErr, setDiagErr] = createSignal("")
+  const [startingWorker, setStartingWorker] = createSignal(false)
+
+  const refreshDiagnostics = async () => {
+    const d = await daemon.pipelineDiagnostics()
+    if (d) {
+      setDiagHint(d.hint || "")
+      setDiagErr(d.last_error || "")
+    }
+  }
   const [liveDubbing, setLiveDubbing] = createSignal(false)
   const [layoutMode, setLayoutMode] = createSignal<"wrap" | "ellipsis" | "shrink" | "rollup">("rollup")
   const [vadMode, setVadMode] = createSignal<"auto" | "fixed">("auto")
@@ -81,6 +93,9 @@ export function LiveWorkspace(props: Props) {
         daemon.autostartGet(),
       ])
       if (autoRes?.ok) setAutostart(autoRes.enabled)
+      await refreshDiagnostics()
+      const diagTimer = setInterval(() => void refreshDiagnostics(), 4000)
+      onCleanup(() => clearInterval(diagTimer))
       if (devRes?.devices) setDevices(devRes.devices)
       if (stRes) setListening(stRes.running)
       if (qrRes) {
@@ -219,6 +234,50 @@ export function LiveWorkspace(props: Props) {
 
   return (
     <div class="sv-main">
+      <Show when={daemonOnline() && (diagHint() || diagErr())}>
+        <section class={`${glassClass(diagErr() ? "coral" : "amber")} sv-panel`}>
+          <div class="sv-panel__head">
+            <div>
+              <strong class="sv-panel__title">{props.t("live_setup_ready")}</strong>
+              <p class="sv-muted" style={{ margin: "2px 0 0 0" }}>
+                {diagErr() || diagHint()}
+              </p>
+            </div>
+            <div class="sv-row">
+              <button
+                type="button"
+                disabled={startingWorker()}
+                class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={async () => {
+                  setStartingWorker(true)
+                  try {
+                    const r = await daemon.workerStart()
+                    if (r.ok && r.data?.ok) {
+                      await updatePipe({ asr_tier: "local", asr_provider_id: "local-worker" })
+                      await refreshDiagnostics()
+                      props.onToast(`RTX 4070 Local CUDA Worker ready (${r.data.health?.gpu_name ?? "CUDA"})!`)
+                    } else {
+                      props.onToast(r.data?.error ?? "Could not start local GPU worker")
+                    }
+                  } finally {
+                    setStartingWorker(false)
+                  }
+                }}
+              >
+                {startingWorker() ? "..." : props.t("live_btn_start_cuda")}
+              </button>
+              <button
+                type="button"
+                class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => props.onOpenHub?.("cloud-api")}
+              >
+                {props.t("live_btn_open_vault")}
+              </button>
+            </div>
+          </div>
+        </section>
+      </Show>
+
       <section class={`${glassClass("card")} sv-panel`}>
         <div class="sv-panel__head">
           <div>
@@ -258,7 +317,7 @@ export function LiveWorkspace(props: Props) {
                 props.onToast(`Overlay Click-Through: ${next ? "ON (WS_EX_TRANSPARENT)" : "OFF"}`)
               }}
             >
-              Click-Through: {clickThrough() ? "ON" : "OFF"}
+              {props.t("live_clickthrough")}: {clickThrough() ? "ON" : "OFF"}
             </button>
             <button
               type="button"
@@ -273,7 +332,7 @@ export function LiveWorkspace(props: Props) {
                 }
               }}
             >
-              Autostart: {autostart() ? "ON" : "OFF"}
+              {props.t("live_autostart")}: {autostart() ? "ON" : "OFF"}
             </button>
           </div>
         </div>
@@ -281,7 +340,7 @@ export function LiveWorkspace(props: Props) {
         {/* Live Audio Device + Real-Time WASAPI RMS & VAD Meter */}
         <div class="sv-row">
           <div class="sv-field">
-            <label for="loopback-dev">WASAPI System Audio Device</label>
+            <label for="loopback-dev">{props.t("live_device")}</label>
             <select
               id="loopback-dev"
               class="sv-select"
@@ -295,7 +354,7 @@ export function LiveWorkspace(props: Props) {
             </select>
           </div>
           <div class="sv-field">
-            <label>Live Audio Level · {speaking() ? "SPEECH DETECTED" : "Idle"}</label>
+            <label>{props.t("live_level")} · {speaking() ? "SPEECH DETECTED" : "Idle"}</label>
             <div class="sv-meter">
               <div class="sv-meter__fill" style={{ width: `${rmsLevel()}%` }} />
             </div>
@@ -305,7 +364,7 @@ export function LiveWorkspace(props: Props) {
         {/* Live ASR + Translation Routing */}
         <div class="sv-row">
           <div class="sv-field">
-            <label for="pipe-asr">Live ASR Backend</label>
+            <label for="pipe-asr">{props.t("live_asr_backend")}</label>
             <select
               id="pipe-asr"
               class="sv-select"
@@ -327,7 +386,7 @@ export function LiveWorkspace(props: Props) {
             </select>
           </div>
           <div class="sv-field">
-            <label for="pipe-mt">Live Translator</label>
+            <label for="pipe-mt">{props.t("live_translator")}</label>
             <select
               id="pipe-mt"
               class="sv-select"
@@ -357,7 +416,7 @@ export function LiveWorkspace(props: Props) {
             </select>
           </div>
           <div class="sv-field">
-            <label for="pipe-tgt">Target Subtitle Language</label>
+            <label for="pipe-tgt">{props.t("live_target_lang")}</label>
             <select
               id="pipe-tgt"
               class="sv-select"
@@ -406,7 +465,18 @@ export function LiveWorkspace(props: Props) {
                   role="radio"
                   aria-checked={layoutMode() === mode}
                   class={`${glassClass(layoutMode() === mode ? "mint" : "white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                  onClick={() => setLayoutMode(mode)}
+                  onClick={() => {
+                    setLayoutMode(mode)
+                    void daemon.overlayPrefsGet().then((cur) =>
+                      daemon.overlayPrefsSet({
+                        layout_mode: mode,
+                        font_size: cur?.font_size ?? 17,
+                        opacity: cur?.opacity ?? 0.94,
+                        theme: cur?.theme ?? "sea",
+                        mode: cur?.mode ?? "day",
+                      }),
+                    )
+                  }}
                 >
                   {mode}
                 </button>
@@ -419,7 +489,7 @@ export function LiveWorkspace(props: Props) {
       <div class="sv-grid-2">
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
-            <h3 class="sv-panel__title">Live Transcript Stream</h3>
+            <h3 class="sv-panel__title">{props.t("live_stream_title")}</h3>
             <span class={`${glassClass("blue", { still: true })} sv-badge`}>BiDi / RTL Verified</span>
           </div>
           <div class="sv-list sv-selectable">
@@ -480,14 +550,14 @@ export function LiveWorkspace(props: Props) {
               class={`${glassClass("mint", { button: true, ripple: true })} g-btn`}
               onClick={() => copy(qrUrl(), "OBS URL")}
             >
-              Copy OBS URL
+              {props.t("live_copy_obs")}
             </button>
             <button
               type="button"
               class={`${glassClass("teal", { button: true, ripple: true })} g-btn`}
               onClick={pushTestCue}
             >
-              Push Test Cue
+              {props.t("live_push_test")}
             </button>
           </div>
         </section>

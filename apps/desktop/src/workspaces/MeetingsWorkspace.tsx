@@ -93,13 +93,13 @@ export function MeetingsWorkspace(props: Props) {
               class={`${glassClass(recording() ? "coral" : "mint", { button: true, ripple: true })} g-btn`}
               onClick={toggleCallRecord}
             >
-              {recording() ? "Stop & Save Meeting" : "Record Dual-Channel Call (You + Them)"}
+              {recording() ? props.t("meetings_stop_rec") : props.t("meetings_start_rec")}
             </button>
           </div>
         </div>
         <div class="sv-row">
           <div class="sv-field">
-            <label for="bm25-q">Live SQLite FTS5 BM25 Full-Text Search</label>
+            <label for="bm25-q">{props.t("meetings_search_label")}</label>
             <input
               id="bm25-q"
               type="search"
@@ -164,14 +164,14 @@ export function MeetingsWorkspace(props: Props) {
                         class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
                         onClick={() => exportOne(s.id, "srt")}
                       >
-                        Export SRT
+                        {props.t("meetings_export_srt")}
                       </button>
                       <button
                         type="button"
                         class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
                         onClick={() => exportOne(s.id, "md")}
                       >
-                        Export Markdown
+                        {props.t("meetings_export_md")}
                       </button>
                       <button
                         type="button"
@@ -179,7 +179,7 @@ export function MeetingsWorkspace(props: Props) {
                         class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
                         onClick={() => summarizeSession(s.id)}
                       >
-                        {summarizing() ? "Summarizing..." : "AI Chapters & Summary"}
+                        {summarizing() ? "..." : props.t("meetings_ai_summary")}
                       </button>
                     </div>
                   </article>
@@ -206,7 +206,7 @@ export function MeetingsWorkspace(props: Props) {
 
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
-            <h3 class="sv-panel__title">Built-in Local MCP Server (`seavoice mcp`)</h3>
+            <h3 class="sv-panel__title">{props.t("meetings_mcp_title")}</h3>
             <span class={`${glassClass("green", { still: true })} sv-badge`}>Zero Cloud · Read-Only Stdio</span>
           </div>
           <p class="sv-muted">
@@ -228,7 +228,7 @@ export function MeetingsWorkspace(props: Props) {
                 props.onToast("MCP config copied to clipboard")
               }}
             >
-              Copy MCP JSON
+              {props.t("meetings_copy_mcp")}
             </button>
           </div>
         </section>
