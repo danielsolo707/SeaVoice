@@ -74,6 +74,40 @@ export interface SearchHit {
   rank: number
 }
 
+export interface PipelineConfig {
+  asr_tier: string
+  asr_provider_id: string
+  asr_model: string
+  asr_language: string
+  translation_tier: string
+  translation_provider_id: string
+  translation_model: string
+  fallback_provider_id?: string | null
+  fallback_model?: string | null
+  target_language: string
+  vocabulary: string
+  worker_url: string
+  dictate_paste_on_you: boolean
+}
+
+export interface DownloadProgress {
+  model_id: string
+  stage: "downloading" | "verifying" | "installed" | "cancelled" | "error"
+  bytes_done: number
+  bytes_total: number
+  percent: number
+  message: string
+}
+
+export interface OcrRegionResult {
+  ok: boolean
+  changed?: boolean
+  ocr_text?: string
+  translation?: string
+  elapsed_ms?: number
+  error?: string
+}
+
 async function getJson<T>(path: string): Promise<T | null> {
   try {
     const r = await fetch(`${DAEMON_BASE}${path}`)
@@ -145,6 +179,24 @@ export const daemon = {
     postJson<{ ok: boolean; version?: number; error?: string }>("/api/anki/test", { url }),
   ankiAdd: (req: { original: string; translation: string; deck?: string; model?: string; url?: string }) =>
     postJson<{ ok: boolean; note_id?: number; error?: string }>("/api/anki/add", req),
+  pipelineGet: () => getJson<PipelineConfig>("/api/pipeline/config"),
+  pipelineSet: (cfg: PipelineConfig) => postJson<{ ok: boolean; config?: PipelineConfig }>("/api/pipeline/config", cfg),
+  modelsCatalog: () =>
+    getJson<{ models: Array<{ id: string; installed: boolean; size_bytes: number }> }>("/api/models/catalog"),
+  modelDownload: (model_id: string) =>
+    postJson<{ ok: boolean; started?: string; error?: string }>("/api/models/download", { model_id }),
+  modelCancel: (model_id: string) =>
+    postJson<{ ok: boolean; cancelled?: boolean }>(`/api/models/cancel/${encodeURIComponent(model_id)}`, {}),
+  ocrRegion: (req: {
+    x: number
+    y: number
+    width: number
+    height: number
+    source_lang?: string
+    target_lang?: string
+    translate?: boolean
+    force?: boolean
+  }) => postJson<OcrRegionResult>("/api/ocr/region", req),
   workerJob: (req: { worker_url?: string; token?: string; kind: string; model_id: string; params: Record<string, unknown> }) =>
     postJson<{ job_id?: string; outputs?: Record<string, unknown>; error?: string }>("/api/worker/proxy", req),
 }
@@ -158,4 +210,14 @@ export async function toggleTauriOverlay(): Promise<boolean> {
   }
   window.open("/overlay.html", "seavoice-overlay", "width=560,height=240")
   return true
+}
+
+export async function setTauriOverlayClickthrough(enabled: boolean): Promise<boolean> {
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+  }
+  if (win.__TAURI_INTERNALS__?.invoke) {
+    return Boolean(await win.__TAURI_INTERNALS__.invoke("set_overlay_clickthrough", { enabled }))
+  }
+  return enabled
 }

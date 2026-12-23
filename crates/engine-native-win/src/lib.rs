@@ -488,7 +488,7 @@ pub fn probe_local_hardware() -> HardwareProfile {
     }
 }
 
-// ── 5. Diff-Throttled Screen OCR Frame Gate ──
+// ── 5. Diff-Throttled Screen OCR Frame Gate + Win32 GDI Capture + Windows Native OCR ──
 
 #[derive(Default)]
 pub struct OcrFrameGate {
@@ -506,6 +506,132 @@ impl OcrFrameGate {
         self.last_hash = Some(digest);
         true
     }
+}
+
+/// Capture any screen rectangle into a valid 24-bit BMP buffer using Win32 GDI BitBlt (zero VRAM).
+#[cfg(windows)]
+pub fn capture_screen_region_bmp(x: i32, y: i32, width: i32, height: i32) -> Result<Vec<u8>, NativeError> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+        SRCCOPY,
+    };
+
+    let w = width.clamp(8, 3840);
+    let h = height.clamp(8, 2160);
+    let row_stride = ((w * 3 + 3) & !3) as usize;
+    let img_bytes = row_stride * (h as usize);
+
+    unsafe {
+        let hdc_screen = GetDC(std::ptr::null_mut());
+        if hdc_screen.is_null() {
+            return Err(NativeError::Os("GetDC failed".into()));
+        }
+        let hdc_mem = CreateCompatibleDC(hdc_screen);
+        let hbm = CreateCompatibleBitmap(hdc_screen, w, h);
+        let old = SelectObject(hdc_mem, hbm);
+        let ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY);
+
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 24;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut pixels = vec![0u8; img_bytes];
+        if ok != 0 {
+            GetDIBits(
+                hdc_mem,
+                hbm,
+                0,
+                h as u32,
+                pixels.as_mut_ptr() as *mut _,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+        }
+
+        SelectObject(hdc_mem, old);
+        DeleteObject(hbm);
+        DeleteDC(hdc_mem);
+        ReleaseDC(std::ptr::null_mut(), hdc_screen);
+
+        if ok == 0 {
+            return Err(NativeError::Os("BitBlt failed".into()));
+        }
+
+        // Build standard 54-byte BMP header + pixel payload
+        let file_size = (54 + img_bytes) as u32;
+        let mut bmp = Vec::with_capacity(file_size as usize);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&w.to_le_bytes());
+        bmp.extend_from_slice(&h.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&(img_bytes as u32).to_le_bytes());
+        bmp.extend_from_slice(&2835u32.to_le_bytes());
+        bmp.extend_from_slice(&2835u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&pixels);
+        Ok(bmp)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn capture_screen_region_bmp(_x: i32, _y: i32, _w: i32, _h: i32) -> Result<Vec<u8>, NativeError> {
+    Ok(Vec::new())
+}
+
+/// Run built-in Windows 10/11 WinRT `Windows.Media.Ocr.OcrEngine` on an image file (zero VRAM, zero downloads).
+#[cfg(windows)]
+pub fn run_windows_native_ocr(image_path: &Path, lang_tag: Option<&str>) -> Result<String, NativeError> {
+    let p_str = image_path.to_string_lossy().replace('\'', "''");
+    let engine_expr = match lang_tag.filter(|s| !s.is_empty() && *s != "auto") {
+        Some(tag) => {
+            let safe_tag = tag.replace('\'', "");
+            format!("[Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('{safe_tag}'))")
+        }
+        None => "[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()".to_string(),
+    };
+    let ps = format!(
+        "$OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
+         $null = [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]; \
+         $null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]; \
+         $null = [Windows.Media.Ocr.OcrEngine,Windows.Media.Ocr,ContentType=WindowsRuntime]; \
+         $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {{ $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' }})[0]; \
+         function Await($op, $type) {{ $t = $asTaskGeneric.MakeGenericMethod($type).Invoke($null, @($op)); $t.Wait(); return $t.Result }}; \
+         $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('{p_str}')) ([Windows.Storage.StorageFile]); \
+         $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]); \
+         $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder]); \
+         $bmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]); \
+         $ocr = {engine_expr}; \
+         if (-not $ocr) {{ $ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }}; \
+         $res = Await ($ocr.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]); \
+         Write-Output $res.Text"
+    );
+    let out = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .output()?;
+    if !out.status.success() {
+        return Err(NativeError::Os(
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+#[cfg(not(windows))]
+pub fn run_windows_native_ocr(_image_path: &Path, _lang_tag: Option<&str>) -> Result<String, NativeError> {
+    Ok(String::new())
 }
 
 #[cfg(test)]

@@ -6,6 +6,8 @@
 //! - Real AnkiConnect v6 client + Win32 Paste-at-Cursor + Local Model downloader
 //! - Real read-only MCP (Model Context Protocol) JSON-RPC stdio server
 
+pub mod pipeline;
+
 use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{header, HeaderMap, Method, StatusCode},
@@ -16,29 +18,35 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
-use engine_audio::{
-    list_audio_devices, AudioTelemetry, CaptureSession, CapturedSegment,
-};
+use engine_audio::{list_audio_devices, AudioTelemetry, CaptureSession, CapturedSegment};
 use engine_core::{redact_secrets, MaxSpeechMode, SpeakerChannel};
-use engine_local_models::LocalModelStore;
+use engine_local_models::{
+    builtin_downloadable_catalog, DownloadProgress, InstalledModelRecord, LocalModelStore,
+};
 use engine_native_win::{
-    default_app_rules, get_foreground_window_info, paste_text_at_cursor, probe_local_hardware,
-    AppAwareRule, ProviderCredential, SecureVault,
+    capture_screen_region_bmp, default_app_rules, get_foreground_window_info, local_lan_ip,
+    paste_text_at_cursor, probe_local_hardware, run_windows_native_ocr, AppAwareRule,
+    OcrFrameGate, ProviderCredential, SecureVault,
 };
 use engine_storage::{render_markdown, render_srt, SeaVoiceStore};
 use futures_util::stream::Stream;
 use parking_lot::Mutex;
+use pipeline::{process_captured_segment, PipelineConfig};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     convert::Infallible,
     io::{BufRead, Write},
     net::SocketAddr,
     path::PathBuf,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::broadcast;
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
@@ -69,6 +77,10 @@ pub struct DaemonState {
     pub tx: broadcast::Sender<LiveSubtitleLine>,
     pub telemetry_tx: broadcast::Sender<AudioTelemetry>,
     pub segment_tx: broadcast::Sender<CapturedSegment>,
+    pub download_tx: broadcast::Sender<DownloadProgress>,
+    pub download_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub pipeline_cfg: Mutex<PipelineConfig>,
+    pub ocr_gate: Mutex<OcrFrameGate>,
     pub recent: Mutex<Vec<LiveSubtitleLine>>,
     pub app_rules: Mutex<Vec<AppAwareRule>>,
     pub capture: Mutex<LiveCaptureHandles>,
@@ -92,13 +104,14 @@ impl DaemonState {
         let (tx, _) = broadcast::channel(64);
         let (telemetry_tx, _) = broadcast::channel(64);
         let (segment_tx, _) = broadcast::channel(32);
+        let (download_tx, _) = broadcast::channel(64);
         let http = reqwest::Client::builder()
             .user_agent("SeaVoice/0.1")
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        Ok(Arc::new(Self {
+        let state = Arc::new(Self {
             vault: SecureVault::new(data_dir.join("vault.json")),
             models: LocalModelStore::new(data_dir.join("models")),
             data_dir,
@@ -107,6 +120,10 @@ impl DaemonState {
             tx,
             telemetry_tx,
             segment_tx,
+            download_tx,
+            download_cancels: Mutex::new(HashMap::new()),
+            pipeline_cfg: Mutex::new(PipelineConfig::default()),
+            ocr_gate: Mutex::new(OcrFrameGate::default()),
             recent: Mutex::new(Vec::new()),
             app_rules: Mutex::new(default_app_rules()),
             capture: Mutex::new(LiveCaptureHandles {
@@ -116,8 +133,68 @@ impl DaemonState {
             }),
             allow_lan,
             port: Mutex::new(8787),
-        }))
+        });
+
+        Ok(state)
     }
+
+    pub fn record_and_broadcast(&self, line: LiveSubtitleLine) {
+        if !line.partial {
+            let sid = {
+                let mut cap = self.capture.lock();
+                match cap.active_session_id {
+                    Some(id) => Some(id),
+                    None => {
+                        let created = self
+                            .store
+                            .lock()
+                            .new_session("Live Session", "live", unix_now())
+                            .ok();
+                        cap.active_session_id = created;
+                        created
+                    }
+                }
+            };
+            if let Some(session_id) = sid {
+                let _ = self.store.lock().add_entry(
+                    session_id,
+                    unix_now(),
+                    2.5,
+                    &line.speaker,
+                    &line.lang,
+                    &line.original,
+                    &line.translation,
+                );
+            }
+        }
+        {
+            let mut recent = self.recent.lock();
+            if let Some(slot) = recent.iter_mut().find(|l| l.id == line.id) {
+                *slot = line.clone();
+            } else {
+                recent.push(line.clone());
+                if recent.len() > 40 {
+                    let overflow = recent.len() - 40;
+                    recent.drain(0..overflow);
+                }
+            }
+        }
+        let _ = self.tx.send(line);
+    }
+}
+
+pub fn spawn_live_pipeline(state: Arc<DaemonState>) {
+    let mut rx = state.segment_tx.subscribe();
+    tokio::spawn(async move {
+        let mut recent_them = Vec::new();
+        loop {
+            match rx.recv().await {
+                Ok(seg) => process_captured_segment(&state, seg, &mut recent_them).await,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
 }
 
 pub fn host_allowed(host: Option<&str>, allow_lan: bool) -> bool {
@@ -233,9 +310,9 @@ async fn api_qr(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl 
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    let hw = probe_local_hardware();
+    let ip = local_lan_ip();
     let port = *st.port.lock();
-    let url = format!("http://{}:{port}/", hw.lan_ip);
+    let url = format!("http://{ip}:{port}/");
     let svg_markup = QrCode::new(url.as_bytes())
         .map(|code| {
             code.render::<svg::Color>()
@@ -394,43 +471,7 @@ async fn api_publish(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    if !line.partial {
-        let sid = {
-            let mut cap = st.capture.lock();
-            match cap.active_session_id {
-                Some(id) => Some(id),
-                None => {
-                    let created = st.store.lock().new_session("Live Session", "live", unix_now()).ok();
-                    cap.active_session_id = created;
-                    created
-                }
-            }
-        };
-        if let Some(session_id) = sid {
-            let _ = st.store.lock().add_entry(
-                session_id,
-                unix_now(),
-                2.5,
-                &line.speaker,
-                &line.lang,
-                &line.original,
-                &line.translation,
-            );
-        }
-    }
-    {
-        let mut recent = st.recent.lock();
-        if let Some(slot) = recent.iter_mut().find(|l| l.id == line.id) {
-            *slot = line.clone();
-        } else {
-            recent.push(line.clone());
-            if recent.len() > 40 {
-                let overflow = recent.len() - 40;
-                recent.drain(0..overflow);
-            }
-        }
-    }
-    let _ = st.tx.send(line);
+    st.record_and_broadcast(line);
     StatusCode::ACCEPTED.into_response()
 }
 
@@ -848,6 +889,252 @@ async fn api_anki_add(
     }
 }
 
+// ── Pipeline Config, Local Model Downloads (SSE), & Real Windows Screen OCR ──
+
+async fn api_pipeline_get(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(st.pipeline_cfg.lock().clone()).into_response()
+}
+
+async fn api_pipeline_set(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(cfg): Json<PipelineConfig>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    *st.pipeline_cfg.lock() = cfg.clone();
+    Json(json!({ "ok": true, "config": cfg })).into_response()
+}
+
+async fn api_models_catalog(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let manifest = st.models.load_manifest().unwrap_or_default();
+    let entries: Vec<Value> = builtin_downloadable_catalog()
+        .into_iter()
+        .map(|entry| {
+            let installed = manifest.models.contains_key(&entry.id);
+            json!({
+                "id": entry.id,
+                "name": entry.name,
+                "category": entry.category,
+                "runtime": entry.runtime,
+                "quant": entry.quant,
+                "size_bytes": entry.size_bytes,
+                "installed": installed,
+            })
+        })
+        .collect();
+    Json(json!({ "models": entries })).into_response()
+}
+
+#[derive(Deserialize)]
+struct ModelDownloadReq {
+    model_id: String,
+    custom_sources: Option<Vec<String>>,
+}
+
+async fn api_models_download(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<ModelDownloadReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let Some(spec) = builtin_downloadable_catalog()
+        .into_iter()
+        .find(|m| m.id == req.model_id)
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("Unknown model id: {}", req.model_id) })),
+        )
+            .into_response();
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.download_cancels
+        .lock()
+        .insert(spec.id.clone(), cancel.clone());
+    let sources = req.custom_sources.unwrap_or(spec.sources);
+    let st_bg = st.clone();
+
+    tokio::spawn(async move {
+        let res = st_bg
+            .models
+            .download_verified(
+                &spec.id,
+                &sources,
+                &spec.filename,
+                spec.sha256.as_deref(),
+                Some(&st_bg.download_tx),
+                Some(&cancel),
+            )
+            .await;
+        if let Ok((path, digest, size)) = res {
+            let _ = st_bg.models.record_installed(InstalledModelRecord {
+                id: spec.id.clone(),
+                category: spec.category,
+                runtime: spec.runtime,
+                quant: spec.quant,
+                file_path: path.to_string_lossy().into_owned(),
+                sha256: digest,
+                size_bytes: size,
+            });
+        }
+        st_bg.download_cancels.lock().remove(&spec.id);
+    });
+
+    Json(json!({ "ok": true, "started": req.model_id })).into_response()
+}
+
+async fn api_models_cancel(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let found = if let Some(flag) = st.download_cancels.lock().get(&id) {
+        flag.store(true, Ordering::SeqCst);
+        true
+    } else {
+        false
+    };
+    Json(json!({ "ok": true, "cancelled": found })).into_response()
+}
+
+async fn api_models_progress(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    check_host(&headers, st.allow_lan)?;
+    let rx = st.download_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(p) => serde_json::to_string(&p)
+            .ok()
+            .map(|data| Ok(Event::default().data(data))),
+        Err(_) => None,
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+#[derive(Deserialize)]
+struct OcrRegionReq {
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    source_lang: Option<String>,
+    target_lang: Option<String>,
+    translate: Option<bool>,
+    force: Option<bool>,
+}
+
+async fn api_ocr_region(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<OcrRegionReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let t0 = Instant::now();
+    let bmp = match capture_screen_region_bmp(req.x, req.y, req.width, req.height) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let changed = req.force.unwrap_or(false) || st.ocr_gate.lock().should_run_ocr(&bmp);
+    if !changed {
+        return Json(json!({
+            "ok": true,
+            "changed": false,
+            "ocr_text": "",
+            "translation": "",
+            "elapsed_ms": t0.elapsed().as_millis()
+        }))
+        .into_response();
+    }
+
+    let tmp_path = st.data_dir.join("ocr_capture.bmp");
+    if let Some(p) = tmp_path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if let Err(e) = std::fs::write(&tmp_path, &bmp) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    let lang_opt = req.source_lang.clone();
+    let path_clone = tmp_path.clone();
+    let ocr_res =
+        tokio::task::spawn_blocking(move || run_windows_native_ocr(&path_clone, lang_opt.as_deref()))
+            .await
+            .unwrap_or_else(|e| Err(engine_native_win::NativeError::Os(e.to_string())));
+
+    let ocr_text = match ocr_res {
+        Ok(txt) => txt,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut translation = String::new();
+    if req.translate.unwrap_or(true) && !ocr_text.trim().is_empty() {
+        let cfg = st.pipeline_cfg.lock().clone();
+        let tr_req = TranslateApiReq {
+            provider_id: cfg.translation_provider_id,
+            model: Some(cfg.translation_model),
+            base_url: None,
+            api_key: None,
+            text: ocr_text.clone(),
+            source_lang: req.source_lang.clone(),
+            target_lang: req.target_lang.unwrap_or(cfg.target_language),
+            glossary: Some(cfg.vocabulary),
+            publish: Some(false),
+        };
+        if let Ok(tr) = execute_translation(&st, &tr_req).await {
+            translation = tr;
+        }
+    }
+
+    Json(json!({
+        "ok": true,
+        "changed": true,
+        "ocr_text": ocr_text,
+        "translation": translation,
+        "elapsed_ms": t0.elapsed().as_millis()
+    }))
+    .into_response()
+}
+
 // ── Local Models Manifest & GPU Worker Proxy ──
 
 async fn api_models_installed(
@@ -936,7 +1223,13 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/dictate/paste", post(api_dictate_paste))
         .route("/api/anki/test", post(api_anki_test))
         .route("/api/anki/add", post(api_anki_add))
+        .route("/api/pipeline/config", get(api_pipeline_get).post(api_pipeline_set))
         .route("/api/models/installed", get(api_models_installed))
+        .route("/api/models/catalog", get(api_models_catalog))
+        .route("/api/models/download", post(api_models_download))
+        .route("/api/models/cancel/{id}", post(api_models_cancel))
+        .route("/api/models/progress", get(api_models_progress))
+        .route("/api/ocr/region", post(api_ocr_region))
         .route("/api/worker/proxy", post(api_worker_proxy))
         .layer(cors)
         .with_state(state)
@@ -944,6 +1237,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
 
 pub async fn serve(addr: SocketAddr, state: Arc<DaemonState>) -> std::io::Result<()> {
     *state.port.lock() = addr.port();
+    spawn_live_pipeline(state.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, build_router(state)).await
 }
@@ -1071,5 +1365,100 @@ mod tests {
         let svg_str = code.render::<svg::Color>().min_dimensions(120, 120).build();
         assert!(svg_str.contains("<svg"));
         assert!(svg_str.contains("</svg>"));
+    }
+
+    #[test]
+    fn wav_encoder_writes_valid_riff_pcm_header() {
+        let samples = vec![0.0f32, 0.5, -0.5, 1.0];
+        let wav = pipeline::encode_wav_16k_mono(&samples, 16_000);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(wav.len(), 44 + samples.len() * 2);
+    }
+
+    #[tokio::test]
+    async fn end_to_end_asr_and_download_verified_against_local_http() {
+        // Spin up a local mock Axum server acting as OpenAI/Groq ASR + Model Mirror
+        let payload_bytes = b"seavoice-verified-gguf-test-payload".to_vec();
+        let expected_sha = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(&payload_bytes);
+            hex::encode(h.finalize())
+        };
+        let dl_bytes = payload_bytes.clone();
+
+        let mock_app = Router::new()
+            .route(
+                "/v1/audio/transcriptions",
+                post(|| async { Json(json!({ "text": "Hello SeaVoice!", "language": "en" })) }),
+            )
+            .route(
+                "/model.gguf",
+                get(move || {
+                    let b = dl_bytes.clone();
+                    async move { b }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("seavoice_e2e_{}", std::process::id()));
+        let state = DaemonState::new(Some(dir.join("e2e.db")), false).unwrap();
+
+        // 1. Test live multipart WAV ASR call
+        let wav = pipeline::encode_wav_16k_mono(&vec![0.1f32; 1600], 16_000);
+        let cfg = PipelineConfig::default();
+        let asr = pipeline::transcribe_wav_bytes(
+            &state.http,
+            &state.vault,
+            &cfg,
+            wav,
+            Some(&format!("http://{addr}/v1")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(asr.text, "Hello SeaVoice!");
+        assert_eq!(asr.language, "en");
+
+        // 2. Test verified SHA-256 download + progress broadcast
+        let mut rx = state.download_tx.subscribe();
+        let (path, digest, sz) = state
+            .models
+            .download_verified(
+                "test-model",
+                &[format!("http://{addr}/model.gguf")],
+                "test/model.gguf",
+                Some(&expected_sha),
+                Some(&state.download_tx),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(path.is_file());
+        assert_eq!(digest, expected_sha);
+        assert_eq!(sz as usize, payload_bytes.len());
+        let mut saw_installed = false;
+        while let Ok(ev) = rx.try_recv() {
+            if ev.stage == "installed" {
+                saw_installed = true;
+            }
+        }
+        assert!(saw_installed);
+
+        // 3. Test Win32 GDI screen capture returns valid BMP header
+        #[cfg(windows)]
+        {
+            let bmp = capture_screen_region_bmp(0, 0, 64, 64).unwrap();
+            assert_eq!(&bmp[0..2], b"BM");
+            assert!(bmp.len() > 54);
+        }
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

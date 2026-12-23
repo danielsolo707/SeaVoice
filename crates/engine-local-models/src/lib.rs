@@ -1,16 +1,24 @@
-//! 6-Category Local Model Manager (Hex + VoiceStudio + LiveTranslate local_mt patterns):
+//! 6-Category Local Model Manager + Supervised Child-Process Runtime:
 //! - Hardware-aware quant selection (Q4_K_M / Q8_0 / BF16)
-//! - Resumable multi-mirror download with SHA-256 verification
-//! - Atomic manifest.json tracking under `<data_dir>/models/`
+//! - Resumable multi-mirror HTTP download with live progress events, cancellation, and SHA-256 check
+//! - Atomic manifest.json persistence under `<data_dir>/models/`
+//! - ManagedProcess supervisor with Windows Kill-On-Close Job Objects so child servers never orphan
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::broadcast;
 
 #[derive(Error, Debug)]
 pub enum ModelError {
@@ -20,10 +28,125 @@ pub enum ModelError {
     Http(#[from] reqwest::Error),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("download cancelled")]
+    Cancelled,
     #[error("sha256 mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
     #[error("all download mirrors failed: {0}")]
     AllMirrorsFailed(String),
+    #[error("server error: {0}")]
+    Server(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogModelEntry {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub runtime: String,
+    pub quant: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub sha256: Option<String>,
+    pub sources: Vec<String>,
+}
+
+pub fn builtin_downloadable_catalog() -> Vec<CatalogModelEntry> {
+    vec![
+        CatalogModelEntry {
+            id: "hy-mt3-1.8b".into(),
+            name: "Hy-MT3 1.8B (Fast Local MT)".into(),
+            category: "translation".into(),
+            runtime: "llama-server".into(),
+            quant: "Q4_K_M".into(),
+            filename: "gguf/hy-mt3-1.8b/Hy-MT3-1.8B-Q4_K_M.gguf".into(),
+            size_bytes: 1_348_432_160,
+            sha256: Some("bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942".into()),
+            sources: vec![
+                "https://hf-mirror.com/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf".into(),
+                "https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF/resolve/main/Hy-MT3-1.8B-Q4_K_M.gguf".into(),
+            ],
+        },
+        CatalogModelEntry {
+            id: "hy-mt3-7b".into(),
+            name: "Hy-MT3 7B (High-Quality Local MT)".into(),
+            category: "translation".into(),
+            runtime: "llama-server".into(),
+            quant: "Q4_K_M".into(),
+            filename: "gguf/hy-mt3-7b/Hy-MT3-7B-Q4_K_M.gguf".into(),
+            size_bytes: 5_145_531_232,
+            sha256: Some("e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9".into()),
+            sources: vec![
+                "https://hf-mirror.com/tencent/Hy-MT3-7B-GGUF/resolve/main/Hy-MT3-7B-Q4_K_M.gguf".into(),
+                "https://huggingface.co/tencent/Hy-MT3-7B-GGUF/resolve/main/Hy-MT3-7B-Q4_K_M.gguf".into(),
+            ],
+        },
+        CatalogModelEntry {
+            id: "galtransl-v4-4b".into(),
+            name: "GalTransl v4 4B (Anime / VN / Games)".into(),
+            category: "translation".into(),
+            runtime: "llama-server".into(),
+            quant: "Q5_K_S".into(),
+            filename: "gguf/galtransl-v4-4b/Galtransl-v4-4B-2601-Q5_K_S.gguf".into(),
+            size_bytes: 2_823_707_232,
+            sha256: Some("2458cd336abc86d91f37df1a4375d59b96d32012fe6382c8265e640e84cea204".into()),
+            sources: vec![
+                "https://hf-mirror.com/SakuraLLM/GalTransl-v4-4B-2601/resolve/main/Galtransl-v4-4B-2601-Q5_K_S.gguf".into(),
+                "https://huggingface.co/SakuraLLM/GalTransl-v4-4B-2601/resolve/main/Galtransl-v4-4B-2601-Q5_K_S.gguf".into(),
+            ],
+        },
+        CatalogModelEntry {
+            id: "whisper-large-v3-turbo".into(),
+            name: "Whisper large-v3-turbo (GGML Q8_0)".into(),
+            category: "asr".into(),
+            runtime: "transcribe-cpp".into(),
+            quant: "Q8_0".into(),
+            filename: "asr/whisper-large-v3-turbo/ggml-large-v3-turbo-q8_0.bin".into(),
+            size_bytes: 874_000_000,
+            sha256: None,
+            sources: vec![
+                "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin".into(),
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin".into(),
+            ],
+        },
+        CatalogModelEntry {
+            id: "omnivoice-gguf".into(),
+            name: "OmniVoice GGUF Q8_0 (600+ langs Clone)".into(),
+            category: "tts".into(),
+            runtime: "omnivoice-gguf".into(),
+            quant: "Q8_0".into(),
+            filename: "tts/omnivoice-gguf/omnivoice-base-Q8_0.gguf".into(),
+            size_bytes: 990_000_000,
+            sha256: None,
+            sources: vec![
+                "https://hf-mirror.com/Serveurperso/OmniVoice-GGUF/resolve/main/omnivoice-base-Q8_0.gguf".into(),
+                "https://huggingface.co/Serveurperso/OmniVoice-GGUF/resolve/main/omnivoice-base-Q8_0.gguf".into(),
+            ],
+        },
+        CatalogModelEntry {
+            id: "htdemucs".into(),
+            name: "HTDemucs (Vocal / Music Separation)".into(),
+            category: "separation".into(),
+            runtime: "uv-gpu-worker".into(),
+            quant: "FP16".into(),
+            filename: "separation/htdemucs/955717e8-8726e21a.th".into(),
+            size_bytes: 335_000_000,
+            sha256: None,
+            sources: vec![
+                "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th".into(),
+            ],
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadProgress {
+    pub model_id: String,
+    pub stage: String, // "downloading" | "verifying" | "installed" | "cancelled" | "error"
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub percent: f32,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,7 +172,6 @@ pub enum QuantTier {
     Bf16,
 }
 
-/// Hardware-aware GGUF quantization recommendation (mirrors VoiceStudio Vulkan/VRAM logic).
 pub fn recommended_quant(vram_gb: f32, has_native_bf16: bool) -> QuantTier {
     if vram_gb >= 12.0 && has_native_bf16 {
         QuantTier::Bf16
@@ -83,6 +205,10 @@ impl LocalModelStore {
         Self { root: root.into() }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn manifest_path(&self) -> PathBuf {
         self.root.join("manifest.json")
     }
@@ -104,22 +230,50 @@ impl LocalModelStore {
         Ok(())
     }
 
-    /// Download from mirror list into `.part` file, verify SHA-256, and atomically rename.
+    pub fn record_installed(&self, rec: InstalledModelRecord) -> Result<(), ModelError> {
+        let mut m = self.load_manifest()?;
+        m.models.insert(rec.id.clone(), rec);
+        self.save_manifest(&m)
+    }
+
+    /// Download with live progress broadcasting, HTTP Range resume support, cancellation, and SHA-256 verification.
     pub async fn download_verified(
         &self,
+        model_id: &str,
         sources: &[String],
         dest_rel: &str,
         expected_sha256: Option<&str>,
-    ) -> Result<PathBuf, ModelError> {
+        progress_tx: Option<&broadcast::Sender<DownloadProgress>>,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<(PathBuf, String, u64), ModelError> {
+        let emit = |stage: &str, done: u64, total: u64, msg: &str| {
+            if let Some(tx) = progress_tx {
+                let pct = if total > 0 {
+                    (done as f32 / total as f32 * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let _ = tx.send(DownloadProgress {
+                    model_id: model_id.to_string(),
+                    stage: stage.to_string(),
+                    bytes_done: done,
+                    bytes_total: total,
+                    percent: pct,
+                    message: msg.to_string(),
+                });
+            }
+        };
+
         let dest = self.root.join(dest_rel);
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
         if dest.is_file() {
-            if let Some(exp) = expected_sha256 {
-                if sha256_file(&dest)?.eq_ignore_ascii_case(exp) {
-                    return Ok(dest);
-                }
+            let size = std::fs::metadata(&dest)?.len();
+            let digest = sha256_file(&dest)?;
+            if expected_sha256.is_none() || expected_sha256.unwrap().eq_ignore_ascii_case(&digest) {
+                emit("installed", size, size, "Already installed and verified");
+                return Ok((dest, digest, size));
             }
         }
 
@@ -130,8 +284,24 @@ impl LocalModelStore {
 
         let mut last_err = String::from("no sources provided");
         for url in sources {
-            let resp = match client.get(url).send().await {
-                Ok(r) if r.status().is_success() => r,
+            if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                emit("cancelled", 0, 0, "Cancelled");
+                return Err(ModelError::Cancelled);
+            }
+
+            let existing = if part.is_file() {
+                std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0)
+            } else {
+                0
+            };
+
+            let mut req = client.get(url);
+            if existing > 0 {
+                req = req.header("Range", format!("bytes={existing}-"));
+            }
+
+            let resp = match req.send().await {
+                Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT => r,
                 Ok(r) => {
                     last_err = format!("HTTP {} from {url}", r.status());
                     continue;
@@ -142,19 +312,44 @@ impl LocalModelStore {
                 }
             };
 
-            let mut out = tokio::fs::File::create(&part).await?;
+            let resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && existing > 0;
+            let content_len = resp.content_length().unwrap_or(0);
+            let total_bytes = if resumed { existing + content_len } else { content_len };
+            let mut done_bytes = if resumed { existing } else { 0 };
+
+            let mut out = if resumed {
+                tokio::fs::OpenOptions::new().append(true).open(&part).await?
+            } else {
+                tokio::fs::File::create(&part).await?
+            };
+
+            let mut last_emit = std::time::Instant::now();
+            emit("downloading", done_bytes, total_bytes, &format!("Downloading from {url}"));
+
             let mut stream = resp.bytes_stream();
             while let Some(chunk) = stream.next().await {
+                if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
+                    drop(out);
+                    emit("cancelled", done_bytes, total_bytes, "Download cancelled by user");
+                    return Err(ModelError::Cancelled);
+                }
                 let bytes = chunk?;
                 out.write_all(&bytes).await?;
+                done_bytes += bytes.len() as u64;
+                if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+                    emit("downloading", done_bytes, total_bytes, "Downloading...");
+                    last_emit = std::time::Instant::now();
+                }
             }
             out.flush().await?;
             drop(out);
 
+            emit("verifying", done_bytes, total_bytes.max(done_bytes), "Verifying SHA-256...");
+            let actual = sha256_file(&part)?;
             if let Some(exp) = expected_sha256 {
-                let actual = sha256_file(&part)?;
                 if !actual.eq_ignore_ascii_case(exp) {
                     let _ = tokio::fs::remove_file(&part).await;
+                    emit("error", done_bytes, total_bytes, "SHA-256 mismatch");
                     return Err(ModelError::ChecksumMismatch {
                         expected: exp.to_string(),
                         actual,
@@ -163,9 +358,102 @@ impl LocalModelStore {
             }
 
             tokio::fs::rename(&part, &dest).await?;
-            return Ok(dest);
+            let final_size = std::fs::metadata(&dest)?.len();
+            emit("installed", final_size, final_size, "Installed & verified");
+            return Ok((dest, actual, final_size));
         }
+
+        emit("error", 0, 0, &last_err);
         Err(ModelError::AllMirrorsFailed(last_err))
+    }
+}
+
+// ── Supervised Local Server Process (Win32 Kill-on-Close Job Object) ──
+
+pub fn free_localhost_port() -> Result<u16, ModelError> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    Ok(listener.local_addr()?.port())
+}
+
+#[cfg(windows)]
+fn assign_kill_on_close_job(pid: u32) {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE};
+
+    static JOB: OnceLock<usize> = OnceLock::new();
+    let job_addr = *JOB.get_or_init(|| unsafe {
+        let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if !j.is_null() {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            SetInformationJobObject(
+                j,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+        }
+        j as usize
+    });
+    if job_addr == 0 {
+        return;
+    }
+    unsafe {
+        let hproc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if !hproc.is_null() {
+            AssignProcessToJobObject(job_addr as HANDLE, hproc);
+            CloseHandle(hproc);
+        }
+    }
+}
+
+pub struct ManagedProcess {
+    pub name: String,
+    pub port: u16,
+    child: Option<Child>,
+}
+
+impl ManagedProcess {
+    pub fn spawn(name: impl Into<String>, exe: &Path, args: &[String], port: u16) -> Result<Self, ModelError> {
+        let child = Command::new(exe)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        #[cfg(windows)]
+        assign_kill_on_close_job(child.id());
+        Ok(Self {
+            name: name.into(),
+            port,
+            child: Some(child),
+        })
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for ManagedProcess {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -174,11 +462,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quant_picker_and_sha256_work() {
+    fn quant_picker_catalog_and_sha256_work() {
         assert_eq!(recommended_quant(8.0, true), QuantTier::Q80);
         assert_eq!(recommended_quant(16.0, true), QuantTier::Bf16);
         assert_eq!(recommended_quant(16.0, false), QuantTier::Q80);
         assert_eq!(recommended_quant(2.0, false), QuantTier::Q4KM);
+        assert!(builtin_downloadable_catalog().len() >= 6);
+        assert!(free_localhost_port().unwrap() > 0);
 
         let dir = std::env::temp_dir().join(format!("seavoice_test_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -188,10 +478,8 @@ mod tests {
         assert_eq!(digest.len(), 64);
 
         let store = LocalModelStore::new(&dir);
-        let mut m = ModelManifest::default();
-        m.models.insert(
-            "hy-mt3-1.8b".into(),
-            InstalledModelRecord {
+        store
+            .record_installed(InstalledModelRecord {
                 id: "hy-mt3-1.8b".into(),
                 category: "translation".into(),
                 runtime: "llama-server".into(),
@@ -199,9 +487,8 @@ mod tests {
                 file_path: "sample.bin".into(),
                 sha256: digest,
                 size_bytes: 22,
-            },
-        );
-        store.save_manifest(&m).unwrap();
+            })
+            .unwrap();
         let loaded = store.load_manifest().unwrap();
         assert!(loaded.models.contains_key("hy-mt3-1.8b"));
         let _ = std::fs::remove_dir_all(&dir);

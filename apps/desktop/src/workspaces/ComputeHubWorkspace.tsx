@@ -1,10 +1,10 @@
-import { createSignal, For, onMount, Show } from "solid-js"
+import { createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import { PROVIDER_REGISTRY } from "@seavoice/ai"
 import { fetchModelsDevCatalog, LOCAL_MODEL_CATALOG, recommendModelsForHardware } from "@seavoice/catalog"
 import { buildColabOneClickUrl } from "@seavoice/cloud-bridge"
 import type { CloudGpuBackend, ComputeTier, ModelCategory } from "@seavoice/protocol"
-import { daemon, type HardwareInfo } from "../lib/daemon.js"
+import { DAEMON_BASE, daemon, type DownloadProgress, type HardwareInfo } from "../lib/daemon.js"
 
 interface Props {
   t: (k: string) => string
@@ -22,6 +22,8 @@ export function ComputeHubWorkspace(props: Props) {
   const [baseUrlInput, setBaseUrlInput] = createSignal("")
   const [modelInput, setModelInput] = createSignal("")
   const [modelsDevCount, setModelsDevCount] = createSignal<number | null>(null)
+  const [installedMap, setInstalledMap] = createSignal<Record<string, boolean>>({})
+  const [dlProgress, setDlProgress] = createSignal<Record<string, DownloadProgress>>({})
   const [hw, setHw] = createSignal<HardwareInfo>({
     gpu_name: "Detecting GPU...",
     vram_total_mb: 8192,
@@ -39,12 +41,35 @@ export function ComputeHubWorkspace(props: Props) {
   const [idleMin, setIdleMin] = createSignal(10)
 
   onMount(async () => {
-    const [hwInfo, vaultRes] = await Promise.all([daemon.hardware(), daemon.vaultList()])
+    const [hwInfo, vaultRes, catRes] = await Promise.all([
+      daemon.hardware(),
+      daemon.vaultList(),
+      daemon.modelsCatalog(),
+    ])
     if (hwInfo) setHw(hwInfo)
     if (vaultRes?.connected) {
       const map: Record<string, boolean> = {}
       for (const id of vaultRes.connected) map[id] = true
       setConnectedProviders(map)
+    }
+    if (catRes?.models) {
+      const inst: Record<string, boolean> = {}
+      for (const m of catRes.models) inst[m.id] = m.installed
+      setInstalledMap(inst)
+    }
+    try {
+      const es = new EventSource(`${DAEMON_BASE}/api/models/progress`)
+      es.onmessage = (ev) => {
+        const prog = JSON.parse(ev.data) as DownloadProgress
+        setDlProgress((prev) => ({ ...prev, [prog.model_id]: prog }))
+        if (prog.stage === "installed") {
+          setInstalledMap((prev) => ({ ...prev, [prog.model_id]: true }))
+          props.onToast(`${prog.model_id} installed & SHA-256 verified!`)
+        }
+      }
+      onCleanup(() => es.close())
+    } catch {
+      /* daemon optional */
     }
   })
 
@@ -213,14 +238,52 @@ export function ComputeHubWorkspace(props: Props) {
                       <span class={`${glassClass("mint", { still: true })} sv-badge`}>Best Fit</span>
                     </Show>
                   </div>
+                  <Show when={dlProgress()[m.id] && dlProgress()[m.id].stage === "downloading"}>
+                    <div>
+                      <div class="sv-row sv-space">
+                        <span class="sv-muted">{dlProgress()[m.id].message}</span>
+                        <span class="sv-mono">{dlProgress()[m.id].percent.toFixed(1)}%</span>
+                      </div>
+                      <div class="sv-meter">
+                        <div class="sv-meter__fill" style={{ width: `${dlProgress()[m.id].percent}%` }} />
+                      </div>
+                    </div>
+                  </Show>
                   <div class="sv-row">
-                    <button
-                      type="button"
-                      class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
-                      onClick={() => props.onToast(`Queued verified SHA-256 download for ${m.name}`)}
+                    <Show
+                      when={dlProgress()[m.id]?.stage === "downloading"}
+                      fallback={
+                        <button
+                          type="button"
+                          class={`${glassClass(installedMap()[m.id] || m.sizeGb === 0 ? "green" : "mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={async () => {
+                            if (m.sizeGb === 0) {
+                              props.onToast(`${m.name} is built into Windows — ready immediately!`)
+                              return
+                            }
+                            const r = await daemon.modelDownload(m.id)
+                            props.onToast(
+                              r.ok
+                                ? `Started resumable SHA-256 download for ${m.name}`
+                                : (r.data?.error ?? "Start SeaVoice daemon to download models"),
+                            )
+                          }}
+                        >
+                          {m.sizeGb === 0 ? "Built-in Ready" : installedMap()[m.id] ? "Installed ✓" : "Download & Verify"}
+                        </button>
+                      }
                     >
-                      {m.sizeGb === 0 ? "Ready" : "Download & Verify"}
-                    </button>
+                      <button
+                        type="button"
+                        class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={async () => {
+                          await daemon.modelCancel(m.id)
+                          props.onToast(`Cancelled ${m.name} download`)
+                        }}
+                      >
+                        Cancel Download
+                      </button>
+                    </Show>
                   </div>
                 </article>
               )}

@@ -8,6 +8,7 @@ import {
   type AudioDevice,
   type AudioTelemetry,
   type LiveCue,
+  type PipelineConfig,
 } from "../lib/daemon.js"
 
 interface Props {
@@ -29,6 +30,21 @@ export function LiveWorkspace(props: Props) {
   const [speaking, setSpeaking] = createSignal(false)
   const [qrUrl, setQrUrl] = createSignal("http://127.0.0.1:8787/")
   const [qrSvg, setQrSvg] = createSignal("")
+  const [pipeCfg, setPipeCfg] = createSignal<PipelineConfig>({
+    asr_tier: "cloud-api",
+    asr_provider_id: "groq",
+    asr_model: "whisper-large-v3-turbo",
+    asr_language: "auto",
+    translation_tier: "cloud-api",
+    translation_provider_id: "deepseek",
+    translation_model: "deepseek-flash",
+    fallback_provider_id: "openrouter",
+    fallback_model: "google/gemini-2.5-flash",
+    target_language: "fa",
+    vocabulary: "SeaVoice, Sea Glass, MuseTalk, LatentSync, OmniVoice, OpenCode",
+    worker_url: "http://127.0.0.1:8890",
+    dictate_paste_on_you: false,
+  })
 
   const [feed, setFeed] = createSignal<LiveCue[]>([
     {
@@ -53,11 +69,12 @@ export function LiveWorkspace(props: Props) {
     const h = await daemon.health()
     if (h?.ok) {
       setDaemonOnline(true)
-      const [devRes, stRes, qrRes, stateRes] = await Promise.all([
+      const [devRes, stRes, qrRes, stateRes, cfgRes] = await Promise.all([
         daemon.devices(),
         daemon.liveStatus(),
         daemon.qr(),
         daemon.state(),
+        daemon.pipelineGet(),
       ])
       if (devRes?.devices) setDevices(devRes.devices)
       if (stRes) setListening(stRes.running)
@@ -66,6 +83,7 @@ export function LiveWorkspace(props: Props) {
         setQrSvg(qrRes.svg)
       }
       if (stateRes?.lines?.length) setFeed(stateRes.lines)
+      if (cfgRes) setPipeCfg(cfgRes)
 
       const telEs = new EventSource(`${DAEMON_BASE}/api/telemetry`)
       telEs.onmessage = (ev) => {
@@ -146,6 +164,15 @@ export function LiveWorkspace(props: Props) {
     props.onToast(res.ok ? `Added Anki card #${res.data?.note_id}` : `Anki: ${res.data?.error ?? "unreachable"}`)
   }
 
+  const updatePipe = async (patch: Partial<PipelineConfig>) => {
+    const next = { ...pipeCfg(), ...patch }
+    setPipeCfg(next)
+    if (daemonOnline()) {
+      await daemon.pipelineSet(next)
+      props.onToast(`Pipeline updated: ASR=${next.asr_provider_id} · MT=${next.translation_provider_id} -> ${next.target_language}`)
+    }
+  }
+
   const copy = async (text: string, label: string) => {
     try {
       await navigator.clipboard.writeText(text)
@@ -209,6 +236,76 @@ export function LiveWorkspace(props: Props) {
             <div class="sv-meter">
               <div class="sv-meter__fill" style={{ width: `${rmsLevel()}%` }} />
             </div>
+          </div>
+        </div>
+
+        {/* Live ASR + Translation Routing */}
+        <div class="sv-row">
+          <div class="sv-field">
+            <label for="pipe-asr">Live ASR Backend</label>
+            <select
+              id="pipe-asr"
+              class="sv-select"
+              value={`${pipeCfg().asr_tier}:${pipeCfg().asr_provider_id}`}
+              onChange={(e) => {
+                const [tier, prov] = e.currentTarget.value.split(":")
+                void updatePipe({
+                  asr_tier: tier,
+                  asr_provider_id: prov,
+                  asr_model: prov === "deepgram" ? "nova-3" : prov === "openai" ? "gpt-4o-mini-transcribe" : "whisper-large-v3-turbo",
+                })
+              }}
+            >
+              <option value="cloud-api:groq">Groq Whisper Turbo (Ultra-Fast Cloud)</option>
+              <option value="cloud-api:openai">OpenAI gpt-4o-mini-transcribe</option>
+              <option value="cloud-api:deepgram">Deepgram Nova-3</option>
+              <option value="local:local-worker">Local GPU / transcribe-cpp Worker</option>
+              <option value="cloud-gpu:cloud-worker">Tier-3 Cloud GPU Worker</option>
+            </select>
+          </div>
+          <div class="sv-field">
+            <label for="pipe-mt">Live Translator</label>
+            <select
+              id="pipe-mt"
+              class="sv-select"
+              value={pipeCfg().translation_provider_id}
+              onChange={(e) => {
+                const prov = e.currentTarget.value
+                void updatePipe({
+                  translation_provider_id: prov,
+                  translation_model:
+                    prov === "openai"
+                      ? "gpt-5-mini"
+                      : prov === "anthropic"
+                        ? "claude-sonnet-4-5"
+                        : prov === "google"
+                          ? "gemini-2.5-flash"
+                          : "deepseek-flash",
+                })
+              }}
+            >
+              <option value="deepseek">DeepSeek Flash (Fastest)</option>
+              <option value="openai">OpenAI GPT-5 Mini</option>
+              <option value="google">Google Gemini 2.5 Flash</option>
+              <option value="anthropic">Anthropic Claude Sonnet 4.5</option>
+              <option value="openrouter">OpenRouter</option>
+              <option value="openai-compatible">Local llama-server / Ollama</option>
+            </select>
+          </div>
+          <div class="sv-field">
+            <label for="pipe-tgt">Target Subtitle Language</label>
+            <select
+              id="pipe-tgt"
+              class="sv-select"
+              value={pipeCfg().target_language}
+              onChange={(e) => void updatePipe({ target_language: e.currentTarget.value })}
+            >
+              <option value="fa">Persian (فارسی)</option>
+              <option value="en">English</option>
+              <option value="zh">Chinese (中文)</option>
+              <option value="ja">Japanese (日本語)</option>
+              <option value="de">German</option>
+            </select>
           </div>
         </div>
 

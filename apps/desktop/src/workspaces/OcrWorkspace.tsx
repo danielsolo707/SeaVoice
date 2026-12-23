@@ -1,5 +1,6 @@
-import { createSignal } from "solid-js"
+import { createSignal, Show } from "solid-js"
 import { glassClass } from "@seavoice/sea-glass-kit"
+import { daemon } from "../lib/daemon.js"
 
 interface Props {
   t: (k: string) => string
@@ -10,6 +11,42 @@ export function OcrWorkspace(props: Props) {
   const [engine, setEngine] = createSignal<"windows-ocr" | "rapidocr" | "vlm">("windows-ocr")
   const [multimodalContext, setMultimodalContext] = createSignal(true)
   const [intervalMs, setIntervalMs] = createSignal(450)
+  const [rx, setRx] = createSignal(120)
+  const [ry, setRy] = createSignal(120)
+  const [rw, setRw] = createSignal(720)
+  const [rh, setRh] = createSignal(260)
+  const [busy, setBusy] = createSignal(false)
+  const [ocrText, setOcrText] = createSignal("")
+  const [ocrTranslation, setOcrTranslation] = createSignal("")
+  const [elapsedMs, setElapsedMs] = createSignal<number | null>(null)
+
+  const captureNow = async () => {
+    setBusy(true)
+    try {
+      const res = await daemon.ocrRegion({
+        x: rx(),
+        y: ry(),
+        width: rw(),
+        height: rh(),
+        translate: true,
+        force: true,
+      })
+      if (res.ok && res.data?.ok) {
+        setOcrText(res.data.ocr_text ?? "")
+        setOcrTranslation(res.data.translation ?? "")
+        setElapsedMs(res.data.elapsed_ms ?? null)
+        props.onToast(
+          res.data.ocr_text
+            ? `Windows OCR captured ${res.data.ocr_text.length} chars in ${res.data.elapsed_ms ?? 0}ms`
+            : "Region captured — no readable text detected in rectangle",
+        )
+      } else {
+        props.onToast(res.data?.error ?? "Start SeaVoice daemon to capture Win32 screen OCR")
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
 
   return (
     <div class="sv-main">
@@ -22,10 +59,11 @@ export function OcrWorkspace(props: Props) {
           <div class="sv-row">
             <button
               type="button"
+              disabled={busy()}
               class={`${glassClass("mint", { button: true, ripple: true })} g-btn`}
-              onClick={() => props.onToast("Drag a screen region (Alt+Q) to start live OCR translation")}
+              onClick={captureNow}
             >
-              Select Capture Region (Alt+Q)
+              {busy() ? "Capturing..." : "Capture & OCR Region Now (WinRT)"}
             </button>
           </div>
         </div>
@@ -45,7 +83,7 @@ export function OcrWorkspace(props: Props) {
             </select>
           </div>
           <div class="sv-field">
-            <label for="ocr-poll">Diff-Throttled Capture Interval ({intervalMs()} ms)</label>
+            <label for="ocr-poll">Diff-Throttled Interval ({intervalMs()} ms)</label>
             <input
               id="ocr-poll"
               type="range"
@@ -62,10 +100,48 @@ export function OcrWorkspace(props: Props) {
             aria-pressed={multimodalContext()}
             onClick={() => setMultimodalContext(!multimodalContext())}
           >
-            Multimodal Visual Context for Live Audio: {multimodalContext() ? "ON" : "OFF"}
+            Multimodal Visual Context: {multimodalContext() ? "ON" : "OFF"}
           </button>
         </div>
+
+        <div class="sv-row">
+          <div class="sv-field">
+            <label for="ocr-x">X (px)</label>
+            <input id="ocr-x" type="number" class="sv-input sv-mono" value={rx()} onInput={(e) => setRx(Number(e.currentTarget.value) || 0)} />
+          </div>
+          <div class="sv-field">
+            <label for="ocr-y">Y (px)</label>
+            <input id="ocr-y" type="number" class="sv-input sv-mono" value={ry()} onInput={(e) => setRy(Number(e.currentTarget.value) || 0)} />
+          </div>
+          <div class="sv-field">
+            <label for="ocr-w">Width (px)</label>
+            <input id="ocr-w" type="number" class="sv-input sv-mono" value={rw()} onInput={(e) => setRw(Number(e.currentTarget.value) || 320)} />
+          </div>
+          <div class="sv-field">
+            <label for="ocr-h">Height (px)</label>
+            <input id="ocr-h" type="number" class="sv-input sv-mono" value={rh()} onInput={(e) => setRh(Number(e.currentTarget.value) || 160)} />
+          </div>
+        </div>
       </section>
+
+      <Show when={ocrText() || ocrTranslation()}>
+        <section class={`${glassClass("white")} sv-panel sv-selectable`}>
+          <div class="sv-panel__head">
+            <h3 class="sv-panel__title">Recognized Screen Text & Translation</h3>
+            <Show when={elapsedMs() !== null}>
+              <span class={`${glassClass("green", { still: true })} sv-badge`}>{elapsedMs()} ms</span>
+            </Show>
+          </div>
+          <div class={`${glassClass("gray", { still: true })} sv-item-card sv-bidi`} dir="auto">
+            {ocrText()}
+          </div>
+          <Show when={ocrTranslation()}>
+            <div class={`${glassClass("mint-track", { still: true })} sv-item-card sv-bidi`} dir="auto" style={{ "font-weight": "700" }}>
+              {ocrTranslation()}
+            </div>
+          </Show>
+        </section>
+      </Show>
     </div>
   )
 }
