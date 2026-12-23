@@ -774,9 +774,9 @@ export function SettingsModal(props: Props) {
                 </div>
               </div>
 
-              <div class="sv-row" style={{ "flex-wrap": "wrap", gap: "12px" }}>
-                <div class="sv-field" style={{ flex: "1", "min-width": "140px" }}>
-                  <label for="ov-orig-size">Original Size ({overlayPrefs().original_font_size ?? Math.max(12, overlayPrefs().font_size - 5)}px)</label>
+              <div class="sv-ov-sliders-grid">
+                <div class="sv-field">
+                  <label for="ov-orig-size">{props.t("ov_orig_size")} ({overlayPrefs().original_font_size ?? Math.max(12, overlayPrefs().font_size - 5)}px)</label>
                   <input
                     id="ov-orig-size"
                     type="range"
@@ -786,8 +786,8 @@ export function SettingsModal(props: Props) {
                     onInput={(e) => void saveOverlay({ original_font_size: Number(e.currentTarget.value) })}
                   />
                 </div>
-                <div class="sv-field" style={{ flex: "1", "min-width": "140px" }}>
-                  <label for="ov-orig-op">Original Opacity ({Math.round((overlayPrefs().original_opacity ?? 0.82) * 100)}%)</label>
+                <div class="sv-field">
+                  <label for="ov-orig-op">{props.t("ov_orig_opacity")} ({Math.round((overlayPrefs().original_opacity ?? 0.82) * 100)}%)</label>
                   <input
                     id="ov-orig-op"
                     type="range"
@@ -798,8 +798,8 @@ export function SettingsModal(props: Props) {
                     onInput={(e) => void saveOverlay({ original_opacity: Number(e.currentTarget.value) })}
                   />
                 </div>
-                <div class="sv-field" style={{ flex: "1", "min-width": "140px" }}>
-                  <label for="ov-tr-size">Translation Size ({overlayPrefs().translation_font_size ?? overlayPrefs().font_size}px)</label>
+                <div class="sv-field">
+                  <label for="ov-tr-size">{props.t("ov_tr_size")} ({overlayPrefs().translation_font_size ?? overlayPrefs().font_size}px)</label>
                   <input
                     id="ov-tr-size"
                     type="range"
@@ -809,8 +809,8 @@ export function SettingsModal(props: Props) {
                     onInput={(e) => void saveOverlay({ translation_font_size: Number(e.currentTarget.value) })}
                   />
                 </div>
-                <div class="sv-field" style={{ flex: "1", "min-width": "140px" }}>
-                  <label for="ov-tr-op">Translation Opacity ({Math.round((overlayPrefs().translation_opacity ?? 1) * 100)}%)</label>
+                <div class="sv-field">
+                  <label for="ov-tr-op">{props.t("ov_tr_opacity")} ({Math.round((overlayPrefs().translation_opacity ?? 1) * 100)}%)</label>
                   <input
                     id="ov-tr-op"
                     type="range"
@@ -1397,7 +1397,7 @@ export function SettingsModal(props: Props) {
                   <span class={`${glassClass("green", { still: true })} sv-badge`}>SSE Live</span>
                 </div>
                 <div class="sv-row">
-                  <input class="sv-input sv-mono" style={{ flex: "1" }} readOnly value={qrUrl()} />
+                  <input class="sv-input sv-mono" dir="ltr" style={{ flex: "1", "text-align": "left" }} readOnly value={qrUrl()} />
                   <button
                     type="button"
                     class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}

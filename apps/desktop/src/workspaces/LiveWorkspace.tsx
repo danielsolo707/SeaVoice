@@ -675,6 +675,7 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                 type="button"
                 class="sv-lang-swap"
                 title={props.t("live_swap_lang")}
+                aria-label={props.t("live_swap_lang")}
                 disabled={!effectivePipe().asr_language || effectivePipe().asr_language === "auto"}
                 onClick={swapLanguages}
               >
@@ -923,11 +924,11 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                             }
                           }}
                         >
-                          <option value="">Tone</option>
-                          <option value="daily">Daily</option>
-                          <option value="anime">Anime</option>
-                          <option value="esports">Esports</option>
-                          <option value="technical">Technical</option>
+                          <option value="">{props.t("live_tone")}</option>
+                          <option value="daily">{props.t("tone_daily")}</option>
+                          <option value="anime">{props.t("tone_anime")}</option>
+                          <option value="esports">{props.t("tone_esports")}</option>
+                          <option value="technical">{props.t("tone_technical")}</option>
                         </select>
                         <button
                           type="button"
@@ -965,7 +966,7 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                                 <button
                                   type="button"
                                   class="sv-word-btn"
-                                  title="Click to look up word"
+                                  title={props.t("live_lookup_word_hint")}
                                   onClick={() => void runWordLookup(tok, item)}
                                 >
                                   {tok}
@@ -1004,7 +1005,7 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
             class="sv-modal-backdrop"
             role="dialog"
             aria-modal="true"
-            aria-label="Word Lookup"
+            aria-label={props.t("live_lookup_title")}
             onClick={(e) => {
               if (e.target === e.currentTarget) setLookupOpen(false)
             }}
@@ -1029,7 +1030,7 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
               </header>
               <div class="sv-group-card" style={{ padding: "14px", gap: "8px", display: "grid" }}>
                 <Show when={lookupBusy()}>
-                  <p class="sv-muted">Looking up word...</p>
+                  <p class="sv-muted">{props.t("live_lookup_loading")}</p>
                 </Show>
                 <Show when={!lookupBusy() && lookupError()}>
                   <p class="sv-muted">{lookupError()}</p>

@@ -3,7 +3,7 @@
 
 .sv-shell {
   min-height: 100vh;
-  max-width: 100vw;
+  width: 100%;
   overflow-x: hidden;
   background: radial-gradient(circle at 12% 8%, var(--sg-warm), transparent 48%), var(--sg-page);
   color: var(--ink, var(--sg-gray-i));
@@ -278,6 +278,16 @@
   color: var(--sg-gray-i);
   min-height: 38px;
   box-sizing: border-box;
+}
+
+/* Native <option> popups inherit light surface on pastel Sea Glass even in Dusk mode. */
+.sv-select {
+  color-scheme: light;
+}
+
+.sv-select option {
+  background: var(--sg-white-a);
+  color: var(--sg-gray-i);
 }
 
 .sv-select--compact {
@@ -1120,13 +1130,15 @@ input[type="range"]::-webkit-slider-thumb:hover {
   background: transparent;
   margin: 0;
   padding: 6px 10px;
+  height: 100vh;
+  box-sizing: border-box;
   overflow: hidden;
   user-select: none;
 }
 
 .sv-movie-shell {
   width: 100%;
-  height: calc(100vh - 12px);
+  height: 100%;
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
@@ -1451,6 +1463,13 @@ input[type="range"]::-webkit-slider-thumb:hover {
   padding: 4px 10px;
   font-size: 12px;
   font-weight: 600;
+}
+
+.sv-live-toolbar .sv-input--compact,
+.sv-live-toolbar .sv-select--mini,
+.sv-cue-actions .sv-select--mini {
+  min-height: 40px;
+  height: 40px;
 }
 
 .sv-live-hero-actions,
@@ -1831,7 +1850,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
   color: inherit;
   font: inherit;
   padding: 0 1px;
-  margin: 0;
+  margin: 0 -1px;
   border-radius: 4px;
   cursor: pointer;
   transition: background-color 120ms ease;
@@ -1840,6 +1859,35 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .sv-word-btn:focus-visible {
   background: color-mix(in srgb, currentColor 14%, transparent);
   outline: none;
+}
+
+/* Fix Sea Glass toggle switch thumb translation direction in RTL layouts */
+[dir="rtl"] .g-switch[aria-checked="true"] .g-switch__thumb {
+  translate: -28px 0;
+}
+[dir="rtl"] .g-switch[aria-checked="true"]:active .g-switch__thumb {
+  translate: -22px 0;
+}
+[dir="rtl"] .g-switch--sm[aria-checked="true"] .g-switch__thumb {
+  translate: -20px 0;
+}
+[dir="rtl"] .g-switch--sm[aria-checked="true"]:active .g-switch__thumb {
+  translate: -16px 0;
+}
+
+/* Symmetrical 2x2 grid for independent Original/Translation overlay sliders */
+.sv-ov-sliders-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.sv-ov-sliders-grid .sv-field {
+  min-width: 0;
+}
+@media (max-width: 640px) {
+  .sv-ov-sliders-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* Subtle live translation telemetry pill (ASR / TTFT / MT / Cache) */
