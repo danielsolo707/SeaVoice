@@ -89,9 +89,12 @@ pub struct LiveSubtitleLine {
 
 pub struct LiveCaptureHandles {
     pub loopback: Option<CaptureSession>,
+    #[cfg(windows)]
+    pub process_loopback: Option<engine_native_win::ProcessLoopbackSession>,
     pub mic: Option<CaptureSession>,
     pub active_session_id: Option<i64>,
     pub target_app: Option<String>,
+    pub capture_mode: String,
 }
 
 fn default_overlay_style() -> String {
@@ -136,6 +139,18 @@ pub struct OverlayPrefs {
     #[serde(default)]
     pub translation_color: String,
     #[serde(default)]
+    pub original_font_size: Option<u32>,
+    #[serde(default)]
+    pub translation_font_size: Option<u32>,
+    #[serde(default)]
+    pub original_opacity: Option<f32>,
+    #[serde(default)]
+    pub translation_opacity: Option<f32>,
+    #[serde(default)]
+    pub original_bg: String,
+    #[serde(default)]
+    pub translation_bg: String,
+    #[serde(default)]
     pub overlay_x: Option<i32>,
     #[serde(default)]
     pub overlay_y: Option<i32>,
@@ -143,6 +158,74 @@ pub struct OverlayPrefs {
     pub overlay_w: Option<u32>,
     #[serde(default)]
     pub overlay_h: Option<u32>,
+}
+
+/// Strictly accept only safe CSS hex (`#RGB`/`#RRGGBB`/`#RRGGBBAA`) or `rgb()`/`rgba()` colors.
+/// Rejects arbitrary CSS strings (e.g. `url(...)`, `;`, `{`, `}`) to prevent style injection.
+pub fn sanitize_css_color(raw: &str) -> String {
+    let s = raw.trim();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return format!("#{}", hex.to_ascii_lowercase());
+        }
+        return String::new();
+    }
+    let low = s.to_ascii_lowercase();
+    if (low.starts_with("rgba(") || low.starts_with("rgb(")) && low.ends_with(')') {
+        let inner = &low[low.find('(').unwrap() + 1..low.len() - 1];
+        if inner
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, ',' | '.' | ' '))
+            && matches!(inner.split(',').count(), 3 | 4)
+        {
+            return s.to_string();
+        }
+    }
+    String::new()
+}
+
+/// Clamp and validate overlay preferences received over HTTP or loaded from disk.
+pub fn sanitize_overlay_prefs(mut p: OverlayPrefs) -> OverlayPrefs {
+    p.layout_mode = match p.layout_mode.as_str() {
+        "wrap" | "ellipsis" | "shrink" | "rollup" => p.layout_mode,
+        _ => "rollup".into(),
+    };
+    p.theme = match p.theme.as_str() {
+        "sea" | "dune" | "mineral" => p.theme,
+        _ => "sea".into(),
+    };
+    p.mode = match p.mode.as_str() {
+        "day" | "dusk" => p.mode,
+        _ => "dusk".into(),
+    };
+    p.overlay_style = match p.overlay_style.as_str() {
+        "cinema" | "stream" => p.overlay_style,
+        _ => "cinema".into(),
+    };
+    p.display_lines = match p.display_lines.as_str() {
+        "both" | "translation" | "original" => p.display_lines,
+        _ => "both".into(),
+    };
+    p.font_size = p.font_size.clamp(10, 56);
+    p.opacity = if p.opacity.is_finite() { p.opacity.clamp(0.1, 1.0) } else { 0.96 };
+    p.glass_tint = if p.glass_tint.is_finite() { p.glass_tint.clamp(0.0, 0.95) } else { 0.76 };
+    p.auto_hide_sec = p.auto_hide_sec.min(120);
+    p.original_color = sanitize_css_color(&p.original_color);
+    p.translation_color = sanitize_css_color(&p.translation_color);
+    p.original_bg = sanitize_css_color(&p.original_bg);
+    p.translation_bg = sanitize_css_color(&p.translation_bg);
+    p.original_font_size = p.original_font_size.map(|v| v.clamp(10, 48));
+    p.translation_font_size = p.translation_font_size.map(|v| v.clamp(12, 56));
+    p.original_opacity = p.original_opacity.filter(|v| v.is_finite()).map(|v| v.clamp(0.15, 1.0));
+    p.translation_opacity = p.translation_opacity.filter(|v| v.is_finite()).map(|v| v.clamp(0.15, 1.0));
+    p.overlay_x = p.overlay_x.map(|v| v.clamp(-8192, 16384));
+    p.overlay_y = p.overlay_y.map(|v| v.clamp(-8192, 16384));
+    p.overlay_w = p.overlay_w.map(|v| v.clamp(180, 4096));
+    p.overlay_h = p.overlay_h.map(|v| v.clamp(64, 2160));
+    p
 }
 
 impl Default for OverlayPrefs {
@@ -162,6 +245,12 @@ impl Default for OverlayPrefs {
             swap_order: false,
             original_color: String::new(),
             translation_color: String::new(),
+            original_font_size: None,
+            translation_font_size: None,
+            original_opacity: None,
+            translation_opacity: None,
+            original_bg: String::new(),
+            translation_bg: String::new(),
             overlay_x: None,
             overlay_y: None,
             overlay_w: None,
@@ -221,6 +310,10 @@ pub struct DaemonState {
     /// Only the Tauri UI learns it (via IPC); a web page in the user's
     /// browser never sees it, so it cannot drive the daemon.
     pub auth_token: String,
+    /// Ephemeral LAN companion room token (embedded in QR URL; protects `/api/room/*` when `--allow-lan`).
+    pub room_token: String,
+    /// Per `(line_id, lang)` locks so concurrent companion viewers coalesce into one LLM call.
+    pub room_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl DaemonState {
@@ -263,10 +356,13 @@ impl DaemonState {
             .unwrap_or_default();
         let init_overlay = persisted
             .as_ref()
-            .map(|s| s.overlay.clone())
+            .map(|s| sanitize_overlay_prefs(s.overlay.clone()))
             .unwrap_or_default();
 
         let auth_token = load_or_create_daemon_token(&data_dir);
+        let room_token: String = engine_native_win::os_random_bytes(12)
+            .map(|b| b.iter().map(|x| format!("{x:02x}")).collect())
+            .unwrap_or_else(|_| auth_token.chars().take(24).collect());
         let state = Arc::new(Self {
             vault: SecureVault::new(data_dir.join("vault.json")),
             models: LocalModelStore::new(data_dir.join("models")),
@@ -284,9 +380,12 @@ impl DaemonState {
             app_rules: Mutex::new(default_app_rules()),
             capture: Mutex::new(LiveCaptureHandles {
                 loopback: None,
+                #[cfg(windows)]
+                process_loopback: None,
                 mic: None,
                 active_session_id: None,
                 target_app: None,
+                capture_mode: "idle".into(),
             }),
             llm_mgr: Mutex::new(LocalLlmServerManager::default()),
             worker_cfg: Mutex::new(init_worker),
@@ -308,6 +407,8 @@ impl DaemonState {
             allow_lan,
             port: Mutex::new(8787),
             auth_token,
+            room_token,
+            room_locks: Mutex::new(HashMap::new()),
         });
 
         let prereq = live_pro::detect_system_prereqs(&state.data_dir);
@@ -565,6 +666,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/devices", get(api_devices))
         .route("/api/active-app", get(api_active_app))
         .route("/api/qr", get(api_qr))
+        .route("/api/room/translate", get(api_room_translate))
         .route("/api/live/start", post(api_live_start))
         .route("/api/live/stop", post(api_live_stop))
         .route("/api/live/status", get(api_live_status))
@@ -580,6 +682,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/vault/connect", post(api_vault_connect))
         .route("/api/vault/providers/{id}", delete(api_vault_delete))
         .route("/api/translate", post(api_translate))
+        .route("/api/lookup", post(api_lookup))
         .route("/api/anki/test", post(api_anki_test))
         .route("/api/anki/add", post(api_anki_add))
         .route("/api/pipeline/config", get(api_pipeline_get).post(api_pipeline_set))
@@ -647,14 +750,24 @@ pub fn clear_live_subtitles(st: &DaemonState) {
 
 pub fn toggle_live_capture_quick(st: &DaemonState) -> bool {
     let mut cap = st.capture.lock();
-    let running = cap.loopback.is_some() || cap.mic.is_some();
+    let running = cap.loopback.is_some() || cap.mic.is_some() || {
+        #[cfg(windows)]
+        { cap.process_loopback.is_some() }
+        #[cfg(not(windows))]
+        { false }
+    };
     if running {
         if let Some(mut old) = cap.loopback.take() {
+            old.stop();
+        }
+        #[cfg(windows)]
+        if let Some(mut old) = cap.process_loopback.take() {
             old.stop();
         }
         if let Some(mut old) = cap.mic.take() {
             old.stop();
         }
+        cap.capture_mode = "idle".into();
         if let Some(sid) = cap.active_session_id.take() {
             let _ = st.store.lock().end_session(sid, unix_now());
         }
@@ -1173,5 +1286,43 @@ mod tests {
         assert!(srt.contains("Subtitle 1\n"));
         assert!(srt.contains("Subtitle 260\n"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlay_prefs_sanitizer_blocks_css_injection_and_clamps_bounds() {
+        let evil = OverlayPrefs {
+            layout_mode: "bogus".into(),
+            font_size: 999,
+            opacity: f32::NAN,
+            glass_tint: 5.0,
+            auto_hide_sec: 9999,
+            original_color: "#fff;background:url(http://evil.com)".into(),
+            translation_color: "#FEFCE8".into(),
+            original_bg: "rgba(10, 20, 30, 0.5)".into(),
+            translation_bg: "expression(alert(1))".into(),
+            original_font_size: Some(2),
+            translation_font_size: Some(500),
+            original_opacity: Some(-5.0),
+            translation_opacity: Some(2.0),
+            overlay_x: Some(-999_999),
+            overlay_y: Some(999_999),
+            ..Default::default()
+        };
+        let clean = sanitize_overlay_prefs(evil);
+        assert_eq!(clean.layout_mode, "rollup");
+        assert_eq!(clean.font_size, 56);
+        assert_eq!(clean.opacity, 0.96);
+        assert_eq!(clean.glass_tint, 0.95);
+        assert_eq!(clean.auto_hide_sec, 120);
+        assert_eq!(clean.original_color, "");
+        assert_eq!(clean.translation_color, "#fefce8");
+        assert_eq!(clean.original_bg, "rgba(10, 20, 30, 0.5)");
+        assert_eq!(clean.translation_bg, "");
+        assert_eq!(clean.original_font_size, Some(10));
+        assert_eq!(clean.translation_font_size, Some(56));
+        assert_eq!(clean.original_opacity, Some(0.15));
+        assert_eq!(clean.translation_opacity, Some(1.0));
+        assert_eq!(clean.overlay_x, Some(-8192));
+        assert_eq!(clean.overlay_y, Some(16384));
     }
 }

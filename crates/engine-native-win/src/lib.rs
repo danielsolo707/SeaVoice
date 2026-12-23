@@ -8,6 +8,16 @@
 
 #[cfg(windows)]
 mod winrt_native;
+#[cfg(windows)]
+pub mod process_loopback;
+
+#[cfg(windows)]
+pub use process_loopback::{find_audio_app_pid, ProcessLoopbackSession};
+
+#[cfg(not(windows))]
+pub fn find_audio_app_pid(_app_name: &str) -> Option<u32> {
+    None
+}
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};

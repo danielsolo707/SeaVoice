@@ -368,20 +368,25 @@ pub async fn process_captured_segment(
     context_pairs: std::sync::Arc<parking_lot::Mutex<OrderedContextBuffer>>,
     translate_sem: std::sync::Arc<tokio::sync::Semaphore>,
 ) {
-    // Per-App Audio Gate: if user targeted a specific Windows app (e.g. chrome.exe / vlc.exe),
-    // skip segments captured while that app is NOT actively emitting audio!
+    // Per-App Audio Gate: skip only in fallback `wasapi-gated` mode (true Windows
+    // `process-loopback` physically isolates the target PID tree at the OS mixer!).
     if seg.channel == SpeakerChannel::Them {
-        let target_app = state.capture.lock().target_app.clone();
-        if let Some(app_name) = target_app.filter(|s| !s.trim().is_empty()) {
-            let app_c = app_name.clone();
-            let active = tokio::task::spawn_blocking(move || {
-                engine_native_win::is_audio_app_active(&app_c)
-            })
-            .await
-            .unwrap_or(true);
-            if !active {
-                tracing::debug!("Per-app gate skipped segment: '{app_name}' is not emitting audio");
-                return;
+        let (target_app, mode) = {
+            let cap = state.capture.lock();
+            (cap.target_app.clone(), cap.capture_mode.clone())
+        };
+        if mode != "process-loopback" {
+            if let Some(app_name) = target_app.filter(|s| !s.trim().is_empty()) {
+                let app_c = app_name.clone();
+                let active = tokio::task::spawn_blocking(move || {
+                    engine_native_win::is_audio_app_active(&app_c)
+                })
+                .await
+                .unwrap_or(true);
+                if !active {
+                    tracing::debug!("Per-app gate skipped segment: '{app_name}' is not emitting audio");
+                    return;
+                }
             }
         }
     }

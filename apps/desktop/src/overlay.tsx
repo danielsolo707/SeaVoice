@@ -245,21 +245,36 @@ function FloatingOverlay() {
     void updatePrefs({ display_lines: order[(idx + 1) % order.length] })
   }
 
+  const safeColor = (raw?: string) => {
+    const s = (raw || "").trim()
+    if (!s) return ""
+    if (/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(s)) return s
+    if (/^rgba?\([\d.,\s]+\)$/i.test(s)) return s
+    return ""
+  }
+
   const lineTextStyle = (line: LiveLine, isTranslation: boolean) => {
     const p = prefs()
-    const base = isTranslation ? p.font_size : Math.max(12, p.font_size - 5)
+    const base = isTranslation
+      ? (p.translation_font_size ?? p.font_size)
+      : (p.original_font_size ?? Math.max(12, p.font_size - 5))
     const text = isTranslation ? line.translation : line.original
-    const size = p.layout_mode === "shrink" && text.length > 70 ? Math.max(13, base - 3) : base
-    const customColor = isTranslation ? p.translation_color : p.original_color
+    const size = p.layout_mode === "shrink" && text.length > 70 ? Math.max(11, base - 3) : base
+    const customColor = safeColor(isTranslation ? p.translation_color : p.original_color)
+    const customBg = safeColor(isTranslation ? p.translation_bg : p.original_bg)
+    const trackOpacity = isTranslation
+      ? (p.translation_opacity ?? 1)
+      : (p.original_opacity ?? 0.82)
     return {
       "font-size": `${size}px`,
       "font-weight": isTranslation ? (line.partial ? "500" : "700") : "500",
       "font-style": line.partial ? "italic" : "normal",
-      opacity: line.partial ? "0.84" : isTranslation ? "1" : "0.82",
+      opacity: line.partial ? String(Math.min(0.84, trackOpacity)) : String(trackOpacity),
       "white-space": p.layout_mode === "ellipsis" ? "nowrap" : "normal",
       overflow: p.layout_mode === "ellipsis" ? "hidden" : "visible",
       "text-overflow": p.layout_mode === "ellipsis" ? "ellipsis" : "clip",
       ...(customColor ? { color: customColor } : {}),
+      ...(customBg ? { background: customBg, padding: "2px 8px", "border-radius": "8px" } : {}),
     } as const
   }
 

@@ -348,6 +348,12 @@ export interface OverlayPrefs {
   swap_order?: boolean
   original_color?: string
   translation_color?: string
+  original_font_size?: number | null
+  translation_font_size?: number | null
+  original_opacity?: number | null
+  translation_opacity?: number | null
+  original_bg?: string
+  translation_bg?: string
   overlay_x?: number | null
   overlay_y?: number | null
   overlay_w?: number | null
@@ -369,6 +375,12 @@ export const DEFAULT_OVERLAY_PREFS: OverlayPrefs = {
   swap_order: false,
   original_color: "",
   translation_color: "",
+  original_font_size: null,
+  translation_font_size: null,
+  original_opacity: null,
+  translation_opacity: null,
+  original_bg: "",
+  translation_bg: "",
 }
 
 
@@ -582,10 +594,25 @@ export const daemon = {
       {},
     ),
   liveClear: () => postJson<{ ok: boolean }>("/api/live/clear", {}),
-  liveExport: (format: "srt" | "vtt" | "jsonl" | "txt") =>
+  liveExport: (format: "srt" | "vtt" | "ass" | "jsonl" | "txt") =>
     getJson<{ ok: boolean; format: string; count: number; content: string }>(
       `/api/live/export?format=${encodeURIComponent(format)}`,
     ),
+  lookupWord: (req: { word: string; context: string; source_lang?: string; target_lang?: string }) =>
+    postJson<{
+      ok: boolean
+      cached?: boolean
+      error?: string
+      entry?: {
+        word: string
+        lemma: string
+        pronunciation: string
+        part_of_speech: string
+        meaning: string
+        context_translation: string
+        example: string
+      }
+    }>("/api/lookup", req),
   diagnosticsLogs: () => getJson<{ ok: boolean; error_count: number; events: DiagnosticEvent[] }>("/api/diagnostics/logs"),
   diagnosticsClear: () => postJson<{ ok: boolean }>("/api/diagnostics/clear", {}),
   overlayPrefsGet: () => getJson<OverlayPrefs>("/api/overlay/prefs"),

@@ -746,7 +746,18 @@ export function SettingsModal(props: Props) {
                   <button
                     type="button"
                     class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                    onClick={() => void saveOverlay({ original_color: "", translation_color: "" })}
+                    onClick={() =>
+                      void saveOverlay({
+                        original_color: "",
+                        translation_color: "",
+                        original_bg: "",
+                        translation_bg: "",
+                        original_font_size: null,
+                        translation_font_size: null,
+                        original_opacity: null,
+                        translation_opacity: null,
+                      })
+                    }
                   >
                     Reset Colors
                   </button>
@@ -760,6 +771,55 @@ export function SettingsModal(props: Props) {
                   >
                     Reset Position
                   </button>
+                </div>
+              </div>
+
+              <div class="sv-row" style={{ "flex-wrap": "wrap", gap: "12px" }}>
+                <div class="sv-field" style={{ flex: "1", "min-width": "140px" }}>
+                  <label for="ov-orig-size">Original Size ({overlayPrefs().original_font_size ?? Math.max(12, overlayPrefs().font_size - 5)}px)</label>
+                  <input
+                    id="ov-orig-size"
+                    type="range"
+                    min="10"
+                    max="44"
+                    value={overlayPrefs().original_font_size ?? Math.max(12, overlayPrefs().font_size - 5)}
+                    onInput={(e) => void saveOverlay({ original_font_size: Number(e.currentTarget.value) })}
+                  />
+                </div>
+                <div class="sv-field" style={{ flex: "1", "min-width": "140px" }}>
+                  <label for="ov-orig-op">Original Opacity ({Math.round((overlayPrefs().original_opacity ?? 0.82) * 100)}%)</label>
+                  <input
+                    id="ov-orig-op"
+                    type="range"
+                    min="0.15"
+                    max="1"
+                    step="0.05"
+                    value={overlayPrefs().original_opacity ?? 0.82}
+                    onInput={(e) => void saveOverlay({ original_opacity: Number(e.currentTarget.value) })}
+                  />
+                </div>
+                <div class="sv-field" style={{ flex: "1", "min-width": "140px" }}>
+                  <label for="ov-tr-size">Translation Size ({overlayPrefs().translation_font_size ?? overlayPrefs().font_size}px)</label>
+                  <input
+                    id="ov-tr-size"
+                    type="range"
+                    min="12"
+                    max="56"
+                    value={overlayPrefs().translation_font_size ?? overlayPrefs().font_size}
+                    onInput={(e) => void saveOverlay({ translation_font_size: Number(e.currentTarget.value) })}
+                  />
+                </div>
+                <div class="sv-field" style={{ flex: "1", "min-width": "140px" }}>
+                  <label for="ov-tr-op">Translation Opacity ({Math.round((overlayPrefs().translation_opacity ?? 1) * 100)}%)</label>
+                  <input
+                    id="ov-tr-op"
+                    type="range"
+                    min="0.15"
+                    max="1"
+                    step="0.05"
+                    value={overlayPrefs().translation_opacity ?? 1}
+                    onInput={(e) => void saveOverlay({ translation_opacity: Number(e.currentTarget.value) })}
+                  />
                 </div>
               </div>
             </Show>

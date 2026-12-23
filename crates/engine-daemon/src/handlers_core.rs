@@ -11,6 +11,10 @@ pub(crate) const OBS_HTML: &str = r#"<!doctype html>
 <style>
   html, body { margin: 0; padding: 0; background: transparent; overflow: hidden;
     font-family: "Vazirmatn", "Segoe UI", system-ui, sans-serif; }
+  #bar { position: fixed; top: 10px; right: 12px; opacity: 0.16; transition: opacity 150ms ease; z-index: 10; }
+  body:hover #bar, #bar:focus-within { opacity: 0.96; }
+  #lang { border-radius: 10px; padding: 4px 8px; border: 1px solid rgba(174,233,224,0.45);
+    background: rgba(23,21,18,0.8); color: #f8fafc; font-size: 12px; }
   #subs { position: fixed; inset: auto 24px 24px 24px; display: flex; flex-direction: column; gap: 8px; }
   .line { padding: 10px 16px; border-radius: 14px; background: rgba(23,21,18,0.74);
     border: 1px solid rgba(174,233,224,0.38); color: #f8fafc; text-shadow: 0 2px 6px rgba(0,0,0,0.65); }
@@ -19,22 +23,70 @@ pub(crate) const OBS_HTML: &str = r#"<!doctype html>
 </style>
 </head>
 <body>
+<div id="bar">
+  <select id="lang" aria-label="Subtitle Language">
+    <option value="">Host Language</option>
+    <option value="en">English</option>
+    <option value="fa">فارسی</option>
+    <option value="zh">中文</option>
+    <option value="ja">日本語</option>
+    <option value="ko">한국어</option>
+    <option value="de">Deutsch</option>
+    <option value="fr">Français</option>
+    <option value="es">Español</option>
+    <option value="ar">العربية</option>
+    <option value="ru">Русский</option>
+  </select>
+</div>
 <div id="subs"></div>
 <script>
 const root = document.getElementById("subs");
+const langSel = document.getElementById("lang");
+const params = new URLSearchParams(window.location.search);
+const roomToken = params.get("token") || "";
+if (params.get("obs") === "1") document.getElementById("bar").style.display = "none";
+let targetLang = params.get("lang") || "";
+if (targetLang) langSel.value = targetLang;
 const items = [];
-function esc(s){ return String(s||"").replace(/[&<>]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
+const trCache = new Map();
+function esc(s){ return String(s||"").replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function displayTr(it){
+  if (!targetLang || it.partial) return it.translation;
+  const k = it.id + ":" + targetLang;
+  return trCache.get(k) || it.translation;
+}
 function render() {
   root.innerHTML = items.slice(-3).map(it =>
-    `<div class="line"><div class="orig" dir="auto">${esc(it.original)}</div><div class="trans" dir="auto">${esc(it.translation)}</div></div>`
+    `<div class="line"><div class="orig" dir="auto">${esc(it.original)}</div><div class="trans" dir="auto">${esc(displayTr(it))}</div></div>`
   ).join("");
 }
-fetch("/api/state").then(r => r.json()).then(d => { items.push(...(d.lines || [])); render(); });
+function maybeTranslate(it){
+  if (!targetLang || !it || it.partial || !it.id) return;
+  const k = it.id + ":" + targetLang;
+  if (trCache.has(k)) return;
+  fetch(`/api/room/translate?id=${encodeURIComponent(it.id)}&lang=${encodeURIComponent(targetLang)}&token=${encodeURIComponent(roomToken)}`)
+    .then(r => r.ok ? r.json() : null)
+    .then(d => { if (d && d.ok && d.translation) { trCache.set(k, d.translation); render(); } })
+    .catch(() => {});
+}
+langSel.addEventListener("change", () => {
+  targetLang = langSel.value;
+  items.slice(-3).forEach(maybeTranslate);
+  render();
+});
+fetch("/api/state").then(r => r.json()).then(d => {
+  items.push(...(d.lines || []));
+  items.slice(-3).forEach(maybeTranslate);
+  render();
+}).catch(() => {});
 const es = new EventSource("/api/events");
 es.onmessage = (e) => {
-  const it = JSON.parse(e.data);
+  let it;
+  try { it = JSON.parse(e.data); } catch { return; }
+  if (it.id === 0 && it.lang === "clear") { items.length = 0; trCache.clear(); render(); return; }
   const idx = items.findIndex(x => x.id === it.id);
   if (idx >= 0) items[idx] = it; else items.push(it);
+  maybeTranslate(it);
   render();
 };
 </script>
@@ -111,7 +163,7 @@ pub(crate) async fn api_qr(State(st): State<Arc<DaemonState>>, headers: HeaderMa
     }
     let ip = local_lan_ip();
     let port = *st.port.lock();
-    let url = format!("http://{ip}:{port}/");
+    let url = format!("http://{ip}:{port}/?token={}", st.room_token);
     let svg_markup = QrCode::new(url.as_bytes())
         .map(|code| {
             code.render::<svg::Color>()
@@ -121,7 +173,112 @@ pub(crate) async fn api_qr(State(st): State<Arc<DaemonState>>, headers: HeaderMa
                 .build()
         })
         .unwrap_or_default();
-    Json(json!({ "url": url, "svg": svg_markup })).into_response()
+    Json(json!({ "url": url, "svg": svg_markup, "room_token": st.room_token })).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RoomTranslateQuery {
+    pub(crate) id: u64,
+    pub(crate) lang: String,
+    #[serde(default)]
+    pub(crate) token: String,
+}
+
+/// Multi-language LAN QR companion endpoint with ephemeral room-token guard,
+/// strict language allowlist, single-flight coalescing, and O(1) LRU caching.
+pub(crate) async fn api_room_translate(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(q): Query<RoomTranslateQuery>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    if st.allow_lan && !constant_time_eq(q.token.trim().as_bytes(), st.room_token.as_bytes()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "ok": false, "error": "valid room token required" })),
+        )
+            .into_response();
+    }
+    let lang = q.lang.trim().to_ascii_lowercase();
+    if !matches!(
+        lang.as_str(),
+        "en" | "fa" | "zh" | "ja" | "ko" | "de" | "fr" | "es" | "ar" | "ru" | "tr" | "pt" | "it"
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "unsupported target language code" })),
+        )
+            .into_response();
+    }
+    let line = st
+        .recent
+        .lock()
+        .iter()
+        .find(|l| l.id == q.id)
+        .cloned()
+        .or_else(|| {
+            st.active_session_entries()
+                .into_iter()
+                .find(|e| e.id as u64 == q.id)
+                .map(|e| LiveSubtitleLine {
+                    id: e.id as u64,
+                    speaker: e.speaker,
+                    original: e.original,
+                    translation: e.translation,
+                    lang: e.lang,
+                    partial: false,
+                })
+        });
+    let Some(item) = line else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "subtitle line not found" })),
+        )
+            .into_response();
+    };
+    let cache_key = format!("room|{}|{}|{}", item.id, lang, item.original.trim());
+    if let Some(hit) = st.translation_cache.lock().get(&cache_key) {
+        return Json(json!({ "ok": true, "id": item.id, "lang": lang, "translation": hit, "cached": true })).into_response();
+    }
+    let flight_lock = {
+        let mut locks = st.room_locks.lock();
+        if locks.len() > 256 {
+            locks.clear();
+        }
+        locks
+            .entry(cache_key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _guard = flight_lock.lock().await;
+    if let Some(hit) = st.translation_cache.lock().get(&cache_key) {
+        return Json(json!({ "ok": true, "id": item.id, "lang": lang, "translation": hit, "cached": true })).into_response();
+    }
+    let cfg = st.pipeline_cfg.lock().clone();
+    let req = TranslateApiReq {
+        provider_id: cfg.translation_provider_id,
+        model: Some(cfg.translation_model),
+        base_url: None,
+        api_key: None,
+        text: item.original.clone(),
+        source_lang: Some(item.lang),
+        target_lang: lang.clone(),
+        glossary: None,
+        publish: Some(false),
+    };
+    match execute_translation(&st, &req).await {
+        Ok(tr) => {
+            st.translation_cache.lock().put(cache_key, tr.clone());
+            Json(json!({ "ok": true, "id": item.id, "lang": lang, "translation": tr, "cached": false })).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
 }
 
 // ── Live WASAPI Audio Start / Stop / Telemetry ──
@@ -149,6 +306,10 @@ pub(crate) async fn api_live_start(
     if let Some(mut old) = cap.loopback.take() {
         old.stop();
     }
+    #[cfg(windows)]
+    if let Some(mut old) = cap.process_loopback.take() {
+        old.stop();
+    }
     if let Some(mut old) = cap.mic.take() {
         old.stop();
     }
@@ -160,18 +321,63 @@ pub(crate) async fn api_live_start(
         MaxSpeechMode::Auto
     };
 
-    let loopback_res = CaptureSession::start(
-        req.loopback_device,
-        SpeakerChannel::Them,
-        thresh,
-        vad_mode,
-        st.telemetry_tx.clone(),
-        st.segment_tx.clone(),
-    );
+    let target_app_clean = req
+        .target_app
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "all");
     let mut warnings = Vec::new();
-    match loopback_res {
-        Ok(sess) => cap.loopback = Some(sess),
-        Err(e) => warnings.push(format!("loopback: {e}")),
+    let mut capture_mode = "wasapi-loopback".to_string();
+
+    // Try true per-PID Windows Process Loopback first when user targets a specific app!
+    #[cfg(windows)]
+    if let Some(ref app_name) = target_app_clean {
+        if let Some(pid) = engine_native_win::find_audio_app_pid(app_name) {
+            let mut seg = engine_audio::SpeechSegmenter::new(SpeakerChannel::Them, thresh, vad_mode);
+            seg.device_name = format!("{app_name} (PID {pid})");
+            let tel_tx = st.telemetry_tx.clone();
+            let seg_tx = st.segment_tx.clone();
+            match engine_native_win::ProcessLoopbackSession::start(pid, move |pcm16k| {
+                let (tel, maybe_seg) = seg.push_16k(pcm16k);
+                let _ = tel_tx.send(tel);
+                if let Some(captured) = maybe_seg {
+                    let _ = seg_tx.send(captured);
+                }
+            }) {
+                Ok(sess) => {
+                    cap.process_loopback = Some(sess);
+                    capture_mode = "process-loopback".into();
+                }
+                Err(e) => {
+                    warnings.push(format!("process-loopback fallback ({app_name}): {e}"));
+                }
+            }
+        }
+    }
+
+    let has_proc_loop = {
+        #[cfg(windows)]
+        { cap.process_loopback.is_some() }
+        #[cfg(not(windows))]
+        { false }
+    };
+    if !has_proc_loop {
+        let loopback_res = CaptureSession::start(
+            req.loopback_device,
+            SpeakerChannel::Them,
+            thresh,
+            vad_mode,
+            st.telemetry_tx.clone(),
+            st.segment_tx.clone(),
+        );
+        match loopback_res {
+            Ok(sess) => {
+                cap.loopback = Some(sess);
+                if target_app_clean.is_some() {
+                    capture_mode = "wasapi-gated".into();
+                }
+            }
+            Err(e) => warnings.push(format!("loopback: {e}")),
+        }
     }
 
     if req.include_mic.unwrap_or(false) {
@@ -192,15 +398,14 @@ pub(crate) async fn api_live_start(
     if let Ok(sid) = st.store.lock().new_session("Live Session", &mode, unix_now()) {
         cap.active_session_id = Some(sid);
     }
-    cap.target_app = req
-        .target_app
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s != "all");
+    cap.target_app = target_app_clean;
+    cap.capture_mode = capture_mode.clone();
 
-    let running = cap.loopback.is_some() || cap.mic.is_some();
+    let running = cap.loopback.is_some() || cap.mic.is_some() || has_proc_loop;
     Json(json!({
         "running": running,
-        "loopback_active": cap.loopback.is_some(),
+        "loopback_active": cap.loopback.is_some() || has_proc_loop,
+        "capture_mode": capture_mode,
         "mic_active": cap.mic.is_some(),
         "session_id": cap.active_session_id,
         "target_app": cap.target_app,
@@ -218,9 +423,14 @@ pub(crate) async fn api_live_stop(State(st): State<Arc<DaemonState>>, headers: H
         if let Some(mut old) = cap.loopback.take() {
             old.stop();
         }
+        #[cfg(windows)]
+        if let Some(mut old) = cap.process_loopback.take() {
+            old.stop();
+        }
         if let Some(mut old) = cap.mic.take() {
             old.stop();
         }
+        cap.capture_mode = "idle".into();
         cap.target_app = None;
         if let Some(sid) = cap.active_session_id.take() {
             let _ = st.store.lock().end_session(sid, unix_now());
@@ -243,9 +453,16 @@ pub(crate) async fn api_live_status(
         return code.into_response();
     }
     let cap = st.capture.lock();
+    let has_proc_loop = {
+        #[cfg(windows)]
+        { cap.process_loopback.is_some() }
+        #[cfg(not(windows))]
+        { false }
+    };
     Json(json!({
-        "running": cap.loopback.is_some() || cap.mic.is_some(),
-        "loopback_active": cap.loopback.is_some(),
+        "running": cap.loopback.is_some() || cap.mic.is_some() || has_proc_loop,
+        "loopback_active": cap.loopback.is_some() || has_proc_loop,
+        "capture_mode": cap.capture_mode,
         "mic_active": cap.mic.is_some(),
         "session_id": cap.active_session_id,
         "target_app": cap.target_app,

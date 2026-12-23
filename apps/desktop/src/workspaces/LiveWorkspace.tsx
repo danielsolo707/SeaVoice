@@ -1,7 +1,7 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
-import { closeStalePartials, wrapCueText, type ComputeTier } from "@seavoice/protocol"
+import { closeStalePartials, TtsQueue, wrapCueText, type ComputeTier } from "@seavoice/protocol"
 import type { SettingsTab } from "../components/SettingsModal.js"
 import {
   DAEMON_BASE,
@@ -31,7 +31,49 @@ export function LiveWorkspace(props: Props) {
     Object.entries(vars).reduce((acc, [name, v]) => acc.replaceAll(`{${name}}`, v), props.t(k))
   const [showMore, setShowMore] = createSignal(false)
   const [ttsOn, setTtsOn] = createSignal(localStorage.getItem("seavoice_tts") === "true")
-  const spokenCues = new Set<string>()
+  const ttsQueue = new TtsQueue(
+    {
+      speak: (item, rate, onEnd) => {
+        if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
+          onEnd()
+          return
+        }
+        const langMap: Record<string, string> = {
+          fa: "fa-IR",
+          en: "en-US",
+          zh: "zh-CN",
+          ja: "ja-JP",
+          ko: "ko-KR",
+          de: "de-DE",
+          fr: "fr-FR",
+          es: "es-ES",
+          ar: "ar-SA",
+          ru: "ru-RU",
+        }
+        const utterance = new SpeechSynthesisUtterance(item.text)
+        utterance.lang = langMap[item.lang] ?? item.lang
+        const voice = window.speechSynthesis
+          .getVoices()
+          .find((candidate) => candidate.lang.toLowerCase().startsWith(item.lang))
+        if (voice) utterance.voice = voice
+        utterance.rate = rate
+        utterance.onend = onEnd
+        utterance.onerror = onEnd
+        window.speechSynthesis.speak(utterance)
+      },
+      cancel: () => {
+        if ("speechSynthesis" in window) window.speechSynthesis.cancel()
+      },
+    },
+    {
+      maxPending: 3,
+      onDuckChange: (ducking) => {
+        if (daemonOnline()) {
+          void daemon.audioDuck(ducking)
+        }
+      },
+    },
+  )
   const [listening, setListening] = createSignal(false)
   const [daemonOnline, setDaemonOnline] = createSignal(false)
   const [diagHint, setDiagHint] = createSignal("")
@@ -58,6 +100,19 @@ export function LiveWorkspace(props: Props) {
     Array<{ id: number; lang: string; original: string; translation: string }>
   >([])
   const [selectedHistoryId, setSelectedHistoryId] = createSignal<number | null>(null)
+  const [lookupOpen, setLookupOpen] = createSignal(false)
+  const [lookupBusy, setLookupBusy] = createSignal(false)
+  const [lookupError, setLookupError] = createSignal("")
+  const [lookupContext, setLookupContext] = createSignal<{ word: string; original: string; translation: string; lang: string } | null>(null)
+  const [lookupEntry, setLookupEntry] = createSignal<{
+    word: string
+    lemma: string
+    pronunciation: string
+    part_of_speech: string
+    meaning: string
+    context_translation: string
+    example: string
+  } | null>(null)
   const [pipeCfg, setPipeCfg] = createSignal<PipelineConfig>({
     asr_tier: "cloud-api",
     asr_provider_id: "groq",
@@ -91,41 +146,13 @@ export function LiveWorkspace(props: Props) {
   const effectivePipe = () => props.pipeSummary ?? pipeCfg()
 
   const stopTts = () => {
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel()
+    ttsQueue.clear()
   }
 
   const speakTranslation = (line: LiveCue) => {
     if (!ttsOn() || line.partial || !line.translation.trim()) return
-    if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") return
-    const key = `${line.id}:${line.translation}`
-    if (spokenCues.has(key)) return
-    spokenCues.add(key)
-    if (spokenCues.size > 240) spokenCues.clear()
-
-    const langMap: Record<string, string> = {
-      fa: "fa-IR",
-      en: "en-US",
-      zh: "zh-CN",
-      ja: "ja-JP",
-      ko: "ko-KR",
-      de: "de-DE",
-      fr: "fr-FR",
-      es: "es-ES",
-      ar: "ar-SA",
-      ru: "ru-RU",
-    }
     const target = (effectivePipe().target_language || "en").toLowerCase()
-    const utterance = new SpeechSynthesisUtterance(line.translation)
-    utterance.lang = langMap[target] ?? target
-    const voice = window.speechSynthesis
-      .getVoices()
-      .find((candidate) => candidate.lang.toLowerCase().startsWith(target))
-    if (voice) utterance.voice = voice
-    utterance.rate = 1
-    // Live speech must stay current: drop a stale queued line instead of
-    // letting the voice drift minutes behind the subtitles.
-    window.speechSynthesis.cancel()
-    window.speechSynthesis.speak(utterance)
+    ttsQueue.enqueue({ id: line.id, text: line.translation, lang: target })
   }
 
   const toggleTts = () => {
@@ -149,7 +176,11 @@ export function LiveWorkspace(props: Props) {
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (summaryOpen()) {
+        if (lookupOpen()) {
+          e.preventDefault()
+          e.stopPropagation()
+          setLookupOpen(false)
+        } else if (summaryOpen()) {
           e.preventDefault()
           e.stopPropagation()
           setSummaryOpen(false)
@@ -239,8 +270,7 @@ export function LiveWorkspace(props: Props) {
         const line = { ...parsed, updated_at: Date.now() }
         if (line.id === 0 && line.lang === "clear") {
           setFeed([])
-          spokenCues.clear()
-          stopTts()
+          ttsQueue.resetHistory()
           return
         }
         speakTranslation(line)
@@ -312,6 +342,70 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
     })
   }
 
+  const splitInteractiveWords = (text: string): string[] => {
+    if (typeof Intl !== "undefined" && "Segmenter" in Intl) {
+      try {
+        const seg = new Intl.Segmenter(undefined, { granularity: "word" })
+        return Array.from(seg.segment(text), (s) => s.segment)
+      } catch {
+        /* fallback */
+      }
+    }
+    return text.split(/(\s+)/)
+  }
+
+  const runWordLookup = async (rawToken: string, item: LiveCue) => {
+    const clean = rawToken.replace(/^[\s.,!?;:"'«»“”‘’()[\]{}،؛؟。、！？…]+|[\s.,!?;:"'«»“”‘’()[\]{}،؛؟。、！？…]+$/g, "").trim()
+    if (!clean) return
+    setLookupContext({ word: clean, original: item.original, translation: item.translation, lang: item.lang })
+    setLookupEntry(null)
+    setLookupError("")
+    setLookupOpen(true)
+    setLookupBusy(true)
+    const res = await daemon.lookupWord({
+      word: clean,
+      context: item.original,
+      source_lang: item.lang || effectivePipe().asr_language || "auto",
+      target_lang: effectivePipe().target_language || "en",
+    })
+    setLookupBusy(false)
+    if (res.ok && res.data?.ok && res.data.entry) {
+      setLookupEntry(res.data.entry)
+    } else {
+      setLookupError(res.data?.error || "Dictionary lookup unavailable right now.")
+    }
+  }
+
+  const saveLookupToGlossary = async () => {
+    const entry = lookupEntry()
+    if (!entry || !entry.meaning) return
+    const cur = effectivePipe()
+    const nextPairs = [...(cur.glossary_pairs ?? [])]
+    if (!nextPairs.some((p) => p.source.toLowerCase() === entry.word.toLowerCase())) {
+      nextPairs.push({ source: entry.word.slice(0, 120), target: entry.meaning.slice(0, 120) })
+    }
+    const nextCfg: PipelineConfig = { ...cur, glossary_pairs: nextPairs.slice(0, 100) }
+    setPipeCfg(nextCfg)
+    props.onPipelineChanged?.(nextCfg)
+    await daemon.pipelineSet(nextCfg)
+    props.onToast(`Saved "${entry.word}" to glossary`)
+  }
+
+  const addLookupToAnki = async () => {
+    const entry = lookupEntry()
+    const ctx = lookupContext()
+    if (!entry || !ctx) return
+    const res = await daemon.ankiAdd({
+      original: `${entry.word}${entry.pronunciation ? ` (${entry.pronunciation})` : ""}\n${ctx.original}`,
+      translation: `${entry.meaning}${entry.part_of_speech ? ` [${entry.part_of_speech}]` : ""}\n${entry.context_translation || ctx.translation}`,
+    })
+    props.onToast(
+      res.ok
+        ? tf("toast_anki_added", { id: String(res.data?.note_id ?? "") })
+        : tf("toast_anki_failed", { reason: res.data?.error || "AnkiConnect offline" }),
+    )
+  }
+
   const sendToAnki = async (item: LiveCue) => {
     if (!daemonOnline()) {
       props.onToast(props.t("toast_anki_offline"))
@@ -350,15 +444,14 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
 
   const clearFeed = async () => {
     setFeed([])
-    spokenCues.clear()
-    stopTts()
+    ttsQueue.resetHistory()
     if (daemonOnline()) {
       await daemon.liveClear()
     }
     props.onToast(props.t("toast_cleared"))
   }
 
-  const exportLive = async (fmt: "srt" | "vtt" | "jsonl" | "txt") => {
+  const exportLive = async (fmt: "srt" | "vtt" | "ass" | "jsonl" | "txt") => {
     let content = ""
     if (daemonOnline()) {
       const res = await daemon.liveExport(fmt)
@@ -688,7 +781,7 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
               class="sv-select sv-select--mini"
               value=""
               onChange={(e) => {
-                const v = e.currentTarget.value as "srt" | "vtt" | "jsonl" | "txt" | ""
+                const v = e.currentTarget.value as "srt" | "vtt" | "ass" | "jsonl" | "txt" | ""
                 if (v) {
                   void exportLive(v)
                   e.currentTarget.value = ""
@@ -697,6 +790,7 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
             >
               <option value="">{props.t("live_export")}</option>
               <option value="srt">SRT Subtitles</option>
+              <option value="ass">ASS Styled RTL (.ass)</option>
               <option value="vtt">WebVTT (.vtt)</option>
               <option value="jsonl">JSONL (.jsonl)</option>
               <option value="txt">Plain Text (.txt)</option>
@@ -771,7 +865,24 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                   </div>
                   <div class="sv-muted sv-bidi" dir="auto">
                     <For each={wrapCueText(item.original, 42, 12)}>
-                      {(part) => <span class="sv-cue-line">{part}</span>}
+                      {(part) => (
+                        <span class="sv-cue-line">
+                          <For each={splitInteractiveWords(part)}>
+                            {(tok) => (
+                              <Show when={tok.trim().length > 0 && /[\p{L}\p{N}]/u.test(tok)} fallback={tok}>
+                                <button
+                                  type="button"
+                                  class="sv-word-btn"
+                                  title="Click to look up word"
+                                  onClick={() => void runWordLookup(tok, item)}
+                                >
+                                  {tok}
+                                </button>
+                              </Show>
+                            )}
+                          </For>
+                        </span>
+                      )}
                     </For>
                   </div>
                   <div
@@ -793,6 +904,89 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
           </For>
         </div>
       </section>
+
+      {/* INTERACTIVE WORD LOOKUP POPOVER */}
+      <Show when={lookupOpen()}>
+        <Portal>
+          <div
+            class="sv-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Word Lookup"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setLookupOpen(false)
+            }}
+          >
+            <div class={`${glassClass("white", { still: true })} sv-picker-modal`} style={{ width: "min(480px, calc(100vw - 32px))" }}>
+              <header class="sv-settings-head">
+                <div>
+                  <h2 class="sv-settings-head__title" style={{ "font-size": "18px" }}>
+                    {lookupContext()?.word}
+                  </h2>
+                  <Show when={lookupEntry()?.pronunciation || lookupEntry()?.part_of_speech}>
+                    <span class="sv-muted sv-mono" style={{ "font-size": "12px" }}>
+                      {[lookupEntry()?.part_of_speech, lookupEntry()?.pronunciation].filter(Boolean).join(" · ")}
+                    </span>
+                  </Show>
+                </div>
+                <button type="button" class="g-dialog__close" aria-label={props.t("live_close")} onClick={() => setLookupOpen(false)}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                    <path d="M18 6 6 18M6 6l12 12" />
+                  </svg>
+                </button>
+              </header>
+              <div class="sv-group-card" style={{ padding: "14px", gap: "8px", display: "grid" }}>
+                <Show when={lookupBusy()}>
+                  <p class="sv-muted">Looking up word...</p>
+                </Show>
+                <Show when={!lookupBusy() && lookupError()}>
+                  <p class="sv-muted">{lookupError()}</p>
+                </Show>
+                <Show when={!lookupBusy() && lookupEntry()}>
+                  {(entry) => (
+                    <>
+                      <div class="sv-bidi" dir="auto" style={{ "font-size": "16px", "font-weight": "700" }}>
+                        {entry().meaning}
+                      </div>
+                      <Show when={entry().lemma && entry().lemma !== entry().word}>
+                        <div class="sv-muted" style={{ "font-size": "12.5px" }}>
+                          Base form: <strong>{entry().lemma}</strong>
+                        </div>
+                      </Show>
+                      <Show when={entry().context_translation}>
+                        <div class="sv-muted sv-bidi" dir="auto" style={{ "font-size": "13px" }}>
+                          {entry().context_translation}
+                        </div>
+                      </Show>
+                      <Show when={entry().example}>
+                        <div class="sv-muted sv-bidi" dir="auto" style={{ "font-size": "12.5px", opacity: "0.8" }}>
+                          “{entry().example}”
+                        </div>
+                      </Show>
+                      <div class="sv-row" style={{ gap: "8px", "margin-top": "6px" }}>
+                        <button
+                          type="button"
+                          class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={() => void saveLookupToGlossary()}
+                        >
+                          Save to Glossary
+                        </button>
+                        <button
+                          type="button"
+                          class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={() => void addLookupToAnki()}
+                        >
+                          + Anki Word Card
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </Show>
+              </div>
+            </div>
+          </div>
+        </Portal>
+      </Show>
 
       {/* LIVE AI SUMMARY MODAL */}
       <Show when={summaryOpen()}>

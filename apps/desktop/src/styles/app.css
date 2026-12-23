@@ -1822,3 +1822,22 @@ input[type="range"]::-webkit-slider-thumb:hover {
   opacity: 0.82;
   line-height: 1.6;
 }
+
+/* Interactive clickable words for Language-Reactor-style lookup (Sea Glass compliant) */
+.sv-word-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0 1px;
+  margin: 0;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+.sv-word-btn:hover,
+.sv-word-btn:focus-visible {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  outline: none;
+}

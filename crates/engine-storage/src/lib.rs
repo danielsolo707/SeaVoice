@@ -518,6 +518,92 @@ pub fn render_srt(entries: &[TranscriptEntry]) -> String {
     out
 }
 
+fn format_ass_ts(seconds: f64) -> String {
+    let cs = (seconds.max(0.0) * 100.0).round() as u64;
+    let h = cs / 360_000;
+    let m = (cs % 360_000) / 6_000;
+    let s = (cs % 6_000) / 100;
+    let rem = cs % 100;
+    format!("{h}:{m:02}:{s:02}.{rem:02}")
+}
+
+fn contains_rtl(text: &str) -> bool {
+    text.chars().any(|c| {
+        let o = c as u32;
+        matches!(o, 0x0590..=0x08FF | 0xFB1D..=0xFDFF | 0xFE70..=0xFEFF)
+    })
+}
+
+fn escape_ass_text(text: &str) -> String {
+    let clean = text
+        .replace('\r', "")
+        .replace('\n', "\\N")
+        .replace('{', "(")
+        .replace('}', ")");
+    if contains_rtl(&clean) {
+        // Wrap RTL Persian/Arabic lines in RLE..PDF so punctuation stays on the left end in libass/VLC/mpv.
+        format!("\u{202B}{clean}\u{202C}")
+    } else {
+        clean
+    }
+}
+
+/// Export dual-line styled ASS (SubStation Alpha v4+) subtitles with independent
+/// Original/Translation styles, non-overlapping centisecond timestamps, and RTL BiDi wrapping.
+pub fn render_ass(title: &str, entries: &[TranscriptEntry]) -> String {
+    let safe_title = if title.trim().is_empty() {
+        "SeaVoice Subtitles"
+    } else {
+        title.trim()
+    };
+    let mut out = format!(
+        "[Script Info]\n\
+         Title: {safe_title}\n\
+         ScriptType: v4.00+\n\
+         PlayResX: 1920\n\
+         PlayResY: 1080\n\
+         WrapStyle: 0\n\
+         ScaledBorderAndShadow: yes\n\n\
+         [V4+ Styles]\n\
+         Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Translation,Vazirmatn,54,&H00F2F8D7,&H000000FF,&H00121517,&H80000000,-1,0,0,0,100,100,0,0,1,2.6,1.2,2,80,80,58,1\n\
+         Style: Original,Vazirmatn,36,&H00E0EAE2,&H000000FF,&H00121517,&H80000000,0,0,0,0,100,100,0,0,1,1.8,0.8,2,80,80,126,1\n\n\
+         [Events]\n\
+         Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    );
+    let Some(first) = entries.first() else {
+        return out;
+    };
+    let origin = first.ts;
+    for (i, e) in entries.iter().enumerate() {
+        let start = (e.ts - origin).max(0.0);
+        let mut end = start + e.dur.max(1.2);
+        if let Some(next) = entries.get(i + 1) {
+            let next_start = (next.ts - origin).max(start);
+            if next_start > start + 0.35 && end > next_start - 0.05 {
+                end = next_start - 0.05;
+            }
+        }
+        let s_ts = format_ass_ts(start);
+        let e_ts = format_ass_ts(end);
+        if !e.original.trim().is_empty() {
+            out.push_str(&format!(
+                "Dialogue: 0,{s_ts},{e_ts},Original,{},0,0,0,,{}\n",
+                e.speaker,
+                escape_ass_text(&e.original)
+            ));
+        }
+        if !e.translation.trim().is_empty() {
+            out.push_str(&format!(
+                "Dialogue: 1,{s_ts},{e_ts},Translation,{},0,0,0,,{}\n",
+                e.speaker,
+                escape_ass_text(&e.translation)
+            ));
+        }
+    }
+    out
+}
+
 pub fn render_markdown(title: &str, entries: &[TranscriptEntry], chapters: &[MeetingChapter]) -> String {
     let mut out = format!("# {}\n\n", if title.is_empty() { "SeaVoice Session" } else { title });
     if !chapters.is_empty() {
@@ -584,5 +670,17 @@ mod tests {
         assert_eq!(store.search_bm25("中文字幕", 10).unwrap().len(), 1);
         assert_eq!(store.search_bm25("نمیخواهم", 10).unwrap().len(), 1);
         assert_eq!(store.search_bm25("نميخواهم", 10).unwrap().len(), 1);
+
+        // ASS RTL export escapes override tags and wraps Persian lines in RLE..PDF.
+        let sid3 = store.new_session("ASS Check", "live", 3000.0).unwrap();
+        store.add_entry(sid3, 3000.0, 2.5, "them", "en", "Hello {\\pos(0,0)}", "سلام دنیا!").unwrap();
+        store.add_entry(sid3, 3001.0, 2.5, "them", "en", "Second", "خط دوم").unwrap();
+        let ass = render_ass("ASS Check", &store.get_entries(sid3).unwrap());
+        assert!(ass.contains("[V4+ Styles]"));
+        assert!(ass.contains("Style: Translation,"));
+        assert!(ass.contains("Style: Original,"));
+        assert!(!ass.contains("{\\pos(0,0)}"));
+        assert!(ass.contains("\u{202B}سلام دنیا!\u{202C}"));
+        assert!(ass.contains("0:00:00.00,0:00:00.95"));
     }
 }

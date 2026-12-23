@@ -574,6 +574,7 @@ pub fn export_entries_format(entries: &[engine_storage::TranscriptEntry], format
     };
     match format.to_ascii_lowercase().as_str() {
         "srt" => engine_storage::render_srt(entries),
+        "ass" => engine_storage::render_ass("SeaVoice Live Session", entries),
         "vtt" => {
             let mut out = String::from("WEBVTT\n\n");
             for (i, e) in entries.iter().enumerate() {
@@ -648,6 +649,23 @@ pub fn export_lines_format(lines: &[LiveSubtitleLine], format: &str) -> String {
                 ));
             }
             out
+        }
+        "ass" => {
+            let entries: Vec<engine_storage::TranscriptEntry> = lines
+                .iter()
+                .enumerate()
+                .map(|(i, ln)| engine_storage::TranscriptEntry {
+                    id: ln.id as i64,
+                    session_id: 0,
+                    ts: (i as f64) * 3.0,
+                    dur: 2.8,
+                    speaker: ln.speaker.clone(),
+                    lang: ln.lang.clone(),
+                    original: ln.original.clone(),
+                    translation: ln.translation.clone(),
+                })
+                .collect();
+            engine_storage::render_ass("SeaVoice Live Session", &entries)
         }
         "jsonl" => lines
             .iter()

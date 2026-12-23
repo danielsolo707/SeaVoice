@@ -364,7 +364,8 @@ pub(crate) async fn api_overlay_prefs_set(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    *st.overlay_prefs.lock() = prefs.clone();
+    let clean = sanitize_overlay_prefs(prefs);
+    *st.overlay_prefs.lock() = clean.clone();
     save_persisted_settings(&st);
-    Json(json!({ "ok": true, "prefs": prefs })).into_response()
+    Json(json!({ "ok": true, "prefs": clean })).into_response()
 }
