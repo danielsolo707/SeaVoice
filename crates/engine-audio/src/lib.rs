@@ -424,37 +424,79 @@ impl SpeechSegmenter {
         (telemetry, emitted)
     }
 
-    /// Backtrack split: scans the last 3s of PCM directly with a 40ms RMS window (10ms step)
-    /// and cuts at the exact midpoint of the quietest acoustic valley, avoiding mid-word cuts
-    /// regardless of OS callback chunk size or prior splits.
+    /// Backtrack split: two-stage acoustic boundary search directly on raw PCM so forced
+    /// max-duration cuts never slice inside a short plosive/consonant closure (`/t/`, `/k/`, `/p/`).
+    /// 1) Prefer the rightmost genuine pause (>= 140ms at or below quiet threshold) inside
+    ///    `[1.5s, total - 0.1s]` — bridges right over 40–80ms intra-word dips.
+    /// 2) If speech is truly nonstop with no >= 140ms pause, fall back to the quietest 80ms
+    ///    valley in the trailing half.
     fn flush_with_backtrack(&mut self) -> Option<CapturedSegment> {
         let total = self.buffer.len();
-        let min_cut = (total / 2).max((self.adaptive.min_speech_sec * TARGET_SAMPLE_RATE as f32) as usize);
-        let search_start = total
-            .saturating_sub((3.0 * TARGET_SAMPLE_RATE as f32) as usize)
-            .max(min_cut);
-        let win = (TARGET_SAMPLE_RATE as usize * 40) / 1000; // 40ms (640 samples)
-        let step = (TARGET_SAMPLE_RATE as usize * 10) / 1000; // 10ms (160 samples)
-        let search_end = total.saturating_sub(1600);
+        let sr = TARGET_SAMPLE_RATE as usize;
+        let search_end = total.saturating_sub(sr / 10); // keep 100ms tail margin
+        let min_pause_cut = ((sr * 3) / 2)
+            .min(total / 2)
+            .max((self.adaptive.min_speech_sec * TARGET_SAMPLE_RATE as f32) as usize);
+        let pause_win = (sr * 140) / 1000; // 140ms (bridges plosive closures)
+        let step = (sr * 10) / 1000; // 10ms (160 samples)
+        let quiet_thresh = self.effective_energy_threshold() * 1.15;
+
         let mut best_cut: Option<usize> = None;
-        let mut best_energy = f32::INFINITY;
-        if search_end > search_start + win {
-            let mut pos = search_start;
-            while pos + win <= search_end {
+
+        // Stage 1: rightmost contiguous run >= 140ms with chunk-level RMS <= quiet_thresh
+        if search_end > min_pause_cut + pause_win {
+            let mut run_start: Option<usize> = None;
+            let mut best_run: Option<(usize, usize)> = None;
+            let mut pos = min_pause_cut;
+            while pos + step <= search_end {
                 let mut sum_sq = 0.0f32;
-                for &s in &self.buffer[pos..pos + win] {
+                for &s in &self.buffer[pos..pos + step] {
                     sum_sq += s * s;
                 }
-                if sum_sq < best_energy {
-                    best_energy = sum_sq;
-                    best_cut = Some(pos + win / 2);
+                let rms = (sum_sq / step as f32).sqrt();
+                if rms <= quiet_thresh {
+                    run_start.get_or_insert(pos);
+                } else if let Some(rs) = run_start.take() {
+                    if pos - rs >= pause_win {
+                        best_run = Some((rs, pos));
+                    }
                 }
                 pos += step;
+            }
+            if let Some(rs) = run_start {
+                if search_end - rs >= pause_win {
+                    best_run = Some((rs, search_end));
+                }
+            }
+            if let Some((rs, re)) = best_run {
+                best_cut = Some((rs + re) / 2);
+            }
+        }
+
+        // Stage 2: fallback to quietest 80ms valley in trailing half (nonstop fast speech)
+        let fallback_min = (total / 2).max((self.adaptive.min_speech_sec * TARGET_SAMPLE_RATE as f32) as usize);
+        if best_cut.is_none() {
+            let search_start = total.saturating_sub(3 * sr).max(fallback_min);
+            let win = (sr * 80) / 1000; // 80ms (1280 samples)
+            let mut best_energy = f32::INFINITY;
+            if search_end > search_start + win {
+                let mut pos = search_start;
+                while pos + win <= search_end {
+                    let mut sum_sq = 0.0f32;
+                    for &s in &self.buffer[pos..pos + win] {
+                        sum_sq += s * s;
+                    }
+                    if sum_sq < best_energy {
+                        best_energy = sum_sq;
+                        best_cut = Some(pos + win / 2);
+                    }
+                    pos += step;
+                }
             }
         }
 
         if let Some(cut) = best_cut {
-            if cut > min_cut && cut + 1600 < total {
+            if cut >= min_pause_cut && cut + 1600 < total {
                 let tail = self.buffer.split_off(cut);
                 let head = std::mem::replace(&mut self.buffer, tail);
                 self.speech_samples = self.buffer.len();
@@ -1030,6 +1072,39 @@ mod tests {
             (c.duration_sec - 3.27).abs() < 0.05,
             "expected cut near quiet gap midpoint 3.27s, got {:.3}s",
             c.duration_sec
+        );
+
+        // Clause-pause priority: a 280ms pause at 2.20..2.48s (before total/2) must beat a
+        // 60ms intra-word plosive dip at 4.60..4.66s inside a 6.5s utterance.
+        let mut seg3 = SpeechSegmenter::new(SpeakerChannel::Them, 0.006, MaxSpeechMode::Fixed);
+        seg3.adaptive.current_max_sec = 6.5;
+        let mut plosive_chunk = vec![0.2f32; 1600];
+        for s in &mut plosive_chunk[0..960] {
+            *s = 0.0; // 60ms closure (e.g. /t/ in "ajustado")
+        }
+        let silent = vec![0.0f32; 1600];
+        let mut pause_cut = None;
+        for i in 0..66 {
+            let chunk = if (22..25).contains(&i) {
+                &silent // 300ms real clause pause (2.20..2.50s -> midpoint 2.35s)
+            } else if i == 46 {
+                &plosive_chunk
+            } else {
+                &loud
+            };
+            let (_, out) = seg3.push_16k(chunk);
+            if let Some(c) = out {
+                if !c.partial {
+                    pause_cut = Some(c);
+                    break;
+                }
+            }
+        }
+        let pc = pause_cut.expect("expected clause-pause backtrack cut");
+        assert!(
+            (pc.duration_sec - 2.35).abs() < 0.06,
+            "expected cut at 2.35s clause pause (not 4.6s plosive), got {:.3}s",
+            pc.duration_sec
         );
     }
 
