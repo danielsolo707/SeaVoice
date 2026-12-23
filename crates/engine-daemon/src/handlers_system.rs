@@ -1,0 +1,370 @@
+//! Split out of `lib.rs` (mechanical move, no logic changes).
+
+use super::*;
+
+#[derive(Deserialize)]
+pub(crate) struct DuckReq {
+    pub(crate) duck: bool,
+}
+
+pub(crate) async fn api_audio_duck(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<DuckReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let duck = req.duck;
+    let res = tokio::task::spawn_blocking(move || set_system_audio_ducking(duck))
+        .await
+        .unwrap_or_else(|e| Err(engine_native_win::NativeError::Os(e.to_string())));
+    match res {
+        Ok(()) => Json(json!({ "ok": true, "ducking": duck })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn api_autostart_get(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let enabled = tokio::task::spawn_blocking(get_autostart_enabled)
+        .await
+        .unwrap_or(false);
+    Json(json!({ "ok": true, "enabled": enabled })).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AutostartSetReq {
+    pub(crate) enabled: bool,
+}
+
+pub(crate) async fn api_autostart_set(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<AutostartSetReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("SeaVoice.exe"));
+    let enable = req.enabled;
+    let res = tokio::task::spawn_blocking(move || set_autostart_enabled(enable, &exe))
+        .await
+        .unwrap_or_else(|e| Err(engine_native_win::NativeError::Os(e.to_string())));
+    match res {
+        Ok(v) => Json(json!({ "ok": true, "enabled": v })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn api_llm_status(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let mut mgr = st.llm_mgr.lock();
+    let running = mgr.is_running();
+    Json(json!({
+        "ok": true,
+        "running": running,
+        "port": mgr.port(),
+        "model_id": mgr.model_id,
+        "llama_server_found": discover_llama_server(&st.data_dir).is_some(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct LlmStartReq {
+    pub(crate) model_id: String,
+    pub(crate) gguf_path: Option<String>,
+}
+
+pub(crate) async fn api_llm_start(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<LlmStartReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let path = match req.gguf_path.filter(|s| !s.trim().is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let manifest = st.models.load_manifest().unwrap_or_default();
+            match manifest.models.get(&req.model_id) {
+                Some(rec) => PathBuf::from(&rec.file_path),
+                None => {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({ "ok": false, "error": format!("Model '{}' is not downloaded yet", req.model_id) })),
+                    )
+                        .into_response()
+                }
+            }
+        }
+    };
+    let res = st.llm_mgr.lock().start(&st.data_dir, &req.model_id, &path);
+    match res {
+        Ok(port) => Json(json!({
+            "ok": true,
+            "model_id": req.model_id,
+            "port": port,
+            "base_url": format!("http://127.0.0.1:{port}/v1"),
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn api_llm_stop(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let stopped = st.llm_mgr.lock().stop();
+    Json(json!({ "ok": true, "stopped": stopped })).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MediaFileQuery {
+    pub(crate) path: String,
+}
+
+/// True HTTP 206 Partial Content (`Range: bytes=start-end`) media streaming for fast seeking on multi-GB MP4/WAV files.
+pub(crate) async fn api_media_file(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(q): Query<MediaFileQuery>,
+) -> impl IntoResponse {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    // Only files inside the SeaVoice data dir may be streamed. The path
+    // used to be arbitrary, so any local media file could be exfiltrated
+    // chunk by chunk through this endpoint.
+    let Ok(data_root) = std::fs::canonicalize(&st.data_dir) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let Ok(p) = std::fs::canonicalize(PathBuf::from(&q.path)) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !p.starts_with(&data_root) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "wav" => "audio/wav",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        _ => return StatusCode::FORBIDDEN.into_response(),
+    };
+    let Ok(mut file) = tokio::fs::File::open(&p).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let total = meta.len();
+    if total == 0 {
+        return ([(header::CONTENT_TYPE, mime)], Vec::<u8>::new()).into_response();
+    }
+
+    const MAX_CHUNK: u64 = 4 * 1024 * 1024; // 4 MB cap per Range request keeps RAM tiny even on 4GB videos
+    if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+        if let Some(spec) = range_hdr.strip_prefix("bytes=") {
+            let mut parts = spec.split('-');
+            let start = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0)
+                .min(total - 1);
+            let req_end = parts
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or_else(|| (start + MAX_CHUNK - 1).min(total - 1));
+            let end = req_end.min(total - 1).min(start + MAX_CHUNK - 1);
+            let len = (end - start + 1) as usize;
+            if file.seek(std::io::SeekFrom::Start(start)).await.is_ok() {
+                let mut buf = vec![0u8; len];
+                if file.read_exact(&mut buf).await.is_ok() {
+                    return (
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            (header::CONTENT_TYPE, mime.to_string()),
+                            (header::ACCEPT_RANGES, "bytes".to_string()),
+                            (header::CONTENT_LENGTH, len.to_string()),
+                            (header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}")),
+                        ],
+                        buf,
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    // Initial non-range request: cap read to 4 MB or full file if smaller, advertising Accept-Ranges: bytes
+    let read_len = total.min(MAX_CHUNK) as usize;
+    let mut buf = vec![0u8; read_len];
+    if file.read_exact(&mut buf).await.is_ok() {
+        let status = if (read_len as u64) < total {
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        };
+        return (
+            status,
+            [
+                (header::CONTENT_TYPE, mime.to_string()),
+                (header::ACCEPT_RANGES, "bytes".to_string()),
+                (header::CONTENT_LENGTH, read_len.to_string()),
+                (
+                    header::CONTENT_RANGE,
+                    format!("bytes 0-{}/{total}", read_len.saturating_sub(1)),
+                ),
+            ],
+            buf,
+        )
+            .into_response();
+    }
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+pub(crate) async fn api_system_pick_file(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let res = tokio::task::spawn_blocking(pick_media_file_interactive)
+        .await
+        .unwrap_or_else(|e| Err(engine_native_win::NativeError::Os(e.to_string())));
+    match res {
+        Ok(Some(path)) => Json(json!({ "ok": true, "picked": true, "path": path })).into_response(),
+        Ok(None) => Json(json!({ "ok": true, "picked": false })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn api_pipeline_diagnostics(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let cfg = st.pipeline_cfg.lock().clone();
+    let connected = st.vault.list_connected_ids().unwrap_or_default();
+    let eng_status = st.transcribe.status();
+    let local_worker = eng_status.loaded || cfg.asr_tier == "local";
+    let llm_running = st.llm_mgr.lock().is_running();
+    let last_err = st.last_pipeline_error.lock().clone();
+
+    let asr_ready = if cfg.asr_tier == "local" {
+        eng_status.loaded
+    } else if cfg.asr_tier == "cloud-gpu" {
+        true
+    } else {
+        connected.iter().any(|id| id == &cfg.asr_provider_id)
+    };
+    let mt_ready = if cfg.translation_provider_id == "local-gguf" {
+        llm_running
+    } else if matches!(
+        cfg.translation_provider_id.as_str(),
+        "lmstudio" | "ollama" | "openai-compatible"
+    ) {
+        true
+    } else {
+        connected.iter().any(|id| id == &cfg.translation_provider_id)
+    };
+
+    let hint = if !asr_ready && !mt_ready {
+        format!(
+            "Connect '{}' + '{}' in Cloud APIs Vault, OR click Start Local RTX 4070 CUDA Worker for offline ASR.",
+            cfg.asr_provider_id, cfg.translation_provider_id
+        )
+    } else if !asr_ready {
+        format!(
+            "ASR '{}' needs a saved API key in Cloud APIs Vault (or switch Live ASR Backend to Local GPU Worker).",
+            cfg.asr_provider_id
+        )
+    } else if !mt_ready {
+        format!(
+            "Translator '{}' needs a saved API key in Cloud APIs Vault (or launch local llama-server).",
+            cfg.translation_provider_id
+        )
+    } else {
+        String::new()
+    };
+
+    Json(json!({
+        "ok": true,
+        "asr_ready": asr_ready,
+        "translation_ready": mt_ready,
+        "local_worker_running": local_worker,
+        "llm_running": llm_running,
+        "connected_providers": connected,
+        "last_error": last_err,
+        "hint": hint,
+    }))
+    .into_response()
+}
+
+pub(crate) async fn api_overlay_prefs_get(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(st.overlay_prefs.lock().clone()).into_response()
+}
+
+pub(crate) async fn api_overlay_prefs_set(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(prefs): Json<OverlayPrefs>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    *st.overlay_prefs.lock() = prefs.clone();
+    save_persisted_settings(&st);
+    Json(json!({ "ok": true, "prefs": prefs })).into_response()
+}

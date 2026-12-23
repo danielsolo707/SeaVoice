@@ -30,6 +30,8 @@ export function LiveWorkspace(props: Props) {
   const tf = (k: string, vars: Record<string, string>) =>
     Object.entries(vars).reduce((acc, [name, v]) => acc.replaceAll(`{${name}}`, v), props.t(k))
   const [showMore, setShowMore] = createSignal(false)
+  const [ttsOn, setTtsOn] = createSignal(localStorage.getItem("seavoice_tts") === "true")
+  const spokenCues = new Set<string>()
   const [listening, setListening] = createSignal(false)
   const [daemonOnline, setDaemonOnline] = createSignal(false)
   const [diagHint, setDiagHint] = createSignal("")
@@ -68,6 +70,7 @@ export function LiveWorkspace(props: Props) {
     fallback_model: "google/gemini-2.5-flash",
     target_language: "fa",
     vocabulary: "SeaVoice, Sea Glass, LM Studio, Qwen3-ASR, Parakeet, Whisper",
+    glossary_pairs: [],
     worker_url: "http://127.0.0.1:8890",
     dictate_paste_on_you: false,
   })
@@ -83,6 +86,58 @@ export function LiveWorkspace(props: Props) {
     if (ov) {
       setOverlayLocked(Boolean(ov.click_through))
     }
+  }
+
+  const effectivePipe = () => props.pipeSummary ?? pipeCfg()
+
+  const stopTts = () => {
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel()
+  }
+
+  const speakTranslation = (line: LiveCue) => {
+    if (!ttsOn() || line.partial || !line.translation.trim()) return
+    if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") return
+    const key = `${line.id}:${line.translation}`
+    if (spokenCues.has(key)) return
+    spokenCues.add(key)
+    if (spokenCues.size > 240) spokenCues.clear()
+
+    const langMap: Record<string, string> = {
+      fa: "fa-IR",
+      en: "en-US",
+      zh: "zh-CN",
+      ja: "ja-JP",
+      ko: "ko-KR",
+      de: "de-DE",
+      fr: "fr-FR",
+      es: "es-ES",
+      ar: "ar-SA",
+      ru: "ru-RU",
+    }
+    const target = (effectivePipe().target_language || "en").toLowerCase()
+    const utterance = new SpeechSynthesisUtterance(line.translation)
+    utterance.lang = langMap[target] ?? target
+    const voice = window.speechSynthesis
+      .getVoices()
+      .find((candidate) => candidate.lang.toLowerCase().startsWith(target))
+    if (voice) utterance.voice = voice
+    utterance.rate = 1
+    // Live speech must stay current: drop a stale queued line instead of
+    // letting the voice drift minutes behind the subtitles.
+    window.speechSynthesis.cancel()
+    window.speechSynthesis.speak(utterance)
+  }
+
+  const toggleTts = () => {
+    const next = !ttsOn()
+    if (next && (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined")) {
+      props.onToast(props.t("live_tts_unavailable"))
+      return
+    }
+    setTtsOn(next)
+    localStorage.setItem("seavoice_tts", String(next))
+    if (!next) stopTts()
+    props.onToast(props.t(next ? "live_tts_on" : "live_tts_off"))
   }
 
   onMount(async () => {
@@ -141,8 +196,11 @@ export function LiveWorkspace(props: Props) {
         const line = { ...(JSON.parse(ev.data) as LiveCue), updated_at: Date.now() }
         if (line.id === 0 && line.lang === "clear") {
           setFeed([])
+          spokenCues.clear()
+          stopTts()
           return
         }
+        speakTranslation(line)
         setFeed((prev) => {
           const idx = prev.findIndex((x) => x.id === line.id)
           if (idx >= 0) {
@@ -157,6 +215,7 @@ export function LiveWorkspace(props: Props) {
       onCleanup(() => {
         telEs.close()
         evEs.close()
+        stopTts()
       })
     }
 
@@ -177,8 +236,6 @@ export function LiveWorkspace(props: Props) {
     onCleanup(() => window.removeEventListener("keydown", onKey))
   })
 
-  const effectivePipe = () => props.pipeSummary ?? pipeCfg()
-
   const toggleCapture = async () => {
     if (!daemonOnline()) {
       setListening(!listening())
@@ -187,6 +244,7 @@ export function LiveWorkspace(props: Props) {
     }
     if (listening()) {
       const stopRes = await daemon.liveStop()
+      stopTts()
       setListening(false)
       setRmsLevel(0)
       setSpeaking(false)
@@ -271,6 +329,8 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
 
   const clearFeed = async () => {
     setFeed([])
+    spokenCues.clear()
+    stopTts()
     if (daemonOnline()) {
       await daemon.liveClear()
     }
@@ -488,6 +548,19 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                 onClick={() => void unlockOverlayNow()}
               >
                 {props.t("live_unlock_overlay")}
+              </button>
+            </Show>
+
+            <Show when={showMore()}>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={ttsOn()}
+                title={props.t("live_tts_hint")}
+                class={`${glassClass(ttsOn() ? "mint" : "white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={toggleTts}
+              >
+                {props.t("live_tts")}: {ttsOn() ? "ON" : "OFF"}
               </button>
             </Show>
 

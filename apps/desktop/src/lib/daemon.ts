@@ -132,6 +132,11 @@ export interface SearchHit {
   rank: number
 }
 
+export interface GlossaryPair {
+  source: string
+  target: string
+}
+
 export interface PipelineConfig {
   asr_tier: string
   asr_provider_id: string
@@ -144,6 +149,7 @@ export interface PipelineConfig {
   fallback_model?: string | null
   target_language: string
   vocabulary: string
+  glossary_pairs?: GlossaryPair[]
   worker_url: string
   dictate_paste_on_you: boolean
   prompt_preset?: string

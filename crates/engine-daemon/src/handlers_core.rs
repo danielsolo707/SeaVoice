@@ -1,0 +1,947 @@
+//! Split out of `lib.rs` (mechanical move, no logic changes).
+
+use super::*;
+
+pub(crate) const OBS_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SeaVoice OBS Subtitles & Companion</title>
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden;
+    font-family: "Vazirmatn", "Segoe UI", system-ui, sans-serif; }
+  #subs { position: fixed; inset: auto 24px 24px 24px; display: flex; flex-direction: column; gap: 8px; }
+  .line { padding: 10px 16px; border-radius: 14px; background: rgba(23,21,18,0.74);
+    border: 1px solid rgba(174,233,224,0.38); color: #f8fafc; text-shadow: 0 2px 6px rgba(0,0,0,0.65); }
+  .orig { font-size: 16px; opacity: 0.86; unicode-bidi: plaintext; }
+  .trans { font-size: 24px; font-weight: 700; color: #d7f8f2; unicode-bidi: plaintext; margin-top: 3px; }
+</style>
+</head>
+<body>
+<div id="subs"></div>
+<script>
+pub(crate) const root = document.getElementById("subs");
+pub(crate) const items = [];
+function esc(s){ return String(s||"").replace(/[&<>]/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
+function render() {
+  root.innerHTML = items.slice(-3).map(it =>
+    `<div class="line"><div class="orig" dir="auto">${esc(it.original)}</div><div class="trans" dir="auto">${esc(it.translation)}</div></div>`
+  ).join("");
+}
+fetch("/api/state").then(r => r.json()).then(d => { items.push(...(d.lines || [])); render(); });
+pub(crate) const es = new EventSource("/api/events");
+es.onmessage = (e) => {
+  const it = JSON.parse(e.data);
+  const idx = items.findIndex(x => x.id === it.id);
+  if (idx >= 0) items[idx] = it; else items.push(it);
+  render();
+};
+</script>
+</body>
+</html>"#;
+
+pub(crate) fn check_host(headers: &HeaderMap, allow_lan: bool) -> Result<(), StatusCode> {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    if host_allowed(host, allow_lan) {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+pub(crate) async fn obs_page(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Html(OBS_HTML).into_response()
+}
+
+pub(crate) async fn api_health(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(json!({ "ok": true, "service": "seavoice-daemon", "version": env!("CARGO_PKG_VERSION") }))
+        .into_response()
+}
+
+pub(crate) async fn api_hardware(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    if let Some((at, cached)) = st.hardware_cache.lock().clone() {
+        if at.elapsed() < Duration::from_secs(30) {
+            return Json(cached).into_response();
+        }
+    }
+    let hw = tokio::task::spawn_blocking(probe_local_hardware)
+        .await
+        .unwrap_or_else(|_| probe_local_hardware());
+    *st.hardware_cache.lock() = Some((Instant::now(), hw.clone()));
+    Json(hw).into_response()
+}
+
+pub(crate) async fn api_devices(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    if let Some((at, cached)) = st.devices_cache.lock().clone() {
+        if at.elapsed() < Duration::from_secs(15) {
+            return Json(json!({ "devices": cached })).into_response();
+        }
+    }
+    let devices = tokio::task::spawn_blocking(list_audio_devices)
+        .await
+        .unwrap_or_default();
+    *st.devices_cache.lock() = Some((Instant::now(), devices.clone()));
+    Json(json!({ "devices": devices })).into_response()
+}
+
+pub(crate) async fn api_active_app(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let rules = st.app_rules.lock().clone();
+    Json(get_foreground_window_info(&rules)).into_response()
+}
+
+pub(crate) async fn api_qr(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let ip = local_lan_ip();
+    let port = *st.port.lock();
+    let url = format!("http://{ip}:{port}/");
+    let svg_markup = QrCode::new(url.as_bytes())
+        .map(|code| {
+            code.render::<svg::Color>()
+                .min_dimensions(164, 164)
+                .dark_color(svg::Color("#0d5957"))
+                .light_color(svg::Color("transparent"))
+                .build()
+        })
+        .unwrap_or_default();
+    Json(json!({ "url": url, "svg": svg_markup })).into_response()
+}
+
+// ── Live WASAPI Audio Start / Stop / Telemetry ──
+
+#[derive(Deserialize)]
+pub(crate) struct LiveStartReq {
+    pub(crate) loopback_device: Option<String>,
+    pub(crate) mic_device: Option<String>,
+    pub(crate) include_mic: Option<bool>,
+    pub(crate) energy_threshold: Option<f32>,
+    pub(crate) vad_mode: Option<String>,
+    pub(crate) mode: Option<String>,
+    pub(crate) target_app: Option<String>,
+}
+
+pub(crate) async fn api_live_start(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<LiveStartReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let mut cap = st.capture.lock();
+    if let Some(mut old) = cap.loopback.take() {
+        old.stop();
+    }
+    if let Some(mut old) = cap.mic.take() {
+        old.stop();
+    }
+
+    let thresh = req.energy_threshold.unwrap_or(0.006);
+    let vad_mode = if req.vad_mode.as_deref() == Some("fixed") {
+        MaxSpeechMode::Fixed
+    } else {
+        MaxSpeechMode::Auto
+    };
+
+    let loopback_res = CaptureSession::start(
+        req.loopback_device,
+        SpeakerChannel::Them,
+        thresh,
+        vad_mode,
+        st.telemetry_tx.clone(),
+        st.segment_tx.clone(),
+    );
+    let mut warnings = Vec::new();
+    match loopback_res {
+        Ok(sess) => cap.loopback = Some(sess),
+        Err(e) => warnings.push(format!("loopback: {e}")),
+    }
+
+    if req.include_mic.unwrap_or(false) {
+        match CaptureSession::start(
+            req.mic_device,
+            SpeakerChannel::You,
+            thresh,
+            vad_mode,
+            st.telemetry_tx.clone(),
+            st.segment_tx.clone(),
+        ) {
+            Ok(sess) => cap.mic = Some(sess),
+            Err(e) => warnings.push(format!("mic: {e}")),
+        }
+    }
+
+    let mode = req.mode.unwrap_or_else(|| "live".into());
+    if let Ok(sid) = st.store.lock().new_session("Live Session", &mode, unix_now()) {
+        cap.active_session_id = Some(sid);
+    }
+    cap.target_app = req
+        .target_app
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "all");
+
+    let running = cap.loopback.is_some() || cap.mic.is_some();
+    Json(json!({
+        "running": running,
+        "loopback_active": cap.loopback.is_some(),
+        "mic_active": cap.mic.is_some(),
+        "session_id": cap.active_session_id,
+        "target_app": cap.target_app,
+        "warnings": warnings,
+    }))
+    .into_response()
+}
+
+pub(crate) async fn api_live_stop(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    {
+        let mut cap = st.capture.lock();
+        if let Some(mut old) = cap.loopback.take() {
+            old.stop();
+        }
+        if let Some(mut old) = cap.mic.take() {
+            old.stop();
+        }
+        cap.target_app = None;
+        if let Some(sid) = cap.active_session_id.take() {
+            let _ = st.store.lock().end_session(sid, unix_now());
+        }
+    }
+    let saved_path = if !st.pipeline_cfg.lock().privacy_mode {
+        let lines = st.recent.lock().clone();
+        live_pro::save_live_session_bundle(&st.data_dir, &lines)
+    } else {
+        None
+    };
+    Json(json!({ "running": false, "transcript_saved": saved_path })).into_response()
+}
+
+pub(crate) async fn api_live_status(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let cap = st.capture.lock();
+    Json(json!({
+        "running": cap.loopback.is_some() || cap.mic.is_some(),
+        "loopback_active": cap.loopback.is_some(),
+        "mic_active": cap.mic.is_some(),
+        "session_id": cap.active_session_id,
+        "target_app": cap.target_app,
+    }))
+    .into_response()
+}
+
+pub(crate) async fn api_telemetry(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    check_host(&headers, st.allow_lan)?;
+    let rx = st.telemetry_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(tel) => serde_json::to_string(&tel)
+            .ok()
+            .map(|data| Ok(Event::default().data(data))),
+        Err(_) => None,
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(10))))
+}
+
+// ── Live Subtitles & SQLite Persistence ──
+
+pub(crate) async fn api_state(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let lines = st.recent.lock().clone();
+    Json(json!({ "lines": lines })).into_response()
+}
+
+pub(crate) async fn api_publish(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(line): Json<LiveSubtitleLine>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    st.record_and_broadcast(line);
+    StatusCode::ACCEPTED.into_response()
+}
+
+pub(crate) async fn api_events(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    check_host(&headers, st.allow_lan)?;
+    let rx = st.tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(line) => serde_json::to_string(&line)
+            .ok()
+            .map(|data| Ok(Event::default().data(data))),
+        Err(_) => None,
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+// ── SQLite FTS5 BM25 Sessions & Export ──
+
+#[derive(Deserialize)]
+pub(crate) struct SearchParams {
+    pub(crate) q: String,
+    pub(crate) limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ExportParams {
+    pub(crate) format: Option<String>,
+}
+
+pub(crate) async fn api_sessions(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let sessions = st.store.lock().list_sessions(50).unwrap_or_default();
+    Json(json!({ "sessions": sessions })).into_response()
+}
+
+pub(crate) async fn api_session_export(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    Query(p): Query<ExportParams>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let store = st.store.lock();
+    let entries = store.get_entries(id).unwrap_or_default();
+    let chapters = store.get_chapters(id).unwrap_or_default();
+    let fmt = p.format.unwrap_or_else(|| "md".into());
+    let content = if fmt.eq_ignore_ascii_case("srt") {
+        render_srt(&entries)
+    } else {
+        render_markdown(&format!("Session #{id}"), &entries, &chapters)
+    };
+    Json(json!({ "session_id": id, "format": fmt, "content": content })).into_response()
+}
+
+pub(crate) async fn api_search(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Query(p): Query<SearchParams>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let hits = st
+        .store
+        .lock()
+        .search_bm25(&p.q, p.limit.unwrap_or(25))
+        .unwrap_or_default();
+    Json(json!({ "hits": hits })).into_response()
+}
+
+pub(crate) async fn api_app_rules(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(json!({ "rules": st.app_rules.lock().clone() })).into_response()
+}
+
+// ── Windows DPAPI Credential Vault (OpenCode Multi-Provider) ──
+
+pub(crate) async fn api_vault_list(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let ids = st.vault.list_connected_ids().unwrap_or_default();
+    Json(json!({ "connected": ids })).into_response()
+}
+
+pub(crate) async fn api_vault_connect(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(cred): Json<ProviderCredential>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    match st.vault.set_provider(&cred) {
+        Ok(()) => Json(json!({ "ok": true, "provider_id": cred.provider_id })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": redact_secrets(&e.to_string()) })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn api_vault_delete(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let removed = st.vault.remove_provider(&id).unwrap_or(false);
+    Json(json!({ "ok": true, "removed": removed })).into_response()
+}
+
+// ── Live Multi-Provider Translator ──
+
+#[derive(Deserialize)]
+pub(crate) struct TranslateApiReq {
+    pub(crate) provider_id: String,
+    pub(crate) model: Option<String>,
+    pub(crate) base_url: Option<String>,
+    pub(crate) api_key: Option<String>,
+    pub(crate) text: String,
+    pub(crate) source_lang: Option<String>,
+    pub(crate) target_lang: String,
+    pub(crate) glossary: Option<String>,
+    pub(crate) publish: Option<bool>,
+}
+
+pub(crate) fn default_base_url(provider_id: &str) -> &'static str {
+    match provider_id {
+        "lmstudio" => "http://127.0.0.1:1234/v1",
+        "ollama" => "http://127.0.0.1:11434/v1",
+        "local-gguf" => "http://127.0.0.1:8080/v1",
+        "openai" => "https://api.openai.com/v1",
+        "anthropic" | "anthropic-compatible" => "https://api.anthropic.com/v1",
+        "google" => "https://generativelanguage.googleapis.com/v1beta/openai",
+        "deepseek" => "https://api.deepseek.com/v1",
+        "openrouter" => "https://openrouter.ai/api/v1",
+        "groq" => "https://api.groq.com/openai/v1",
+        "xai" => "https://api.x.ai/v1",
+        "mistral" => "https://api.mistral.ai/v1",
+        "alibaba" => "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        "moonshot" => "https://api.moonshot.ai/v1",
+        "cerebras" => "https://api.cerebras.ai/v1",
+        "fireworks" => "https://api.fireworks.ai/inference/v1",
+        "togetherai" => "https://api.together.xyz/v1",
+        "deepinfra" => "https://api.deepinfra.com/v1/openai",
+        _ => "http://127.0.0.1:1234/v1",
+    }
+}
+
+pub(crate) fn is_loopback_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("://127.0.0.1")
+        || lower.contains("://localhost")
+        || lower.contains("://[::1]")
+}
+
+pub(crate) fn strip_thinking_tags(text: &str) -> String {
+    let mut out = text.trim().to_string();
+    while let Some(start) = out.find("<think>") {
+        if let Some(end_rel) = out[start..].find("</think>") {
+            let end = start + end_rel + "</think>".len();
+            out.replace_range(start..end, "");
+        } else {
+            out.truncate(start);
+            break;
+        }
+    }
+    out.trim().to_string()
+}
+
+pub(crate) fn human_lang_name(code: &str) -> &str {
+    match code.trim().to_ascii_lowercase().as_str() {
+        "zh" | "zh-cn" | "zh-tw" | "chinese" => "Chinese",
+        "en" | "en-us" | "en-gb" | "english" => "English",
+        "fa" | "persian" | "farsi" => "Persian (Farsi)",
+        "ja" | "jp" | "japanese" => "Japanese",
+        "ko" | "korean" => "Korean",
+        "de" | "german" => "German",
+        "fr" | "french" => "French",
+        "es" | "spanish" => "Spanish",
+        "ar" | "arabic" => "Arabic",
+        "ru" | "russian" => "Russian",
+        "tr" | "turkish" => "Turkish",
+        "auto" | "" => "the detected source language",
+        _ => code.trim(),
+    }
+}
+
+pub(crate) async fn execute_translation(st: &DaemonState, req: &TranslateApiReq) -> Result<String, String> {
+    let stored = st.vault.get_provider(&req.provider_id).ok().flatten();
+    let api_key = req
+        .api_key
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| stored.as_ref().map(|c| c.api_key.clone()))
+        .unwrap_or_default();
+    let local_llm_url = if req.provider_id == "local-gguf" {
+        st.llm_mgr.lock().base_url()
+    } else {
+        None
+    };
+    let base_url = req
+        .base_url
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or(local_llm_url)
+        .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()))
+        .unwrap_or_else(|| default_base_url(&req.provider_id).to_string());
+    let model = req
+        .model
+        .clone()
+        .filter(|s| !s.is_empty())
+        .or_else(|| stored.as_ref().and_then(|c| c.default_model.clone()))
+        .unwrap_or_else(|| "deepseek-flash".into());
+
+    let src_name = human_lang_name(req.source_lang.as_deref().unwrap_or("auto"));
+    let tgt_name = human_lang_name(&req.target_lang);
+    let (preset, custom_p, glossary_pairs) = {
+        let c = st.pipeline_cfg.lock();
+        (
+            c.prompt_preset.clone(),
+            c.custom_prompt.clone(),
+            c.glossary_pairs.clone(),
+        )
+    };
+    let sys = live_pro::build_translation_system_prompt(
+        &preset,
+        src_name,
+        tgt_name,
+        req.glossary.as_deref(),
+        Some(&custom_p),
+        &glossary_pairs,
+    );
+
+    let base = base_url.trim_end_matches('/');
+    if matches!(req.provider_id.as_str(), "anthropic" | "anthropic-compatible") {
+        let resp = st
+            .http
+            .post(format!("{base}/messages"))
+            .header("x-api-key", &api_key)
+            .header("anthropic-version", "2023-06-01")
+            .json(&json!({
+                "model": model,
+                "max_tokens": 512,
+                "system": sys,
+                "messages": [{ "role": "user", "content": req.text }]
+            }))
+            .send()
+            .await
+            .map_err(|e| redact_secrets(&e.to_string()))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(format!("HTTP {status}: {}", redact_secrets(&body)));
+        }
+        let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+        return Ok(v["content"][0]["text"].as_str().unwrap_or("").trim().to_string());
+    }
+
+    let m_low = model.to_lowercase();
+    let is_gpt5 = m_low.starts_with("gpt-5") || m_low.starts_with("o1") || m_low.starts_with("o3") || m_low.starts_with("o4");
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": sys },
+            { "role": "user", "content": req.text }
+        ]
+    });
+    if is_gpt5 {
+        body["max_completion_tokens"] = json!(512);
+        if m_low.contains("mini") || m_low.contains("nano") {
+            body["reasoning_effort"] = json!("minimal");
+        } else if !m_low.starts_with('o') {
+            body["reasoning_effort"] = json!("none");
+        }
+    } else {
+        body["max_tokens"] = json!(512);
+        body["temperature"] = json!(0.25);
+    }
+
+    let client = if is_loopback_url(base) {
+        &st.local_http
+    } else {
+        &st.http
+    };
+    let mut builder = client.post(format!("{base}/chat/completions")).json(&body);
+    if !api_key.is_empty() {
+        builder = builder.bearer_auth(&api_key);
+    } else if matches!(req.provider_id.as_str(), "lmstudio" | "ollama" | "local-gguf") {
+        builder = builder.bearer_auth("lm-studio");
+    }
+    let resp = match builder.send().await {
+        Ok(r) => r,
+        Err(_first_err) if req.provider_id == "lmstudio" => {
+            // Headless auto-recovery: start LM Studio server & load model automatically
+            ensure_lmstudio_ready_and_loaded(st, base, &model).await?;
+            let mut retry = client.post(format!("{base}/chat/completions")).json(&body);
+            if !api_key.is_empty() {
+                retry = retry.bearer_auth(&api_key);
+            } else {
+                retry = retry.bearer_auth("lm-studio");
+            }
+            retry
+                .send()
+                .await
+                .map_err(|e| redact_secrets(&e.to_string()))?
+        }
+        Err(e) => return Err(redact_secrets(&e.to_string())),
+    };
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("HTTP {status}: {}", redact_secrets(&body)));
+    }
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let raw = v["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("");
+    Ok(strip_thinking_tags(raw))
+}
+
+pub(crate) async fn api_translate(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<TranslateApiReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    match execute_translation(&st, &req).await {
+        Ok(translated) => {
+            if req.publish.unwrap_or(false) {
+                let line = LiveSubtitleLine {
+                    id: (unix_now() * 1000.0) as u64,
+                    speaker: "them".into(),
+                    original: req.text.clone(),
+                    translation: translated.clone(),
+                    lang: req.source_lang.clone().unwrap_or_else(|| "auto".into()),
+                    partial: false,
+                };
+                let _ = st.tx.send(line);
+            }
+            Json(json!({ "ok": true, "translation": translated })).into_response()
+        }
+        Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": err }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct AnkiReq {
+    pub(crate) url: Option<String>,
+    pub(crate) deck: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) original: Option<String>,
+    pub(crate) translation: Option<String>,
+}
+
+pub(crate) async fn api_anki_test(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<AnkiReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let url = req.url.unwrap_or_else(|| "http://127.0.0.1:8765".into());
+    match st
+        .http
+        .post(&url)
+        .json(&json!({ "action": "version", "version": 6 }))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => {
+            let v: Value = r.json().await.unwrap_or_default();
+            Json(json!({ "ok": true, "version": v["result"] })).into_response()
+        }
+        Ok(r) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": format!("HTTP {}", r.status()) })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn api_anki_add(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<AnkiReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let url = req.url.unwrap_or_else(|| "http://127.0.0.1:8765".into());
+    let deck = req.deck.unwrap_or_else(|| "Default".into());
+    let model = req.model.unwrap_or_else(|| "Basic".into());
+    let front = req.original.unwrap_or_default();
+    let back = req.translation.unwrap_or_default();
+    let payload = json!({
+        "action": "addNote",
+        "version": 6,
+        "params": {
+            "note": {
+                "deckName": deck,
+                "modelName": model,
+                "fields": { "Front": front, "Back": back },
+                "tags": ["seavoice"]
+            }
+        }
+    });
+    match st.http.post(&url).json(&payload).send().await {
+        Ok(r) => {
+            let v: Value = r.json().await.unwrap_or_default();
+            if v["error"].is_null() {
+                Json(json!({ "ok": true, "note_id": v["result"] })).into_response()
+            } else {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": v["error"] })),
+                )
+                    .into_response()
+            }
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ── Pipeline Config & Local Model Downloads (SSE) ──
+
+pub(crate) async fn api_pipeline_get(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    Json(st.pipeline_cfg.lock().clone()).into_response()
+}
+
+pub(crate) async fn api_pipeline_set(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(mut cfg): Json<PipelineConfig>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    cfg.glossary_pairs = crate::pipeline::sanitize_glossary_pairs(&cfg.glossary_pairs);
+    *st.pipeline_cfg.lock() = cfg.clone();
+    save_persisted_settings(&st);
+    Json(json!({ "ok": true, "config": cfg })).into_response()
+}
+
+pub(crate) async fn api_models_catalog(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let manifest = st.models.load_manifest().unwrap_or_default();
+    let entries: Vec<Value> = builtin_downloadable_catalog()
+        .into_iter()
+        .map(|entry| {
+            let installed = manifest.models.contains_key(&entry.id);
+            json!({
+                "id": entry.id,
+                "name": entry.name,
+                "category": entry.category,
+                "runtime": entry.runtime,
+                "quant": entry.quant,
+                "size_bytes": entry.size_bytes,
+                "installed": installed,
+            })
+        })
+        .collect();
+    Json(json!({ "models": entries })).into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ModelDownloadReq {
+    pub(crate) model_id: String,
+    pub(crate) custom_sources: Option<Vec<String>>,
+}
+
+pub(crate) async fn api_models_download(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<ModelDownloadReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let Some(spec) = builtin_downloadable_catalog()
+        .into_iter()
+        .find(|m| m.id == req.model_id)
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": format!("Unknown model id: {}", req.model_id) })),
+        )
+            .into_response();
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.download_cancels
+        .lock()
+        .insert(spec.id.clone(), cancel.clone());
+    let sources = req.custom_sources.unwrap_or(spec.sources);
+    let st_bg = st.clone();
+
+    tokio::spawn(async move {
+        let res = st_bg
+            .models
+            .download_verified(
+                &spec.id,
+                &sources,
+                &spec.filename,
+                spec.sha256.as_deref(),
+                Some(spec.size_bytes),
+                Some(&st_bg.download_tx),
+                Some(&cancel),
+            )
+            .await;
+        if let Ok((path, digest, size)) = res {
+            let _ = st_bg.models.record_installed(InstalledModelRecord {
+                id: spec.id.clone(),
+                category: spec.category,
+                runtime: spec.runtime,
+                quant: spec.quant,
+                file_path: path.to_string_lossy().into_owned(),
+                sha256: digest,
+                size_bytes: size,
+            });
+        }
+        st_bg.download_cancels.lock().remove(&spec.id);
+    });
+
+    Json(json!({ "ok": true, "started": req.model_id })).into_response()
+}
+
+pub(crate) async fn api_models_cancel(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let found = if let Some(flag) = st.download_cancels.lock().get(&id) {
+        flag.store(true, Ordering::SeqCst);
+        true
+    } else {
+        false
+    };
+    Json(json!({ "ok": true, "cancelled": found })).into_response()
+}
+
+pub(crate) async fn api_models_progress(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    check_host(&headers, st.allow_lan)?;
+    let rx = st.download_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(p) => serde_json::to_string(&p)
+            .ok()
+            .map(|data| Ok(Event::default().data(data))),
+        Err(_) => None,
+    });
+    Ok(Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15))))
+}
+
+pub(crate) async fn api_models_installed(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let manifest = st.models.load_manifest().unwrap_or_default();
+    Json(manifest).into_response()
+}
+
+// ── Local & Cloud GPU Worker Supervisor + Global Hotkey Dictation ──
+
+pub(crate) async fn api_worker_status(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let eng_status = st.transcribe.status();
+    let cfg = st.worker_cfg.lock().clone();
+    let hw = st
+        .hardware_cache
+        .lock()
+        .as_ref()
+        .map(|(_, h)| h.clone())
+        .unwrap_or_else(probe_local_hardware);
+    let loaded_models: Vec<String> = eng_status
+        .model_id
+        .clone()
+        .into_iter()
+        .collect();
+    let health = json!({
+        "ok": true,
+        "engine": "transcribe.cpp (pure Rust)",
+        "gpu_name": if eng_status.is_gpu { eng_status.device_name.clone() } else { format!("{} · {}", eng_status.device_name, hw.gpu_name) },
+        "vram_total_mb": hw.vram_total_mb,
+        "vram_free_mb": hw.vram_free_mb,
+        "vram_used_mb": hw.vram_total_mb.saturating_sub(hw.vram_free_mb),
+        "backend": eng_status.backend,
+        "is_gpu": eng_status.is_gpu,
+        "vad_loaded": eng_status.vad_loaded,
+        "asr_backends": ["transcribe-cpp", "silero-vad-v6.2"],
+        "loaded_models": loaded_models,
+        "last_error": eng_status.last_error,
+        "load_ms": eng_status.load_ms,
+    });
+    Json(json!({
+        "ok": true,
+        "local_running": true,
+        "engine": "transcribe.cpp (pure Rust)",
+        "local_pid": std::process::id(),
+        "local_port": Value::Null,
+        "backend": eng_status.backend,
+        "vad_loaded": eng_status.vad_loaded,
+        "endpoint_url": "in-process://transcribe.cpp",
+        "budget_cap_usd": cfg.budget_cap_usd,
+        "idle_shutdown_min": cfg.idle_shutdown_min,
+        "reachable": true,
+        "health": health,
+    }))
+    .into_response()
+}

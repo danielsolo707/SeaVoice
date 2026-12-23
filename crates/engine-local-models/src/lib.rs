@@ -7,14 +7,14 @@
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex as StdMutex, OnceLock,
 };
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
@@ -36,6 +36,27 @@ pub enum ModelError {
     AllMirrorsFailed(String),
     #[error("server error: {0}")]
     Server(String),
+}
+
+
+/// Max time to wait for the next chunk before treating the stream as hung.
+pub const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// True when accepting `chunk_len` more bytes would exceed the byte cap.
+pub fn chunk_exceeds_cap(done: u64, chunk_len: u64, cap: u64) -> bool {
+    done > cap || chunk_len > cap - done
+}
+
+/// Process-wide per-destination download locks: concurrent downloads of the
+/// same model serialize instead of racing on one `.part` file.
+pub fn download_lock_for(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +264,7 @@ impl LocalModelStore {
         sources: &[String],
         dest_rel: &str,
         expected_sha256: Option<&str>,
+        expected_size: Option<u64>,
         progress_tx: Option<&broadcast::Sender<DownloadProgress>>,
         cancel: Option<&Arc<AtomicBool>>,
     ) -> Result<(PathBuf, String, u64), ModelError> {
@@ -265,6 +287,7 @@ impl LocalModelStore {
         };
 
         let dest = self.root.join(dest_rel);
+        let _download_guard = download_lock_for(&dest.to_string_lossy()).lock_owned().await;
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -280,6 +303,7 @@ impl LocalModelStore {
         let part = dest.with_extension("part");
         let client = reqwest::Client::builder()
             .user_agent("SeaVoice/0.1")
+            .connect_timeout(std::time::Duration::from_secs(15))
             .build()?;
 
         let mut last_err = String::from("no sources provided");
@@ -315,6 +339,13 @@ impl LocalModelStore {
             let resumed = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && existing > 0;
             let content_len = resp.content_length().unwrap_or(0);
             let total_bytes = if resumed { existing + content_len } else { content_len };
+            // Byte cap enforced while streaming: pinned size when known,
+            // otherwise the server's own declared length.
+            let byte_cap = expected_size.filter(|n| *n > 0).or(if total_bytes > 0 {
+                Some(total_bytes)
+            } else {
+                None
+            });
             let mut done_bytes = if resumed { existing } else { 0 };
 
             let mut out = if resumed {
@@ -327,13 +358,41 @@ impl LocalModelStore {
             emit("downloading", done_bytes, total_bytes, &format!("Downloading from {url}"));
 
             let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
+            let mut stream_err: Option<String> = None;
+            let mut oversize = false;
+            loop {
+                let chunk = match tokio::time::timeout(READ_TIMEOUT, stream.next()).await {
+                    Ok(Some(c)) => c,
+                    Ok(None) => break,
+                    Err(_) => {
+                        stream_err = Some(format!(
+                            "Stream stalled: no data for {}s from {url}",
+                            READ_TIMEOUT.as_secs()
+                        ));
+                        break;
+                    }
+                };
                 if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
                     drop(out);
                     emit("cancelled", done_bytes, total_bytes, "Download cancelled by user");
                     return Err(ModelError::Cancelled);
                 }
-                let bytes = chunk?;
+                let bytes = match chunk {
+                    Ok(b) => b,
+                    Err(e) => {
+                        stream_err = Some(e.to_string());
+                        break;
+                    }
+                };
+                if let Some(cap) = byte_cap {
+                    if chunk_exceeds_cap(done_bytes, bytes.len() as u64, cap) {
+                        stream_err = Some(format!(
+                            "Oversize stream from {url}: exceeds cap of {cap} bytes"
+                        ));
+                        oversize = true;
+                        break;
+                    }
+                }
                 out.write_all(&bytes).await?;
                 done_bytes += bytes.len() as u64;
                 if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
@@ -343,6 +402,14 @@ impl LocalModelStore {
             }
             out.flush().await?;
             drop(out);
+            if oversize {
+                // Poisoned partial must not keep growing via resume.
+                let _ = tokio::fs::remove_file(&part).await;
+            }
+            if let Some(e) = stream_err {
+                last_err = e;
+                continue;
+            }
 
             emit("verifying", done_bytes, total_bytes.max(done_bytes), "Verifying SHA-256...");
             let actual = sha256_file(&part)?;
@@ -513,5 +580,26 @@ mod tests {
         let loaded = store.load_manifest().unwrap();
         assert!(loaded.models.contains_key("hy-mt3-1.8b"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cap_and_per_model_lock() {
+        assert!(!chunk_exceeds_cap(0, 100, 100));
+        assert!(chunk_exceeds_cap(100, 1, 100));
+        assert!(chunk_exceeds_cap(u64::MAX - 1, 10, u64::MAX));
+        let a1 = download_lock_for("models/a.gguf");
+        let a2 = download_lock_for("models/a.gguf");
+        let b = download_lock_for("models/b.gguf");
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b));
+    }
+
+    #[tokio::test]
+    async fn per_model_lock_serializes() {
+        let lock = download_lock_for("models/serialize.gguf");
+        let guard = lock.clone().lock_owned().await;
+        assert!(lock.clone().try_lock_owned().is_err());
+        drop(guard);
+        assert!(lock.try_lock_owned().is_ok());
     }
 }

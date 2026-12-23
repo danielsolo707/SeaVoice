@@ -29,6 +29,15 @@ import {
 import { LocalProvidersPanel } from "./LocalProvidersPanel.js"
 import { SpeechModelPickerModal } from "./SpeechModelPickerModal.js"
 
+/** Only render daemon-generated QR SVG; reject anything with scripts,
+ * event handlers, or external references (defense in depth with CSP). */
+export function safeQrSvg(svg: string): string {
+  const t = svg.trim()
+  if (!t.startsWith("<svg") || !t.endsWith("</svg>")) return ""
+  if (/<script|<foreignObject|\son\w+\s*=|href\s*=|url\(/i.test(t)) return ""
+  return t
+}
+
 export type SettingsTab = "appearance" | "local" | "overlay" | "pipeline" | "system"
 
 interface Props {
@@ -93,6 +102,7 @@ export function SettingsModal(props: Props) {
     fallback_model: "google/gemini-2.5-flash",
     target_language: "fa",
     vocabulary: "SeaVoice, Sea Glass, LM Studio, Qwen3-ASR, Parakeet, Whisper",
+    glossary_pairs: [],
     worker_url: "http://127.0.0.1:8890",
     dictate_paste_on_you: false,
     prompt_preset: "anime",
@@ -1114,6 +1124,100 @@ export function SettingsModal(props: Props) {
                       onInput={(e) => setPipeCfg({ ...pipeCfg(), vocabulary: e.currentTarget.value })}
                     />
                   </div>
+
+                  <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "8px" }}>
+                    <div class="sv-row sv-space">
+                      <div>
+                        <strong>{props.t("glossary_title")}</strong>
+                        <p class="sv-muted">{props.t("glossary_desc")}</p>
+                      </div>
+                      <div class="sv-row" style={{ gap: "6px" }}>
+                        <button
+                          type="button"
+                          class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={() =>
+                            setPipeCfg({
+                              ...pipeCfg(),
+                              glossary_pairs: [...(pipeCfg().glossary_pairs ?? []), { source: "", target: "" }],
+                            })
+                          }
+                        >
+                          {props.t("glossary_add")}
+                        </button>
+                        <button
+                          type="button"
+                          class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={() =>
+                            void updatePipe({
+                              glossary_pairs: (pipeCfg().glossary_pairs ?? [])
+                                .map((pair) => ({
+                                  source: pair.source.replace(/\s+/g, " ").trim().slice(0, 120),
+                                  target: pair.target.replace(/\s+/g, " ").trim().slice(0, 120),
+                                }))
+                                .filter((pair) => pair.source && pair.target)
+                                .slice(0, 100),
+                            })
+                          }
+                        >
+                          {props.t("glossary_save")}
+                        </button>
+                      </div>
+                    </div>
+                    <Show
+                      when={(pipeCfg().glossary_pairs ?? []).length > 0}
+                      fallback={<p class="sv-muted">{props.t("glossary_empty")}</p>}
+                    >
+                      <For each={pipeCfg().glossary_pairs ?? []}>
+                        {(pair, index) => (
+                          <div class="sv-row" style={{ gap: "6px", "align-items": "center" }}>
+                            <input
+                              class="sv-input sv-input--compact"
+                              style={{ flex: "1", "min-width": "0" }}
+                              aria-label={props.t("glossary_source")}
+                              placeholder={props.t("glossary_source_ph")}
+                              value={pair.source}
+                              maxLength={120}
+                              onInput={(e) => {
+                                const pairs = [...(pipeCfg().glossary_pairs ?? [])]
+                                pairs[index()] = { ...pairs[index()], source: e.currentTarget.value }
+                                setPipeCfg({ ...pipeCfg(), glossary_pairs: pairs })
+                              }}
+                            />
+                            <span aria-hidden="true">→</span>
+                            <input
+                              class="sv-input sv-input--compact"
+                              style={{ flex: "1", "min-width": "0" }}
+                              aria-label={props.t("glossary_target")}
+                              placeholder={props.t("glossary_target_ph")}
+                              value={pair.target}
+                              maxLength={120}
+                              onInput={(e) => {
+                                const pairs = [...(pipeCfg().glossary_pairs ?? [])]
+                                pairs[index()] = { ...pairs[index()], target: e.currentTarget.value }
+                                setPipeCfg({ ...pipeCfg(), glossary_pairs: pairs })
+                              }}
+                            />
+                            <button
+                              type="button"
+                              class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                              aria-label={props.t("glossary_remove")}
+                              title={props.t("glossary_remove")}
+                              onClick={() =>
+                                setPipeCfg({
+                                  ...pipeCfg(),
+                                  glossary_pairs: (pipeCfg().glossary_pairs ?? []).filter(
+                                    (_, i) => i !== index(),
+                                  ),
+                                })
+                              }
+                            >
+                              ×
+                            </button>
+                          </div>
+                        )}
+                      </For>
+                    </Show>
+                  </div>
                 </div>
               </div>
 
@@ -1247,7 +1351,7 @@ export function SettingsModal(props: Props) {
                   </button>
                 </div>
                 <Show when={qrSvg()}>
-                  <div class="sv-row" style={{ "justify-content": "center", padding: "6px 0" }} innerHTML={qrSvg()} />
+                  <div class="sv-row" style={{ "justify-content": "center", padding: "6px 0" }} innerHTML={safeQrSvg(qrSvg())} />
                 </Show>
               </div>
 

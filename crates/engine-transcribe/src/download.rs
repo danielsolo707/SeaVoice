@@ -13,7 +13,9 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
@@ -36,6 +38,28 @@ pub struct DownloadEvent {
     pub bytes_total: u64,
     pub percent: f32,
     pub message: String,
+}
+
+
+/// Max time to wait for the next chunk before treating the stream as hung.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// True when accepting `chunk_len` more bytes would exceed the pinned size.
+pub fn chunk_exceeds_cap(done: u64, chunk_len: u64, cap: u64) -> bool {
+    done > cap || chunk_len > cap - done
+}
+
+/// Process-wide per-artifact download locks: two concurrent downloads of the
+/// same model serialize instead of racing on one `.partial` file. The second
+/// caller waits, then sees the verified install and returns immediately.
+fn download_lock_for(key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| StdMutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
 }
 
 fn mirror_endpoints() -> Vec<String> {
@@ -85,6 +109,7 @@ pub async fn download_artifact_resumable(
 
     let dest = dir.join(artifact.local_name());
     let partial = dir.join(format!("{}.partial", artifact.local_name()));
+    let _download_guard = download_lock_for(&partial.to_string_lossy()).lock_owned().await;
 
     if dest.is_file() && receipt_matches(&dest, artifact.bytes, artifact.sha256) {
         emit(
@@ -202,7 +227,20 @@ pub async fn download_artifact_resumable(
 
         let mut stream = resp.bytes_stream();
         let mut failed = false;
-        while let Some(chunk_res) = stream.next().await {
+        let mut oversize = false;
+        loop {
+            let chunk_res = match tokio::time::timeout(READ_TIMEOUT, stream.next()).await {
+                Ok(Some(c)) => c,
+                Ok(None) => break,
+                Err(_) => {
+                    last_err = format!(
+                        "Stream stalled: no data for {}s from {endpoint}",
+                        READ_TIMEOUT.as_secs()
+                    );
+                    failed = true;
+                    break;
+                }
+            };
             if cancel.load(Ordering::Relaxed) {
                 let _ = out.flush().await;
                 emit(
@@ -216,6 +254,17 @@ pub async fn download_artifact_resumable(
             }
             match chunk_res {
                 Ok(chunk) => {
+                    if chunk_exceeds_cap(done, chunk.len() as u64, artifact.bytes) {
+                        // Server sent more than the pinned size: abort and drop
+                        // the poisoned partial so resume cannot keep growing it.
+                        last_err = format!(
+                            "Oversize stream from {endpoint}: exceeds pinned {} bytes",
+                            artifact.bytes
+                        );
+                        failed = true;
+                        oversize = true;
+                        break;
+                    }
                     if let Err(e) = out.write_all(&chunk).await {
                         last_err = format!("Disk write error: {e}");
                         failed = true;
@@ -246,6 +295,9 @@ pub async fn download_artifact_resumable(
         }
         let _ = out.flush().await;
         drop(out);
+        if oversize {
+            let _ = fs::remove_file(&partial);
+        }
 
         if failed {
             continue;
@@ -333,4 +385,36 @@ pub async fn download_silero_vad(
         on_progress,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_rejects_only_beyond_pinned_size() {
+        assert!(!chunk_exceeds_cap(0, 100, 100));
+        assert!(!chunk_exceeds_cap(99, 1, 100));
+        assert!(chunk_exceeds_cap(100, 1, 100));
+        assert!(chunk_exceeds_cap(90, 11, 100));
+        assert!(chunk_exceeds_cap(u64::MAX - 1, 10, u64::MAX));
+    }
+
+    #[test]
+    fn same_model_shares_one_lock_different_models_do_not() {
+        let a1 = download_lock_for("model-a.gguf.partial");
+        let a2 = download_lock_for("model-a.gguf.partial");
+        let b = download_lock_for("model-b.gguf.partial");
+        assert!(Arc::ptr_eq(&a1, &a2));
+        assert!(!Arc::ptr_eq(&a1, &b));
+    }
+
+    #[tokio::test]
+    async fn per_model_lock_serializes_concurrent_downloads() {
+        let lock = download_lock_for("serialize-test.gguf.partial");
+        let guard = lock.clone().lock_owned().await;
+        assert!(lock.clone().try_lock_owned().is_err());
+        drop(guard);
+        assert!(lock.try_lock_owned().is_ok());
+    }
 }
