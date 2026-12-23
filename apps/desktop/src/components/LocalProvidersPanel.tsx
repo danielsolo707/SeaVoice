@@ -398,7 +398,7 @@ export function LocalProvidersPanel(props: Props) {
 
       {/* 1. UNIFIED LOCAL ENGINE STATUS & MEMORY CARD */}
       <div class="sv-hex-section">
-        <span class="sv-hex-label">Status & Hardware</span>
+        <span class="sv-hex-label">{props.t("loc_sec_status")}</span>
         <div class="sv-group-card">
           <div class="sv-list-row">
             <div class="sv-list-row__main">
@@ -416,19 +416,19 @@ export function LocalProvidersPanel(props: Props) {
                 />
                 <strong>
                   {bootstrapping()
-                    ? "Starting Local GPU & LM Studio..."
+                    ? props.t("loc_starting")
                     : gpuReady() && lmReady()
-                      ? "Local AI Ready"
+                      ? props.t("loc_ready")
                       : gpuReady() || lmReady()
-                        ? "Partially Connected"
-                        : "Local AI Idle"}
+                        ? props.t("loc_partial")
+                        : props.t("loc_idle")}
                 </strong>
               </div>
               <span class="sv-muted">
                 Native Rust · transcribe.cpp
                 {workerStat()?.health?.backend ? ` (${workerStat()?.health?.backend.toUpperCase()})` : ""}
                 {vadLoaded() ? " · Silero VAD v6.2" : ""}
-                {lmReady() ? " · LM Studio Online" : " · LM Studio Standby"}
+                {lmReady() ? ` · ${props.t("loc_lm_online")}` : ` · ${props.t("loc_lm_standby")}`}
               </span>
             </div>
             <div class="sv-list-row__action">
@@ -438,7 +438,7 @@ export function LocalProvidersPanel(props: Props) {
                 class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
                 onClick={() => void refresh(true)}
               >
-                {scanning() ? "Refreshing..." : props.t("local_rescan")}
+                {scanning() ? props.t("loc_refreshing") : props.t("local_rescan")}
               </button>
               <button
                 type="button"
@@ -446,7 +446,7 @@ export function LocalProvidersPanel(props: Props) {
                 class={`${glassClass(gpuReady() && lmReady() ? "green" : "mint", { button: true, ripple: true })} g-btn g-btn--sm`}
                 onClick={() => void runSmartBootstrap(false)}
               >
-                {bootstrapping() ? "Starting..." : gpuReady() && lmReady() ? "Ready ✓" : "Auto-Connect"}
+                {bootstrapping() ? props.t("loc_starting_btn") : gpuReady() && lmReady() ? props.t("loc_ready_btn") : props.t("loc_auto_connect")}
               </button>
             </div>
           </div>
@@ -455,7 +455,7 @@ export function LocalProvidersPanel(props: Props) {
             <div class="sv-list-row" style={{ "padding-top": "9px", "padding-bottom": "11px" }}>
               <div class="sv-list-row__main" style={{ gap: "6px" }}>
                 <div class="sv-row sv-space">
-                  <span class="sv-muted sv-mono" style={{ "font-size": "11.5px" }}>
+                  <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11.5px" }}>
                     VRAM {vramUsedGb().toFixed(1)} / {vramTotalGb().toFixed(1)} GB ({vramPct()}%)
                     <Show when={memSnap()}>
                       {(m) => <> · RAM {Math.round(m().combined_rss_mb)} MB</>}
@@ -467,7 +467,7 @@ export function LocalProvidersPanel(props: Props) {
                     class="sv-link-btn"
                     onClick={() => void restartGpuWorker()}
                   >
-                    {busyKey() === "worker-restart" ? "Reloading..." : "Reload Engine"}
+                    {busyKey() === "worker-restart" ? props.t("loc_reloading") : props.t("loc_reload_engine")}
                   </button>
                 </div>
                 <Show when={vramTotalGb() > 0}>
@@ -487,11 +487,11 @@ export function LocalProvidersPanel(props: Props) {
               >
                 <div class="sv-list-row__main" style={{ gap: "5px", flex: "1 1 auto" }}>
                   <div class="sv-row" style={{ gap: "7px" }}>
-                    <span class="sv-mini-tag is-amber">GPU Prerequisite Missing</span>
+                    <span class="sv-mini-tag is-amber">{props.t("loc_gpu_missing")}</span>
                     <strong style={{ "font-size": "13px" }}>
                       {prereqs()?.vulkan_sdk_installed
-                        ? "Rebuild Needed for Vulkan GPU"
-                        : "Vulkan SDK Not Installed"}
+                        ? props.t("loc_vulkan_rebuild")
+                        : props.t("loc_vulkan_missing")}
                     </strong>
                   </div>
                   <span class="sv-muted" style={{ "font-size": "12px" }}>
@@ -540,7 +540,7 @@ export function LocalProvidersPanel(props: Props) {
                               }
                             }}
                           >
-                            Run Installer
+                            {props.t("loc_run_installer")}
                           </button>
                         </Show>
                         <Show when={!prereqs()?.vulkan_sdk_installed}>
@@ -556,10 +556,10 @@ export function LocalProvidersPanel(props: Props) {
                             }}
                           >
                             {prereqs()?.installer_downloaded
-                              ? "Re-download SDK"
+                              ? props.t("loc_redownload_sdk")
                               : prereqs()?.partial_bytes
-                                ? "Resume Vulkan SDK"
-                                : "Download Vulkan SDK"}
+                                ? props.t("loc_resume_sdk")
+                                : props.t("loc_download_sdk")}
                           </button>
                         </Show>
                         <Show when={prereqs()?.winget_available && !prereqs()?.vulkan_sdk_installed}>
@@ -579,7 +579,7 @@ export function LocalProvidersPanel(props: Props) {
                           class="sv-link-btn"
                           onClick={() => void daemon.installVulkan("open_url")}
                         >
-                          Official Page
+                          {props.t("loc_official_page")}
                         </button>
                       </>
                     }
@@ -594,7 +594,7 @@ export function LocalProvidersPanel(props: Props) {
                         void refresh(false)
                       }}
                     >
-                      Cancel
+                      {props.t("hub_cancel")}
                     </button>
                   </Show>
                 </div>
@@ -608,9 +608,9 @@ export function LocalProvidersPanel(props: Props) {
       {/* 2. UNIFIED HEX-STYLE SPEECH MODEL ROW (SINGLE CLEAN ENTRY POINT TO COMPARISON & INTEGRITY PICKER) */}
       <div class="sv-hex-section">
         <div class="sv-hex-section__head">
-          <span class="sv-hex-label">Speech Recognition (Audio → Text)</span>
+          <span class="sv-hex-label">{props.t("loc_sec_asr")}</span>
           <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
-            {verifiedCount()} verified on disk
+            {verifiedCount()} {props.t("loc_verified_on_disk")}
           </span>
         </div>
 
@@ -618,19 +618,19 @@ export function LocalProvidersPanel(props: Props) {
           <div class="sv-list-row sv-list-row--interactive" onClick={() => openPicker("compare")}>
             <div class="sv-list-row__main">
               <div class="sv-row" style={{ gap: "8px" }}>
-                <strong>Speech model</strong>
+                <strong>{props.t("pipe_speech_model")}</strong>
                 <Show when={activeAsrLoaded()}>
-                  <span class="sv-mini-tag is-green">● In VRAM</span>
+                  <span class="sv-mini-tag is-green">● {props.t("loc_in_vram")}</span>
                 </Show>
                 <Show when={!activeAsrLoaded() && activeAsrMeta()?.status === "verified"}>
-                  <span class="sv-mini-tag is-green">✓ Verified</span>
+                  <span class="sv-mini-tag is-green">✓ {props.t("loc_verified")}</span>
                 </Show>
                 <Show when={activeAsrMeta()?.status === "incomplete"}>
-                  <span class="sv-mini-tag is-coral">⚠ Incomplete</span>
+                  <span class="sv-mini-tag is-coral">⚠ {props.t("loc_incomplete")}</span>
                 </Show>
               </div>
               <span class="sv-muted">
-                {activeAsrMeta()?.description || "Choose, compare by language, verify integrity, or download speech models"}
+                {activeAsrMeta()?.description || props.t("loc_asr_fallback_desc")}
               </span>
             </div>
 
@@ -648,7 +648,7 @@ export function LocalProvidersPanel(props: Props) {
                       class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
                       onClick={() => void loadAsrModel(activeAsrId())}
                     >
-                      {busyKey() === `asr-load:${activeAsrId()}` ? "Loading..." : "Load"}
+                      {busyKey() === `asr-load:${activeAsrId()}` ? props.t("loc_loading") : props.t("loc_load")}
                     </button>
                   </Show>
                 }
@@ -659,7 +659,7 @@ export function LocalProvidersPanel(props: Props) {
                   class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
                   onClick={() => void unloadAsrModel(activeAsrId())}
                 >
-                  {busyKey() === `asr-unload:${activeAsrId()}` ? "..." : "Unload"}
+                  {busyKey() === `asr-unload:${activeAsrId()}` ? "..." : props.t("loc_unload")}
                 </button>
               </Show>
 
@@ -668,7 +668,7 @@ export function LocalProvidersPanel(props: Props) {
                 class="sv-row-picker-trigger"
                 onClick={() => openPicker("compare")}
               >
-                <span>{activeAsrMeta()?.name || activeAsrId()}</span>
+                <span dir="ltr">{activeAsrMeta()?.name || activeAsrId()}</span>
                 <span class="sv-chevron">›</span>
               </button>
             </div>
@@ -679,7 +679,7 @@ export function LocalProvidersPanel(props: Props) {
             <div class="sv-list-row sv-list-row--warn">
               <div class="sv-list-row__main">
                 <span class="sv-diag-warn-text">
-                  ⚠ {incompleteModels().length} incomplete model download detected (
+                  ⚠ {incompleteModels().length} {props.t("loc_incomplete_detected")} (
                   {incompleteModels()
                     .map((m) => `${m.name} · ${formatBytes(m.size_bytes_on_disk)}`)
                     .join(", ")}
@@ -691,7 +691,7 @@ export function LocalProvidersPanel(props: Props) {
                 class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
                 onClick={() => openPicker("all")}
               >
-                Inspect & Repair ›
+                {props.t("loc_inspect_repair")}
               </button>
             </div>
           </Show>
@@ -701,12 +701,12 @@ export function LocalProvidersPanel(props: Props) {
       {/* 3. TRANSLATION MODELS FOUND ON THIS COMPUTER (LM STUDIO) */}
       <div class="sv-hex-section">
         <div class="sv-hex-section__head">
-          <span class="sv-hex-label">Translation Model · Local (LM Studio)</span>
+          <span class="sv-hex-label">{props.t("loc_sec_lmstudio")}</span>
           <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
             {lmReady()
-              ? `Online · ${lmProvider()?.latency_ms ?? 1}ms · Idle TTL 15m`
+              ? `${props.t("status_online")} · ${lmProvider()?.latency_ms ?? 1}ms`
               : lmProvider()?.cli_available
-                ? "Headless lms ready"
+                ? props.t("loc_lms_ready")
                 : "Port 1234"}
           </span>
         </div>
@@ -717,9 +717,9 @@ export function LocalProvidersPanel(props: Props) {
             fallback={
               <div class="sv-list-row">
                 <div class="sv-list-row__main">
-                  <strong>No LM Studio models found</strong>
+                  <strong>{props.t("loc_no_lm_models")}</strong>
                   <span class="sv-muted">
-                    Download a GGUF model (such as Qwen2.5 7B Instruct) in LM Studio, then click Rescan.
+                    {props.t("loc_no_lm_models_desc")}
                   </span>
                 </div>
               </div>
@@ -743,10 +743,10 @@ export function LocalProvidersPanel(props: Props) {
                       <div class="sv-row" style={{ gap: "7px" }}>
                         <strong>{m.display_name || m.id}</strong>
                         <Show when={isLoaded()}>
-                          <span class="sv-mini-tag is-green">● In VRAM</span>
+                          <span class="sv-mini-tag is-green">● {props.t("loc_in_vram")}</span>
                         </Show>
                       </div>
-                      <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
+                      <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11px" }}>
                         {m.id}
                         {metaParts.length > 0 ? ` · ${metaParts.join(" · ")}` : ""}
                       </span>
@@ -759,7 +759,7 @@ export function LocalProvidersPanel(props: Props) {
                           class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
                           onClick={() => void testTranslation(prov(), m.id)}
                         >
-                          {isTesting() ? "Testing..." : props.t("local_test")}
+                          {isTesting() ? props.t("loc_testing") : props.t("local_test")}
                         </button>
                       </Show>
                       <Show
@@ -771,13 +771,13 @@ export function LocalProvidersPanel(props: Props) {
                             class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
                             onClick={() => void loadLocalLlm(prov(), m)}
                           >
-                            {isLoading() ? "Loading..." : isLoaded() ? "Use" : "Load & Use"}
+                            {isLoading() ? props.t("loc_loading") : isLoaded() ? props.t("loc_use") : props.t("loc_load_use")}
                           </button>
                         }
                       >
                         <span class="sv-in-use">
                           <span class="sv-status-dot is-live" />
-                          In use
+                          {props.t("loc_in_use")}
                         </span>
                       </Show>
                       <Show when={isLoaded()}>
@@ -787,7 +787,7 @@ export function LocalProvidersPanel(props: Props) {
                           class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
                           onClick={() => void unloadLocalLlm(prov(), m.id)}
                         >
-                          {isUnloading() ? "..." : "Unload"}
+                          {isUnloading() ? "..." : props.t("loc_unload")}
                         </button>
                       </Show>
                     </div>
@@ -808,17 +808,17 @@ export function LocalProvidersPanel(props: Props) {
       {/* 4. OTHER LOCAL SERVERS (COLLAPSED BY DEFAULT UNLESS ONLINE) */}
       <div class="sv-hex-section">
         <div class="sv-hex-section__head">
-          <span class="sv-hex-label">Other Local Servers (Ollama · llama-server · Custom)</span>
+          <span class="sv-hex-label">{props.t("loc_sec_other")}</span>
           <button
             type="button"
             class="sv-link-btn"
             onClick={() => setShowOtherServers((v) => !v)}
           >
             {showOtherServers()
-              ? "Hide"
+              ? props.t("hub_hide")
               : onlineOtherProviders().length > 0
-                ? `${onlineOtherProviders().length} online`
-                : "Configure URL"}
+                ? `${onlineOtherProviders().length} ${props.t("loc_online_count")}`
+                : props.t("loc_configure_url")}
           </button>
         </div>
 
@@ -831,7 +831,7 @@ export function LocalProvidersPanel(props: Props) {
                     <div class="sv-row" style={{ gap: "7px" }}>
                       <span class={`sv-status-dot ${prov.online ? "is-live" : ""}`} />
                       <strong>{prov.name}</strong>
-                      <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
+                      <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11px" }}>
                         {prov.base_url}
                       </span>
                     </div>
@@ -849,7 +849,7 @@ export function LocalProvidersPanel(props: Props) {
                               )}`}
                               onClick={() => void loadLocalLlm(prov, m)}
                             >
-                              <span class="sv-mono">{m.id}</span>
+                              <span class="sv-mono" dir="ltr">{m.id}</span>
                             </button>
                           )}
                         </For>
@@ -857,7 +857,7 @@ export function LocalProvidersPanel(props: Props) {
                     </Show>
                   </div>
                   <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
-                    {prov.online ? `${prov.latency_ms ?? 1}ms` : "Offline"}
+                    {prov.online ? `${prov.latency_ms ?? 1}ms` : props.t("status_offline")}
                   </span>
                 </div>
               )}
@@ -867,8 +867,9 @@ export function LocalProvidersPanel(props: Props) {
               <div class="sv-list-row">
                 <input
                   class="sv-input sv-mono"
-                  style={{ flex: "1", "min-height": "34px", padding: "5px 10px" }}
-                  placeholder="Custom endpoint (e.g. http://127.0.0.1:1234/v1)"
+                  dir="ltr"
+                  style={{ flex: "1", "min-height": "34px", padding: "5px 10px", "text-align": "left" }}
+                  placeholder={props.t("loc_custom_ep_ph")}
                   value={customUrl()}
                   onInput={(e) => setCustomUrl(e.currentTarget.value)}
                 />
@@ -877,7 +878,7 @@ export function LocalProvidersPanel(props: Props) {
                   class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
                   onClick={() => void refresh(true)}
                 >
-                  Scan
+                  {props.t("loc_scan")}
                 </button>
               </div>
             </Show>
@@ -888,6 +889,7 @@ export function LocalProvidersPanel(props: Props) {
       {/* Unified Hex-style Speech Model Comparison & Integrity Modal */}
       <Show when={pickerOpen()}>
         <SpeechModelPickerModal
+          t={props.t}
           open={pickerOpen()}
           initialView={pickerView()}
           initialLang={pipeCfg()?.asr_language || "auto"}

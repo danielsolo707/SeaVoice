@@ -348,7 +348,7 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
     if (res.ok && res.data?.ok && res.data.entry) {
       setLookupEntry(res.data.entry)
     } else {
-      setLookupError(res.data?.error || "Dictionary lookup unavailable right now.")
+      setLookupError(res.data?.error || props.t("lookup_unavailable"))
     }
   }
 
@@ -683,7 +683,7 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
           </div>
           <span class="sv-muted sv-mono" style={{ "white-space": "nowrap", "font-size": "11.5px" }}>
             {listening() ? `${dbfs()} dBFS · ` : ""}
-            {speaking() ? "SPEECH" : listening() ? "LISTENING" : "IDLE"}
+            {speaking() ? props.t("live_state_speech") : listening() ? props.t("live_state_listening") : props.t("live_state_idle")}
             {activeDeviceName() ? ` · ${activeDeviceName()}` : ""}
           </span>
         </div>
@@ -768,11 +768,11 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
               }}
             >
               <option value="">{props.t("live_export")}</option>
-              <option value="srt">SRT Subtitles</option>
-              <option value="ass">ASS Styled RTL (.ass)</option>
-              <option value="vtt">WebVTT (.vtt)</option>
-              <option value="jsonl">JSONL (.jsonl)</option>
-              <option value="txt">Plain Text (.txt)</option>
+              <option value="srt">{props.t("live_export_srt_opt")}</option>
+              <option value="ass">{props.t("live_export_ass_opt")}</option>
+              <option value="vtt">{props.t("live_export_vtt_opt")}</option>
+              <option value="jsonl">{props.t("live_export_jsonl_opt")}</option>
+              <option value="txt">{props.t("live_export_txt_opt")}</option>
             </select>
             <button
               type="button"
@@ -959,7 +959,7 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                       </div>
                       <Show when={entry().lemma && entry().lemma !== entry().word}>
                         <div class="sv-muted" style={{ "font-size": "12.5px" }}>
-                          Base form: <strong>{entry().lemma}</strong>
+                          {props.t("lookup_base_form")}: <strong>{entry().lemma}</strong>
                         </div>
                       </Show>
                       <Show when={entry().context_translation}>
@@ -978,14 +978,14 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                           class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
                           onClick={() => void saveLookupToGlossary()}
                         >
-                          Save to Glossary
+                          {props.t("lookup_save_glossary")}
                         </button>
                         <button
                           type="button"
                           class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
                           onClick={() => void addLookupToAnki()}
                         >
-                          + Anki Word Card
+                          {props.t("lookup_add_anki_word")}
                         </button>
                       </div>
                     </>

@@ -230,14 +230,14 @@ export function App() {
   ]
 
   const engineChipLabel = () => {
-    if (localStarting()) return "Local AI · Starting..."
+    if (localStarting()) return `${t("tier_local")} · ${t("status_starting")}`
     const cfg = pipeSummary()
     if (cfg?.translation_provider_id === "lmstudio") {
-      if (!localOnline()) return "LM Studio · Offline"
+      if (!localOnline()) return `LM Studio · ${t("status_offline")}`
       return `LM Studio${cfg.translation_model ? ` · ${cfg.translation_model}` : ""}`
     }
     if (cfg?.translation_provider_id === "ollama") {
-      if (!localOnline()) return "Ollama · Offline"
+      if (!localOnline()) return `Ollama · ${t("status_offline")}`
       return `Ollama${cfg.translation_model ? ` · ${cfg.translation_model}` : ""}`
     }
     return activeTier() === "local" ? t("tier_local") : t("tier_cloud_api")

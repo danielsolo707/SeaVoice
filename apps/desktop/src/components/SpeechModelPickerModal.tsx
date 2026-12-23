@@ -4,6 +4,7 @@ import { glassClass } from "@seavoice/sea-glass-kit"
 import { DAEMON_BASE, daemon, type DownloadProgress, type FoundModel, type VerifiedAsrModel } from "../lib/daemon.js"
 
 interface Props {
+  t: (k: string) => string
   open: boolean
   initialLang?: string
   initialView?: "compare" | "all"
@@ -280,21 +281,21 @@ export function SpeechModelPickerModal(props: Props) {
     if (prog?.stage === "downloading" || prog?.stage === "verifying") {
       return (
         <span class="sv-mini-tag is-amber">
-          {prog.stage === "verifying" ? "Verifying SHA-256..." : `Downloading · ${Math.round(prog.percent)}%`}
+          {prog.stage === "verifying" ? props.t("sp_verifying_sha") : `${props.t("sp_downloading")} · ${Math.round(prog.percent)}%`}
         </span>
       )
     }
     if (m.status === "verified") {
       if (m.source === "hex_shared") {
-        return <span class="sv-mini-tag is-green">✓ Shared from Hex · {fmtSize(m.size_bytes_on_disk)}</span>
+        return <span class="sv-mini-tag is-green">✓ {props.t("sp_shared_hex")} · {fmtSize(m.size_bytes_on_disk)}</span>
       }
       if (m.is_custom) {
-        return <span class="sv-mini-tag is-green">✓ Custom GGUF · {fmtSize(m.size_bytes_on_disk)}</span>
+        return <span class="sv-mini-tag is-green">✓ {props.t("sp_custom_gguf")} · {fmtSize(m.size_bytes_on_disk)}</span>
       }
       return <span class="sv-mini-tag is-green">✓ SHA-256 · {fmtSize(m.size_bytes_on_disk)}</span>
     }
     if (m.status === "incomplete") {
-      return <span class="sv-mini-tag is-coral">⚠ Partial · {fmtSize(m.size_bytes_on_disk)}</span>
+      return <span class="sv-mini-tag is-coral">⚠ {props.t("sp_partial")} · {fmtSize(m.size_bytes_on_disk)}</span>
     }
     return <span class="sv-mini-tag">↓ {fmtSize(m.expected_bytes)}</span>
   }
@@ -327,7 +328,7 @@ export function SpeechModelPickerModal(props: Props) {
               class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
               onClick={() => void handleCancelDownload(m)}
             >
-              Cancel
+              {props.t("hub_cancel")}
             </button>
           </div>
         </div>
@@ -339,7 +340,7 @@ export function SpeechModelPickerModal(props: Props) {
         <div class="sv-compare-btn-pair">
           <span class="sv-in-use">
             <span class="sv-status-dot is-live" />
-            In use
+            {props.t("loc_in_use")}
           </span>
           <button
             type="button"
@@ -347,7 +348,7 @@ export function SpeechModelPickerModal(props: Props) {
             class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
             onClick={() => void handleUnload(m)}
           >
-            {busyId() === `unload:${m.id}` ? "..." : "Unload"}
+            {busyId() === `unload:${m.id}` ? "..." : props.t("loc_unload")}
           </button>
         </div>
       )
@@ -362,7 +363,7 @@ export function SpeechModelPickerModal(props: Props) {
             class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
             onClick={() => void handleLoad(m)}
           >
-            {busyId() === `load:${m.id}` ? "Loading..." : "Use"}
+            {busyId() === `load:${m.id}` ? props.t("loc_loading") : props.t("loc_use")}
           </button>
           <Show when={showDelete && m.source !== "hex_shared"}>
             <button
@@ -371,7 +372,7 @@ export function SpeechModelPickerModal(props: Props) {
               class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
               onClick={() => void handleDeleteModel(m)}
             >
-              {busyId() === `delete:${m.id}` ? "..." : "Delete"}
+              {busyId() === `delete:${m.id}` ? "..." : props.t("sp_delete")}
             </button>
           </Show>
         </div>
@@ -387,7 +388,7 @@ export function SpeechModelPickerModal(props: Props) {
             class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
             onClick={() => void handleStartDownload(m)}
           >
-            Retry Download
+            {props.t("sp_retry_dl")}
           </button>
           <Show when={m.status === "incomplete"}>
             <button
@@ -396,7 +397,7 @@ export function SpeechModelPickerModal(props: Props) {
               class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
               onClick={() => void handleCleanBroken(m)}
             >
-              Clean
+              {props.t("sp_clean")}
             </button>
           </Show>
         </div>
@@ -412,7 +413,7 @@ export function SpeechModelPickerModal(props: Props) {
             class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
             onClick={() => void handleCleanBroken(m)}
           >
-            {busyId() === `clean:${m.id}` ? "..." : "Clean"}
+            {busyId() === `clean:${m.id}` ? "..." : props.t("sp_clean")}
           </button>
           <button
             type="button"
@@ -420,7 +421,7 @@ export function SpeechModelPickerModal(props: Props) {
             class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
             onClick={() => void handleStartDownload(m)}
           >
-            Resume
+            {props.t("sp_resume")}
           </button>
         </div>
       )
@@ -433,7 +434,7 @@ export function SpeechModelPickerModal(props: Props) {
         class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
         onClick={() => void handleStartDownload(m)}
       >
-        Download {fmtSize(m.expected_bytes)}
+        {props.t("hub_download")} {fmtSize(m.expected_bytes)}
       </button>
     )
   }
@@ -445,7 +446,7 @@ export function SpeechModelPickerModal(props: Props) {
         class="sv-modal-backdrop sv-modal-backdrop--nested"
         role="dialog"
         aria-modal="true"
-        aria-label="Choose Speech Model"
+        aria-label={props.t("sp_title_aria")}
         onClick={(e) => {
           if (e.target === e.currentTarget) props.onClose()
         }}
@@ -460,16 +461,16 @@ export function SpeechModelPickerModal(props: Props) {
                   class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
                   onClick={() => setView("compare")}
                 >
-                  ‹ Compare
+                  {props.t("sp_compare_back")}
                 </button>
               </Show>
               <h2 class="sv-settings-head__title" style={{ "font-size": "17px" }}>
-                {view() === "compare" ? "Speech model for" : "All speech models"}
+                {view() === "compare" ? props.t("sp_title_compare") : props.t("sp_title_all")}
               </h2>
               <Show when={view() === "compare"}>
                 <select
                   class="sv-select sv-select--compact"
-                  aria-label="Language for speech model comparison"
+                  aria-label={props.t("sp_title_compare")}
                   value={lang()}
                   onChange={(e) => {
                     const next = e.currentTarget.value
@@ -489,7 +490,7 @@ export function SpeechModelPickerModal(props: Props) {
                   class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
                   onClick={() => void handleAddModelFile()}
                 >
-                  {importingFile() ? "Importing..." : "Add model file..."}
+                  {importingFile() ? props.t("sp_importing") : props.t("sp_add_file")}
                 </button>
               </Show>
               <button
@@ -497,9 +498,9 @@ export function SpeechModelPickerModal(props: Props) {
                 class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
                 onClick={() => void refresh()}
               >
-                {loadingList() ? "Verifying..." : "Verify Integrity"}
+                {loadingList() ? props.t("sp_verifying") : props.t("sp_verify")}
               </button>
-              <button type="button" class="g-dialog__close" aria-label="Close" onClick={props.onClose}>
+              <button type="button" class="g-dialog__close" aria-label={props.t("live_close")} onClick={props.onClose}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
                   <path d="M18 6 6 18M6 6l12 12" />
                 </svg>
@@ -511,12 +512,12 @@ export function SpeechModelPickerModal(props: Props) {
             {(err) => (
               <div class={`${glassClass("coral", { still: true })} sv-inline-error`}>
                 <div class="sv-inline-error__body">
-                  <strong>Download / Integrity Notice</strong>
+                  <strong>{props.t("sp_notice_title")}</strong>
                   <p class="sv-muted" style={{ margin: "3px 0 0", "word-break": "break-word" }}>
                     {err()}
                   </p>
                 </div>
-                <button type="button" class="sv-banner-close" aria-label="Dismiss" onClick={() => setErrorMsg(null)}>
+                <button type="button" class="sv-banner-close" aria-label={props.t("live_close")} onClick={() => setErrorMsg(null)}>
                   ×
                 </button>
               </div>
@@ -529,12 +530,12 @@ export function SpeechModelPickerModal(props: Props) {
               <div class="sv-compare-grid">
                 <div class="sv-compare-labels">
                   <div class="sv-compare-head-spacer" />
-                  <div class="sv-compare-cell sv-compare-label">Wait when you stop</div>
-                  <div class="sv-compare-cell sv-compare-label">Wrong words</div>
-                  <div class="sv-compare-cell sv-compare-label">Languages</div>
-                  <div class="sv-compare-cell sv-compare-label">Reads your vocabulary</div>
-                  <div class="sv-compare-cell sv-compare-label">Size</div>
-                  <div class="sv-compare-cell sv-compare-label">Integrity</div>
+                  <div class="sv-compare-cell sv-compare-label">{props.t("sp_lbl_wait")}</div>
+                  <div class="sv-compare-cell sv-compare-label">{props.t("sp_lbl_wer")}</div>
+                  <div class="sv-compare-cell sv-compare-label">{props.t("sp_lbl_langs")}</div>
+                  <div class="sv-compare-cell sv-compare-label">{props.t("sp_lbl_vocab")}</div>
+                  <div class="sv-compare-cell sv-compare-label">{props.t("sp_lbl_size")}</div>
+                  <div class="sv-compare-cell sv-compare-label">{props.t("sp_lbl_integrity")}</div>
                   <div class="sv-compare-foot-spacer" />
                 </div>
 
@@ -543,11 +544,11 @@ export function SpeechModelPickerModal(props: Props) {
                     const m = () => entry.model
                     const isBest = () => entry.kind === "recommended" || idx() === 0
                     const kicker = () => {
-                      if (entry.kind === "recommended") return "Recommended"
-                      if (entry.kind === "vocabulary") return "Reads your vocabulary"
-                      if (entry.kind === "fastest") return "Fastest"
-                      if (entry.kind === "most_accurate") return "Fewest wrong words"
-                      return m().supports_vocabulary ? "Reads your vocabulary" : "Native GGUF"
+                      if (entry.kind === "recommended") return props.t("sp_kicker_rec")
+                      if (entry.kind === "vocabulary") return props.t("sp_kicker_vocab")
+                      if (entry.kind === "fastest") return props.t("sp_kicker_fast")
+                      if (entry.kind === "most_accurate") return props.t("sp_kicker_acc")
+                      return m().supports_vocabulary ? props.t("sp_kicker_vocab") : props.t("sp_kicker_gguf")
                     }
                     return (
                       <div class={`sv-compare-col ${isBest() ? "is-recommended" : ""}`}>
@@ -555,7 +556,7 @@ export function SpeechModelPickerModal(props: Props) {
                           <span class={`sv-compare-kicker ${isBest() ? "is-accent" : ""}`}>
                             {kicker()}
                           </span>
-                          <strong class="sv-compare-name">{m().name}</strong>
+                          <strong class="sv-compare-name" dir="ltr">{m().name}</strong>
                           <p class="sv-muted sv-compare-desc">{m().description}</p>
                         </div>
 
@@ -564,8 +565,8 @@ export function SpeechModelPickerModal(props: Props) {
                         </div>
                         <div class="sv-compare-cell">{m().accuracy_label}</div>
                         <div class="sv-compare-cell">{m().languages_label}</div>
-                        <div class="sv-compare-cell">{m().supports_vocabulary ? "✓ Yes" : "—"}</div>
-                        <div class="sv-compare-cell sv-mono">{fmtSize(m().expected_bytes)}</div>
+                        <div class="sv-compare-cell">{m().supports_vocabulary ? props.t("sp_yes") : "—"}</div>
+                        <div class="sv-compare-cell sv-mono" dir="ltr">{fmtSize(m().expected_bytes)}</div>
                         <div class="sv-compare-cell">{renderIntegrityPill(m())}</div>
 
                         <div class="sv-compare-col__foot">{renderActionButtons(m(), false)}</div>
@@ -581,7 +582,7 @@ export function SpeechModelPickerModal(props: Props) {
                 onClick={() => setView("all")}
               >
                 <span>
-                  {models().length > 3 ? `${models().length - 3} more models` : `All speech models (${models().length})`} — inspect, import GGUF or download
+                  {models().length > 3 ? `${models().length - 3} ${props.t("sp_more_models")}` : props.t("sp_all_models_btn")}
                 </span>
                 <span class="sv-chevron">›</span>
               </button>
@@ -593,7 +594,7 @@ export function SpeechModelPickerModal(props: Props) {
             <div class="sv-picker-list">
               <Show when={localModels().length > 0}>
                 <div class="sv-hex-section">
-                  <span class="sv-hex-label">Found on this computer ({localModels().length})</span>
+                  <span class="sv-hex-label">{props.t("sp_found_local")} ({localModels().length})</span>
                   <div class="sv-group-card">
                     <For each={localModels()}>
                       {(m) => (
@@ -621,7 +622,7 @@ export function SpeechModelPickerModal(props: Props) {
 
               <Show when={extraFoundHf().length > 0}>
                 <div class="sv-hex-section">
-                  <span class="sv-hex-label">Detected in HuggingFace cache ({extraFoundHf().length})</span>
+                  <span class="sv-hex-label">{props.t("sp_found_hf")} ({extraFoundHf().length})</span>
                   <div class="sv-group-card">
                     <For each={extraFoundHf()}>
                       {(fm) => (
@@ -653,7 +654,7 @@ export function SpeechModelPickerModal(props: Props) {
                                 }
                               }}
                             >
-                              Import
+                              {props.t("sp_import")}
                             </button>
                           </div>
                         </div>
@@ -665,7 +666,7 @@ export function SpeechModelPickerModal(props: Props) {
 
               <Show when={remoteModels().length > 0}>
                 <div class="sv-hex-section">
-                  <span class="sv-hex-label">Available to download ({remoteModels().length})</span>
+                  <span class="sv-hex-label">{props.t("sp_available_dl")} ({remoteModels().length})</span>
                   <div class="sv-group-card">
                     <For each={remoteModels()}>
                       {(m) => (

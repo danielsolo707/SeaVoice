@@ -141,12 +141,12 @@ export function ComputeHubWorkspace(props: Props) {
       <section class={`${glassClass("card")} sv-panel`}>
         <div class="sv-panel__head">
           <div>
-            <h2 class="sv-panel__title">Live Translate Models & Providers</h2>
+            <h2 class="sv-panel__title">{props.t("hub_live_title")}</h2>
             <p class="sv-muted">
-              Choose local GPU Speech Recognition + LM Studio or connect encrypted Cloud APIs for real-time subtitles.
+              {props.t("hub_live_desc")}
             </p>
           </div>
-          <div class="sv-row" role="radiogroup" aria-label="Live Translate Engine Mode">
+          <div class="sv-row" role="radiogroup" aria-label={props.t("hub_mode_aria")}>
             {(
               [
                 ["local", props.t("tier_local"), "mint"],
@@ -184,13 +184,13 @@ export function ComputeHubWorkspace(props: Props) {
             {/* Optional Standalone Offline GGUF Translators (collapsed cleanly unless opened) */}
             <div class="sv-hex-section">
               <div class="sv-hex-section__head">
-                <span class="sv-hex-label">Standalone Offline Translators (GGUF · llama-server)</span>
+                <span class="sv-hex-label">{props.t("hub_offline_sec")}</span>
                 <button
                   type="button"
                   class="sv-link-btn"
                   onClick={() => setShowOfflineGguf((v) => !v)}
                 >
-                  {showOfflineGguf() ? "Hide" : `${offlineTranslators().length} models`}
+                  {showOfflineGguf() ? props.t("hub_hide") : `${offlineTranslators().length} ${props.t("hub_models_count")}`}
                 </button>
               </div>
 
@@ -198,8 +198,8 @@ export function ComputeHubWorkspace(props: Props) {
                 <div class="sv-group-card">
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
-                      <strong>llama-server (Vulkan Binary)</strong>
-                      <span class="sv-muted">Required only if running standalone GGUF translators without LM Studio</span>
+                      <strong>{props.t("hub_llama_title")}</strong>
+                      <span class="sv-muted">{props.t("hub_llama_desc")}</span>
                     </div>
                     <button
                       type="button"
@@ -213,7 +213,7 @@ export function ComputeHubWorkspace(props: Props) {
                         )
                       }}
                     >
-                      Install llama-server
+                      {props.t("hub_llama_install")}
                     </button>
                   </div>
 
@@ -258,7 +258,7 @@ export function ComputeHubWorkspace(props: Props) {
                                   }
                                 }}
                               >
-                                {llmRunning() ? "Stop" : "Launch"}
+                                {llmRunning() ? props.t("hub_stop") : props.t("hub_launch")}
                               </button>
                             </Show>
                             <Show
@@ -276,7 +276,7 @@ export function ComputeHubWorkspace(props: Props) {
                                     )
                                   }}
                                 >
-                                  {installed() ? "Installed ✓" : `Download ${m.sizeGb} GB`}
+                                  {installed() ? props.t("hub_installed") : `${props.t("hub_download")} ${m.sizeGb} GB`}
                                 </button>
                               }
                             >
@@ -285,7 +285,7 @@ export function ComputeHubWorkspace(props: Props) {
                                 class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
                                 onClick={() => void daemon.modelCancel(m.id)}
                               >
-                                Cancel
+                                {props.t("hub_cancel")}
                               </button>
                             </Show>
                           </div>
@@ -305,27 +305,27 @@ export function ComputeHubWorkspace(props: Props) {
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-panel__head">
             <div>
-              <h3 class="sv-panel__title">Cloud APIs Vault · Speech & Translation ({liveCloudProviders().length})</h3>
-              <p class="sv-muted">Encrypted at rest via Windows DPAPI. Use any provider as primary or automatic fallback.</p>
+              <h3 class="sv-panel__title">{props.t("hub_vault_title")} ({liveCloudProviders().length})</h3>
+              <p class="sv-muted">{props.t("hub_vault_desc")}</p>
             </div>
             <div class="sv-row" style={{ gap: "8px" }}>
               <input
                 type="search"
                 class="sv-input sv-input--compact"
-                placeholder="Search providers..."
-                aria-label="Search cloud providers"
+                placeholder={props.t("hub_search_prov_ph")}
+                aria-label={props.t("hub_search_prov_ph")}
                 value={providerQuery()}
                 onInput={(e) => setProviderQuery(e.currentTarget.value)}
               />
               <Show when={modelsDevCount() !== null}>
-                <span class="sv-mini-tag is-green">{modelsDevCount()} models synced</span>
+                <span class="sv-mini-tag is-green">{modelsDevCount()} {props.t("hub_models_synced")}</span>
               </Show>
               <button
                 type="button"
                 class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
                 onClick={syncModelsDev}
               >
-                Sync models.dev
+                {props.t("hub_sync_models")}
               </button>
             </div>
           </div>
@@ -334,20 +334,21 @@ export function ComputeHubWorkspace(props: Props) {
             {(pid) => (
               <div class={`${glassClass("mint-track")} sv-panel`}>
                 <div class="sv-panel__head">
-                  <strong>Connect {pid()} (Encrypted Windows DPAPI Vault)</strong>
+                  <strong>{props.t("local_connect")} {pid()} ({props.t("hub_connect_vault")})</strong>
                   <button
                     type="button"
                     class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
                     onClick={() => setEditingProvider(null)}
                   >
-                    Cancel
+                    {props.t("hub_cancel")}
                   </button>
                 </div>
                 <div class="sv-row">
                   <div class="sv-field">
-                    <label for="v-key">API Key</label>
+                    <label for="v-key">{props.t("hub_api_key")}</label>
                     <input
                       id="v-key"
+                      dir="ltr"
                       type="password"
                       class="sv-input sv-mono"
                       placeholder="sk-..."
@@ -356,18 +357,21 @@ export function ComputeHubWorkspace(props: Props) {
                     />
                   </div>
                   <div class="sv-field">
-                    <label for="v-url">Base URL</label>
+                    <label for="v-url">{props.t("hub_base_url")}</label>
                     <input
                       id="v-url"
+                      dir="ltr"
                       class="sv-input sv-mono"
+                      style={{ "text-align": "left" }}
                       value={baseUrlInput()}
                       onInput={(e) => setBaseUrlInput(e.currentTarget.value)}
                     />
                   </div>
                   <div class="sv-field">
-                    <label for="v-model">Default Model</label>
+                    <label for="v-model">{props.t("hub_default_model")}</label>
                     <input
                       id="v-model"
+                      dir="ltr"
                       class="sv-input sv-mono"
                       value={modelInput()}
                       onInput={(e) => setModelInput(e.currentTarget.value)}
@@ -380,14 +384,14 @@ export function ComputeHubWorkspace(props: Props) {
                     class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
                     onClick={saveProviderToVault}
                   >
-                    Save to Vault
+                    {props.t("hub_save_vault")}
                   </button>
                   <button
                     type="button"
                     class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
                     onClick={() => testProvider(pid())}
                   >
-                    Test Translation
+                    {props.t("local_test")}
                   </button>
                 </div>
               </div>
@@ -404,13 +408,13 @@ export function ComputeHubWorkspace(props: Props) {
                       <div class="sv-row" style={{ gap: "7px" }}>
                         <strong>{p.name}</strong>
                         <Show when={isConn()}>
-                          <span class="sv-mini-tag is-green">● Connected</span>
+                          <span class="sv-mini-tag is-green">● {props.t("local_connected")}</span>
                         </Show>
                         <For each={p.modalities.filter((m) => m === "text" || m === "transcription")}>
-                          {(mod) => <span class="sv-mini-tag">{mod === "transcription" ? "ASR" : "Translation"}</span>}
+                          {(mod) => <span class="sv-mini-tag">{mod === "transcription" ? props.t("hub_mod_asr") : props.t("hub_mod_mt")}</span>}
                         </For>
                       </div>
-                      <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
+                      <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11px" }}>
                         {p.defaultModels.text || p.defaultModels.transcription || p.id} · {p.env[0]}
                       </span>
                     </div>
@@ -420,7 +424,7 @@ export function ComputeHubWorkspace(props: Props) {
                         class={`${glassClass(isConn() ? "white" : "mint", { button: true, ripple: true })} g-btn g-btn--sm`}
                         onClick={() => openConnectEditor(p.id)}
                       >
-                        {isConn() ? "Configure" : "Connect"}
+                        {isConn() ? props.t("hub_configure") : props.t("local_connect")}
                       </button>
                       <Show when={isConn()}>
                         <button
@@ -432,7 +436,7 @@ export function ComputeHubWorkspace(props: Props) {
                             props.onToast(`Removed ${p.name} from Vault`)
                           }}
                         >
-                          Disconnect
+                          {props.t("hub_disconnect")}
                         </button>
                       </Show>
                     </div>

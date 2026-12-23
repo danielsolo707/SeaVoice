@@ -267,7 +267,7 @@ export function SettingsModal(props: Props) {
           <button
             type="button"
             class="g-dialog__close"
-            aria-label="Close settings"
+            aria-label={props.t("set_close")}
             onClick={props.onClose}
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
@@ -278,14 +278,14 @@ export function SettingsModal(props: Props) {
 
         {/* Body: Sidebar + Content Pane */}
         <div class="sv-settings-body">
-          <nav class="sv-settings-nav" aria-label="Settings Categories">
+          <nav class="sv-settings-nav" aria-label={props.t("set_categories")}>
             <div class="sv-settings-search">
               <input
                 ref={searchInputRef}
                 type="search"
                 class="sv-settings-search__input"
-                placeholder="Search settings"
-                aria-label="Search settings"
+                placeholder={props.t("set_search_ph")}
+                aria-label={props.t("set_search_ph")}
                 value={searchQuery()}
                 onInput={(e) => setSearchQuery(e.currentTarget.value)}
                 onKeyDown={(e) => {
@@ -373,7 +373,7 @@ export function SettingsModal(props: Props) {
                           <i style={{ "--a": ROOM_SWATCHES[item.id][1], "--b": item.swatchB }} />
                           <i style={{ "--a": ROOM_SWATCHES[item.id][2], "--b": ROOM_SWATCHES[item.id][3] }} />
                         </div>
-                        <span class="sv-theme-card__label">{item.label}</span>
+                        <span class="sv-theme-card__label">{props.t(`theme_${item.id}`)}</span>
                       </button>
                     )}
                   </For>
@@ -657,10 +657,10 @@ export function SettingsModal(props: Props) {
                       })
                     }
                   >
-                    <option value="rollup">Rollup</option>
-                    <option value="wrap">Wrap</option>
-                    <option value="shrink">Shrink</option>
-                    <option value="ellipsis">Ellipsis</option>
+                    <option value="rollup">{props.t("ov_layout_rollup")}</option>
+                    <option value="wrap">{props.t("ov_layout_wrap")}</option>
+                    <option value="shrink">{props.t("ov_layout_shrink")}</option>
+                    <option value="ellipsis">{props.t("ov_layout_ellipsis")}</option>
                   </select>
                 </div>
               </div>
@@ -700,8 +700,8 @@ export function SettingsModal(props: Props) {
 
                 <div class="sv-list-row">
                   <div class="sv-list-row__main">
-                    <strong>Swap Original & Translation Order</strong>
-                    <span class="sv-muted">Show translated line on top and original spoken line underneath</span>
+                    <strong>{props.t("ov_swap_title")}</strong>
+                    <span class="sv-muted">{props.t("ov_swap_desc")}</span>
                   </div>
                   <button
                     type="button"
@@ -717,7 +717,7 @@ export function SettingsModal(props: Props) {
 
               <div class="sv-row">
                 <div class="sv-field" style={{ "min-width": "135px" }}>
-                  <label for="ov-orig-color" style={{ "white-space": "nowrap" }}>Original Color</label>
+                  <label for="ov-orig-color" style={{ "white-space": "nowrap" }}>{props.t("ov_orig_color")}</label>
                   <div class="sv-row" style={{ gap: "6px", "flex-wrap": "nowrap" }}>
                     <input
                       id="ov-orig-color"
@@ -726,11 +726,11 @@ export function SettingsModal(props: Props) {
                       value={overlayPrefs().original_color || "#e2e8f0"}
                       onInput={(e) => void saveOverlay({ original_color: e.currentTarget.value })}
                     />
-                    <span class="sv-muted sv-mono" style={{ "white-space": "nowrap" }}>{overlayPrefs().original_color || "Default"}</span>
+                    <span class="sv-muted sv-mono" style={{ "white-space": "nowrap" }}>{overlayPrefs().original_color || props.t("ov_color_default")}</span>
                   </div>
                 </div>
                 <div class="sv-field" style={{ "min-width": "135px" }}>
-                  <label for="ov-tr-color" style={{ "white-space": "nowrap" }}>Translation Color</label>
+                  <label for="ov-tr-color" style={{ "white-space": "nowrap" }}>{props.t("ov_tr_color")}</label>
                   <div class="sv-row" style={{ gap: "6px", "flex-wrap": "nowrap" }}>
                     <input
                       id="ov-tr-color"
@@ -739,7 +739,7 @@ export function SettingsModal(props: Props) {
                       value={overlayPrefs().translation_color || "#fefce8"}
                       onInput={(e) => void saveOverlay({ translation_color: e.currentTarget.value })}
                     />
-                    <span class="sv-muted sv-mono" style={{ "white-space": "nowrap" }}>{overlayPrefs().translation_color || "Default"}</span>
+                    <span class="sv-muted sv-mono" style={{ "white-space": "nowrap" }}>{overlayPrefs().translation_color || props.t("ov_color_default")}</span>
                   </div>
                 </div>
                 <div class="sv-row" style={{ "align-self": "flex-end", gap: "6px" }}>
@@ -759,7 +759,7 @@ export function SettingsModal(props: Props) {
                       })
                     }
                   >
-                    Reset Colors
+                    {props.t("ov_reset_colors")}
                   </button>
                   <button
                     type="button"
@@ -769,7 +769,7 @@ export function SettingsModal(props: Props) {
                       props.onToast("Overlay snapped back to default position")
                     }}
                   >
-                    Reset Position
+                    {props.t("ov_reset_pos")}
                   </button>
                 </div>
               </div>
@@ -828,12 +828,12 @@ export function SettingsModal(props: Props) {
             <Show when={tab() === "pipeline"}>
               {/* Group 1: Audio & Active Engines */}
               <div class="sv-hex-section">
-                <span class="sv-hex-label">Audio & Active Engines</span>
+                <span class="sv-hex-label">{props.t("pipe_sec_audio")}</span>
                 <div class="sv-group-card">
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
                       <strong>{props.t("live_device")}</strong>
-                      <span class="sv-muted">Auto-switches if your default Windows playback device changes</span>
+                      <span class="sv-muted">{props.t("pipe_dev_desc")}</span>
                     </div>
                     <select
                       id="set-dev"
@@ -846,12 +846,12 @@ export function SettingsModal(props: Props) {
                         localStorage.setItem("seavoice_audio_device", e.currentTarget.value)
                       }}
                     >
-                      <option value="default">System Default (Auto Hot-Swap)</option>
+                      <option value="default">{props.t("pipe_dev_default")}</option>
                       <For each={devices().filter((d) => d.kind === "loopback")}>
                         {(d) => (
                           <option value={d.name}>
                             {d.name}
-                            {d.is_default ? " (Default)" : ""}
+                            {d.is_default ? ` (${props.t("ov_color_default")})` : ""}
                           </option>
                         )}
                       </For>
@@ -861,7 +861,7 @@ export function SettingsModal(props: Props) {
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
                       <strong>{props.t("live_asr_backend")}</strong>
-                      <span class="sv-muted">Local CUDA GPU runs offline; cloud providers use DPAPI Vault</span>
+                      <span class="sv-muted">{props.t("pipe_asr_desc")}</span>
                     </div>
                     <select
                       id="set-asr"
@@ -886,18 +886,18 @@ export function SettingsModal(props: Props) {
                         })
                       }}
                     >
-                      <option value="local:transcribe-cpp">Native Rust Engine (transcribe.cpp)</option>
-                      <option value="cloud-api:groq">Groq Whisper Turbo (Cloud)</option>
-                      <option value="cloud-api:openai">OpenAI gpt-4o-mini-transcribe</option>
-                      <option value="cloud-api:deepgram">Deepgram Nova-3</option>
-                      <option value="cloud-api:soniox">Soniox Real-Time (stt-rt-v6)</option>
+                      <option value="local:transcribe-cpp">{props.t("pipe_asr_local")}</option>
+                      <option value="cloud-api:groq">{props.t("pipe_asr_groq")}</option>
+                      <option value="cloud-api:openai">{props.t("pipe_asr_openai")}</option>
+                      <option value="cloud-api:deepgram">{props.t("pipe_asr_deepgram")}</option>
+                      <option value="cloud-api:soniox">{props.t("pipe_asr_soniox")}</option>
                     </select>
                   </div>
 
                   <div class="sv-list-row sv-list-row--interactive" onClick={() => setSpeechPickerOpen(true)}>
                     <div class="sv-list-row__main">
-                      <strong>Speech model</strong>
-                      <span class="sv-muted">Compare models by language, verify integrity, or load/unload GPU VRAM</span>
+                      <strong>{props.t("pipe_speech_model")}</strong>
+                      <span class="sv-muted">{props.t("pipe_speech_model_desc")}</span>
                     </div>
                     <button
                       type="button"
@@ -907,7 +907,7 @@ export function SettingsModal(props: Props) {
                         setSpeechPickerOpen(true)
                       }}
                     >
-                      <span>{pipeCfg().asr_model || "qwen3_asr06_b"}</span>
+                      <span class="sv-mono" dir="ltr">{pipeCfg().asr_model || "qwen3_asr06_b"}</span>
                       <span class="sv-chevron">›</span>
                     </button>
                   </div>
@@ -915,7 +915,7 @@ export function SettingsModal(props: Props) {
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
                       <strong>{props.t("live_translator")}</strong>
-                      <span class="sv-muted">Local LM Studio / Ollama or any connected cloud API</span>
+                      <span class="sv-muted">{props.t("pipe_mt_desc")}</span>
                     </div>
                     <div class="sv-row" style={{ gap: "6px" }}>
                       <select
@@ -957,7 +957,8 @@ export function SettingsModal(props: Props) {
                       </select>
                       <input
                         id="set-mt-model"
-                        aria-label="Translation model"
+                        dir="ltr"
+                        aria-label={props.t("pipe_mt_model_aria")}
                         class="sv-input sv-input--compact sv-mono"
                         style={{ width: "160px" }}
                         value={pipeCfg().translation_model}
@@ -970,36 +971,36 @@ export function SettingsModal(props: Props) {
 
               {/* Group 2: Subtitle Tone, Context & Real-Time Controls */}
               <div class="sv-hex-section">
-                <span class="sv-hex-label">Subtitle Quality & Behavior</span>
+                <span class="sv-hex-label">{props.t("pipe_sec_quality")}</span>
                 <div class="sv-group-card">
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
-                      <strong>Subtitle Tone / Prompt Preset</strong>
-                      <span class="sv-muted">Shapes phrasing style for movies, YouTube, gaming, or technical talks</span>
+                      <strong>{props.t("pipe_preset_title")}</strong>
+                      <span class="sv-muted">{props.t("pipe_preset_desc")}</span>
                     </div>
                     <select
                       id="set-preset"
-                      aria-label="Subtitle Tone Preset"
+                      aria-label={props.t("pipe_preset_title")}
                       class="sv-select sv-select--mini"
                       value={pipeCfg().prompt_preset || "anime"}
                       onChange={(e) => void updatePipe({ prompt_preset: e.currentTarget.value })}
                     >
-                      <option value="anime">Movies, TV & Anime</option>
-                      <option value="daily">Casual / YouTube</option>
-                      <option value="esports">Gaming / Esports</option>
-                      <option value="technical">Technical / Coding</option>
-                      <option value="custom">Custom System Prompt</option>
+                      <option value="anime">{props.t("pipe_preset_anime")}</option>
+                      <option value="daily">{props.t("pipe_preset_daily")}</option>
+                      <option value="esports">{props.t("pipe_preset_esports")}</option>
+                      <option value="technical">{props.t("pipe_preset_technical")}</option>
+                      <option value="custom">{props.t("pipe_preset_custom")}</option>
                     </select>
                   </div>
 
                   <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "8px" }}>
                     <div class="sv-row sv-space">
                       <div>
-                        <strong>Custom Translation Instructions</strong>
+                        <strong>{props.t("pipe_custom_title")}</strong>
                         <p class="sv-muted">
                           {pipeCfg().prompt_preset === "custom"
-                            ? "Replaces system prompt (use {source} and {target} placeholders)"
-                            : "Optional extra instructions appended to your chosen preset (e.g. 'Use informal Persian')"}
+                            ? props.t("pipe_custom_desc_replace")
+                            : props.t("pipe_custom_desc_extra")}
                         </p>
                       </div>
                       <button
@@ -1007,13 +1008,13 @@ export function SettingsModal(props: Props) {
                         class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
                         onClick={() => void updatePipe({ custom_prompt: pipeCfg().custom_prompt || "" })}
                       >
-                        Save Prompt
+                        {props.t("pipe_save_prompt")}
                       </button>
                     </div>
                     <textarea
                       class="sv-input"
                       rows={2}
-                      placeholder="e.g. Translate naturally into colloquial Persian subtitles, keep character names in English..."
+                      placeholder={props.t("pipe_custom_ph")}
                       value={pipeCfg().custom_prompt || ""}
                       onInput={(e) => setPipeCfg({ ...pipeCfg(), custom_prompt: e.currentTarget.value })}
                     />
@@ -1021,14 +1022,14 @@ export function SettingsModal(props: Props) {
 
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
-                      <strong>Dialogue Context Memory ({pipeCfg().context_turns ?? 3} turns)</strong>
-                      <span class="sv-muted">Keeps recent translated lines for accurate pronouns & continuity</span>
+                      <strong>{props.t("pipe_ctx_title")} ({pipeCfg().context_turns ?? 3} {props.t("pipe_ctx_turns")})</strong>
+                      <span class="sv-muted">{props.t("pipe_ctx_desc")}</span>
                     </div>
                     <input
                       id="set-ctx"
                       type="range"
                       min={0}
-                      max={6}
+                      max={12}
                       step={1}
                       style={{ width: "130px" }}
                       value={pipeCfg().context_turns ?? 3}
@@ -1038,8 +1039,8 @@ export function SettingsModal(props: Props) {
 
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
-                      <strong>SSE Token-by-Token Streaming</strong>
-                      <span class="sv-muted">Shows translated words live as they generate</span>
+                      <strong>{props.t("pipe_stream_title")}</strong>
+                      <span class="sv-muted">{props.t("pipe_stream_desc")}</span>
                     </div>
                     <button
                       type="button"
@@ -1054,8 +1055,8 @@ export function SettingsModal(props: Props) {
 
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
-                      <strong>LocalAgreement-2</strong>
-                      <span class="sv-muted">Stabilizes partial captions to eliminate subtitle flicker</span>
+                      <strong>{props.t("pipe_la2_title")}</strong>
+                      <span class="sv-muted">{props.t("pipe_la2_desc")}</span>
                     </div>
                     <button
                       type="button"
@@ -1074,8 +1075,8 @@ export function SettingsModal(props: Props) {
 
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
-                      <strong>Adaptive VAD (Auto 3–8s)</strong>
-                      <span class="sv-muted">Progressive silence + valley split for snappy subtitle timing</span>
+                      <strong>{props.t("pipe_vad_title")}</strong>
+                      <span class="sv-muted">{props.t("pipe_vad_desc")}</span>
                     </div>
                     <button
                       type="button"
@@ -1094,8 +1095,8 @@ export function SettingsModal(props: Props) {
 
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
-                      <strong>Privacy Mode (RAM Only)</strong>
-                      <span class="sv-muted">Never writes spoken transcripts to disk SQLite history</span>
+                      <strong>{props.t("pipe_privacy_title")}</strong>
+                      <span class="sv-muted">{props.t("pipe_privacy_desc")}</span>
                     </div>
                     <button
                       type="button"
@@ -1112,12 +1113,12 @@ export function SettingsModal(props: Props) {
 
               {/* Group 3: Benchmark & Vocabulary */}
               <div class="sv-hex-section">
-                <span class="sv-hex-label">Benchmark & Custom Vocabulary</span>
+                <span class="sv-hex-label">{props.t("pipe_sec_bench")}</span>
                 <div class="sv-group-card">
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
-                      <strong>Translation Latency Benchmark</strong>
-                      <span class="sv-muted">Tests 3 multilingual sentences (ZH / JA / EN) against your active translator</span>
+                      <strong>{props.t("pipe_bench_title")}</strong>
+                      <span class="sv-muted">{props.t("pipe_bench_desc")}</span>
                     </div>
                     <button
                       type="button"
@@ -1136,7 +1137,7 @@ export function SettingsModal(props: Props) {
                         }
                       }}
                     >
-                      {benchBusy() ? "Benchmarking..." : "Run Benchmark"}
+                      {benchBusy() ? props.t("pipe_bench_busy") : props.t("pipe_bench_run")}
                     </button>
                   </div>
 
@@ -1286,6 +1287,7 @@ export function SettingsModal(props: Props) {
 
               <Show when={speechPickerOpen()}>
                 <SpeechModelPickerModal
+                  t={props.t}
                   open={speechPickerOpen()}
                   initialLang={pipeCfg().asr_language || "auto"}
                   loadedModels={workerStat()?.health?.loaded_models ?? []}
@@ -1325,29 +1327,29 @@ export function SettingsModal(props: Props) {
               {/* Global Movie Subtitle Hotkeys Cheat-Sheet */}
               <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
                 <div class="sv-row sv-space">
-                  <strong>Global Movie Subtitle Hotkeys (Works in Fullscreen)</strong>
-                  <span class={`${glassClass("mint", { still: true })} sv-badge`}>Win32 Native</span>
+                  <strong>{props.t("sys_hotkeys_title")}</strong>
+                  <span class={`${glassClass("mint", { still: true })} sv-badge`}>{props.t("sys_badge_native")}</span>
                 </div>
                 <div class="sv-hotkey-grid">
                   <div class="sv-hotkey-row">
-                    <span>Pause / Resume Live Listening</span>
-                    <kbd class="sv-kbd">Ctrl + Alt + P</kbd>
+                    <span>{props.t("sys_hk_pause")}</span>
+                    <kbd class="sv-kbd" dir="ltr">Ctrl + Alt + P</kbd>
                   </div>
                   <div class="sv-hotkey-row">
-                    <span>Lock / Unlock Overlay Click-Through</span>
-                    <kbd class="sv-kbd">Ctrl + Alt + L</kbd>
+                    <span>{props.t("sys_hk_lock")}</span>
+                    <kbd class="sv-kbd" dir="ltr">Ctrl + Alt + L</kbd>
                   </div>
                   <div class="sv-hotkey-row">
-                    <span>Show / Hide Movie Glass Overlay</span>
-                    <kbd class="sv-kbd">Ctrl + Alt + H</kbd>
+                    <span>{props.t("sys_hk_hide")}</span>
+                    <kbd class="sv-kbd" dir="ltr">Ctrl + Alt + H</kbd>
                   </div>
                   <div class="sv-hotkey-row">
-                    <span>Switch Cinema Bar ↔ Glass Stream</span>
-                    <kbd class="sv-kbd">Ctrl + Alt + M</kbd>
+                    <span>{props.t("sys_hk_mode")}</span>
+                    <kbd class="sv-kbd" dir="ltr">Ctrl + Alt + M</kbd>
                   </div>
                   <div class="sv-hotkey-row">
-                    <span>Clear Live Subtitles</span>
-                    <kbd class="sv-kbd">Ctrl + Alt + C</kbd>
+                    <span>{props.t("sys_hk_clear")}</span>
+                    <kbd class="sv-kbd" dir="ltr">Ctrl + Alt + C</kbd>
                   </div>
                 </div>
               </div>
@@ -1356,16 +1358,16 @@ export function SettingsModal(props: Props) {
               <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
                 <div class="sv-row sv-space">
                   <div>
-                    <strong>Memory Monitor & GPU Worker Maintenance</strong>
+                    <strong>{props.t("sys_mem_title")}</strong>
                     <p class="sv-muted sv-mono">
-                      <Show when={memSnap()} fallback="Querying memory...">
+                      <Show when={memSnap()} fallback={props.t("sys_mem_loading")}>
                         {(m) => (
-                          <>
+                          <span dir="ltr">
                             App RAM: {Math.round(m().daemon_rss_mb)} MB · Worker RAM: {Math.round(m().worker_rss_mb)} MB · Combined: {Math.round(m().combined_rss_mb)} MB
                             {m().vram_total_mb > 0
                               ? ` · VRAM: ${(m().vram_used_mb / 1024).toFixed(1)}/${(m().vram_total_mb / 1024).toFixed(1)} GB`
                               : ""}
-                          </>
+                          </span>
                         )}
                       </Show>
                     </p>
@@ -1386,7 +1388,7 @@ export function SettingsModal(props: Props) {
                       }
                     }}
                   >
-                    {workerBusy() ? "Restarting..." : "Restart Worker"}
+                    {workerBusy() ? props.t("sys_worker_restarting") : props.t("sys_worker_restart")}
                   </button>
                 </div>
               </div>
@@ -1394,7 +1396,7 @@ export function SettingsModal(props: Props) {
               <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
                 <div class="sv-row sv-space">
                   <strong>{props.t("obs_title")}</strong>
-                  <span class={`${glassClass("green", { still: true })} sv-badge`}>SSE Live</span>
+                  <span class={`${glassClass("green", { still: true })} sv-badge`}>{props.t("sys_badge_sse")}</span>
                 </div>
                 <div class="sv-row">
                   <input class="sv-input sv-mono" dir="ltr" style={{ flex: "1", "text-align": "left" }} readOnly value={qrUrl()} />
@@ -1443,10 +1445,10 @@ export function SettingsModal(props: Props) {
               <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
                 <div class="sv-row sv-space">
                   <div class="sv-row" style={{ gap: "8px" }}>
-                    <strong>Diagnostics & Error Log</strong>
+                    <strong>{props.t("sys_diag_title")}</strong>
                     <Show when={diagErrorCount() > 0}>
                       <span class={`${glassClass("coral", { still: true })} sv-badge`}>
-                        {diagErrorCount()} error(s)
+                        {diagErrorCount()} {props.t("sys_diag_errors")}
                       </span>
                     </Show>
                   </div>
@@ -1456,7 +1458,7 @@ export function SettingsModal(props: Props) {
                       class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
                       onClick={() => void refreshLogs()}
                     >
-                      Refresh
+                      {props.t("sys_diag_refresh")}
                     </button>
                     <button
                       type="button"
@@ -1470,7 +1472,7 @@ export function SettingsModal(props: Props) {
                         )
                       }
                     >
-                      Copy Logs
+                      {props.t("sys_diag_copy")}
                     </button>
                     <button
                       type="button"
@@ -1481,7 +1483,7 @@ export function SettingsModal(props: Props) {
                         setDiagErrorCount(0)
                       }}
                     >
-                      Clear
+                      {props.t("sys_diag_clear")}
                     </button>
                   </div>
                 </div>
@@ -1489,7 +1491,7 @@ export function SettingsModal(props: Props) {
                 <div class="sv-diag-list sv-selectable">
                   <For
                     each={diagEvents()}
-                    fallback={<p class="sv-muted">No errors or events logged yet — everything is clean.</p>}
+                    fallback={<p class="sv-muted">{props.t("sys_diag_empty")}</p>}
                   >
                     {(ev) => (
                       <div class={`sv-diag-item is-${ev.level}`}>
@@ -1502,12 +1504,12 @@ export function SettingsModal(props: Props) {
                           </span>
                         </div>
                         <Show when={ev.detail}>
-                          <div class="sv-muted sv-mono" style={{ "font-size": "11px", "word-break": "break-word" }}>
+                          <div class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11px", "word-break": "break-word" }}>
                             {ev.detail}
                           </div>
                         </Show>
                         <Show when={ev.fix_hint}>
-                          <div class="sv-diag-fix">Fix: {ev.fix_hint}</div>
+                          <div class="sv-diag-fix">{props.t("sys_diag_fix")} {ev.fix_hint}</div>
                         </Show>
                       </div>
                     )}
