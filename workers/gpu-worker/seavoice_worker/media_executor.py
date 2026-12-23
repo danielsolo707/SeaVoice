@@ -35,6 +35,13 @@ from seavoice_worker.lipsync_pipeline import (
     build_lipsync_plan,
     build_normalize_25fps_cmd,
 )
+from seavoice_worker.neural_engines import (
+    analyze_video_shots_opencv,
+    diarize_cues_acoustic,
+    run_neural_lipsync_engine,
+    separate_vocals_htdemucs,
+    synthesize_neural_tts,
+)
 
 ISO639_2_MAP = {
     "en": "eng",
@@ -157,6 +164,7 @@ def extract_and_transcribe_cues(
                 "translated_text": txt,
             }
         )
+    cues = diarize_cues_acoustic(wav_16k, cues, max_speakers=4)
     return {
         "ok": True,
         "local_video": str(local_video),
@@ -228,12 +236,34 @@ def _wav_duration_sec(path: Path) -> float:
         return 0.0
 
 
-def _synthesize_cue_take(cue: DubCueSpec, out_wav: Path, *, allow_system_tts: bool = True) -> dict[str, Any]:
-    """Produce a WAV take for one cue. Uses Windows SAPI TTS when available or clean placeholder speech-band tone in headless/CI tests."""
+def _synthesize_cue_take(
+    cue: DubCueSpec,
+    out_wav: Path,
+    *,
+    allow_system_tts: bool = True,
+    target_lang: str = "fa",
+    ref_audio: Path | None = None,
+) -> dict[str, Any]:
+    """Produce a WAV take for one cue: existing take -> Neural Cloning (OmniVoice/Qwen3-TTS) -> Edge Neural TTS -> Windows SAPI -> offline preview."""
     out_wav.parent.mkdir(parents=True, exist_ok=True)
     if cue.take_audio_path and Path(cue.take_audio_path).is_file():
         shutil.copy2(cue.take_audio_path, out_wav)
         return {"source": "existing_take", "duration_sec": _wav_duration_sec(out_wav)}
+
+    if allow_system_tts and cue.translated_text.strip():
+        ffmpeg, _ = find_ffmpeg()
+        neural = synthesize_neural_tts(
+            text=cue.translated_text,
+            out_wav=out_wav,
+            engine_id=cue.tts_model_id,
+            target_lang=target_lang,
+            speaker_id=cue.speaker_id,
+            ref_audio=ref_audio or (Path(cue.reference_clip_path) if cue.reference_clip_path else None),
+            ref_text=cue.original_text,
+            ffmpeg_path=ffmpeg,
+        )
+        if neural is not None and out_wav.is_file() and out_wav.stat().st_size > 44:
+            return {**neural, "duration_sec": _wav_duration_sec(out_wav)}
 
     if allow_system_tts and sys.platform == "win32" and cue.translated_text.strip():
         # Try fast zero-download Windows System.Speech synthesis for instant local preview takes
@@ -351,9 +381,10 @@ def execute_dubbing_job(
         (c.end_sec for c in cues), default=10.0
     )
 
-    # Extract 16k source audio + per-line 3-15s speaker reference clips when source video exists
+    # Extract 24k source audio + neural HTDemucs vocal/ambience separation (with ducked fallback if weights not cached)
     source_wav = stems_dir / "source_audio.wav"
     ambience_wav = Path(plan.ambience_wav_path)
+    separation_info: dict[str, Any] = {"engine": "none"}
     if source_video and Path(source_video).is_file() and media_info and media_info.get("audio_stream_count", 0) > 0:
         subprocess.run(
             [ffmpeg, "-y", "-i", source_video, "-vn", "-ar", "24000", "-ac", "1", str(source_wav)],
@@ -361,20 +392,22 @@ def execute_dubbing_job(
             timeout=60,
         )
         if keep_music_and_ambience and source_wav.is_file():
-            # Lightweight ducked ambience bed fallback when full HTDemucs separation weights are not yet cached
-            subprocess.run(
-                [
-                    ffmpeg,
-                    "-y",
-                    "-i",
-                    str(source_wav),
-                    "-filter:a",
-                    "volume=0.18",
-                    str(ambience_wav),
-                ],
-                capture_output=True,
-                timeout=60,
-            )
+            sep = separate_vocals_htdemucs(source_wav, stems_dir, allow_download=False)
+            separation_info = sep
+            if not sep.get("ok"):
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-i",
+                        str(source_wav),
+                        "-filter:a",
+                        "volume=0.18",
+                        str(ambience_wav),
+                    ],
+                    capture_output=True,
+                    timeout=60,
+                )
 
     timing_reports: list[dict[str, Any]] = []
     fitted_inputs: list[tuple[DubCueSpec, Path]] = []
@@ -388,6 +421,7 @@ def execute_dubbing_job(
         ref_start, ref_end = select_per_line_reference_window(cue, max(total_dur, cue.end_sec))
         reference_windows[cue.index] = [ref_start, ref_end]
 
+        ref_path_used: Path | None = None
         if source_wav.is_file():
             ref_path = refs_dir / f"cue_{cue.index:04d}_ref.wav"
             subprocess.run(
@@ -405,6 +439,8 @@ def execute_dubbing_job(
                 capture_output=True,
                 timeout=20,
             )
+            if ref_path.is_file():
+                ref_path_used = ref_path
 
         raw_take = takes_dir / f"cue_{cue.index:04d}_raw.wav"
         fitted_take = takes_dir / f"cue_{cue.index:04d}_fitted.wav"
@@ -422,9 +458,16 @@ def execute_dubbing_job(
                 }
             )
         else:
-            _synthesize_cue_take(cue, raw_take, allow_system_tts=allow_system_tts)
+            synth_meta = _synthesize_cue_take(
+                cue,
+                raw_take,
+                allow_system_tts=allow_system_tts,
+                target_lang=target_lang,
+                ref_audio=ref_path_used,
+            )
             rep = _fit_cue_to_slot(ffmpeg, raw_take, fitted_take, cue)
             rep["reused"] = False
+            rep["tts_source"] = synth_meta.get("source")
             timing_reports.append(rep)
 
         if fitted_take.is_file():
@@ -493,6 +536,7 @@ def execute_dubbing_job(
     return {
         "ok": True,
         "plan": plan_to_dict(plan),
+        "separation": separation_info,
         "media_info": media_info,
         "timing_reports": timing_reports,
         "reference_windows": reference_windows,
@@ -542,10 +586,30 @@ def execute_lipsync_job(
     if r1.returncode != 0 or not norm_video.is_file():
         return {"ok": False, "error": f"25fps normalize failed: {r1.stderr[-300:]}", "plan": plan}
 
+    # 1b. Auto-detect frontal talking shots via OpenCV if caller didn't pass explicit shots
+    detected_shots = analyze_video_shots_opencv(norm_video) if not shots else []
+    if detected_shots:
+        plan = build_lipsync_plan(spec, [ShotSegment(**s) for s in detected_shots])
+
+    # 1c. Invoke real neural lip-sync engine (MuseTalk 1.5 / LatentSync 1.6 / FaceFusion EDTalk) when weights exist
+    neural_ls = run_neural_lipsync_engine(
+        engine=spec.engine,
+        video_25fps=norm_video,
+        clean_vocal_wav=vocals,
+        work_dir=ls_dir,
+        bbox_shift=spec.bbox_shift,
+        edtalk_weight=spec.edtalk_weight,
+    )
+    video_for_remux = (
+        Path(neural_ls["lipsynced_video"])
+        if neural_ls.get("executed_neural") and neural_ls.get("lipsynced_video")
+        else norm_video
+    )
+
     # 2. Final post-lipsync remux: ALWAYS replace model audio with clean dubbed vocals + optional Demucs ambience
     lang3 = ISO639_2_MAP.get(target_lang.lower()[:2], "und")
     remux_cmd = build_final_remux_cmd(
-        str(norm_video),
+        str(video_for_remux),
         str(vocals),
         str(ambience) if (ambience and ambience.is_file()) else None,
         str(out_mp4),
@@ -558,6 +622,8 @@ def execute_lipsync_job(
     return {
         "ok": True,
         "executed_remux": True,
+        "neural_lipsync": neural_ls,
+        "detected_shots_count": len(detected_shots),
         "normalized_video": str(norm_video),
         "output_video": str(out_mp4),
         "output_bytes": out_mp4.stat().st_size,

@@ -23,6 +23,7 @@ use axum::{
     routing::{delete, get, post},
     Router,
 };
+use base64::Engine;
 use engine_audio::{list_audio_devices, AudioTelemetry, CaptureSession, CapturedSegment};
 use engine_core::{redact_secrets, MaxSpeechMode, SpeakerChannel};
 use engine_local_models::{
@@ -1167,6 +1168,73 @@ async fn api_ocr_region(
         .clone()
         .unwrap_or_else(|| st.pipeline_cfg.lock().target_language.clone());
 
+    if engine == "rapidocr" {
+        let png = match bmp_to_png_bytes(&bmp) {
+            Ok(p) => p,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        };
+        let cfg = st.worker_cfg.lock().clone();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let mut req_b = st
+            .http
+            .post(format!("{}/jobs", cfg.endpoint_url.trim_end_matches('/')))
+            .timeout(Duration::from_secs(30))
+            .json(&json!({
+                "kind": "rapidocr",
+                "modelId": "rapidocr-onnx",
+                "params": { "image_b64": b64 }
+            }));
+        if !cfg.auth_token.is_empty() {
+            req_b = req_b.bearer_auth(&cfg.auth_token);
+        }
+        match req_b.send().await {
+            Ok(r) if r.status().is_success() => {
+                let body: Value = r.json().await.unwrap_or_default();
+                let ocr_text = body["outputs"]["ocr_text"].as_str().unwrap_or("").to_string();
+                let mut translation = String::new();
+                if req.translate.unwrap_or(true) && !ocr_text.trim().is_empty() {
+                    let pcfg = st.pipeline_cfg.lock().clone();
+                    let tr_req = TranslateApiReq {
+                        provider_id: pcfg.translation_provider_id,
+                        model: Some(pcfg.translation_model),
+                        base_url: None,
+                        api_key: None,
+                        text: ocr_text.clone(),
+                        source_lang: req.source_lang.clone(),
+                        target_lang: target,
+                        glossary: Some(pcfg.vocabulary),
+                        publish: Some(false),
+                    };
+                    if let Ok(tr) = execute_translation(&st, &tr_req).await {
+                        translation = tr;
+                    }
+                }
+                return Json(json!({
+                    "ok": true,
+                    "changed": true,
+                    "engine": "rapidocr-onnx",
+                    "ocr_text": ocr_text,
+                    "translation": translation,
+                    "elapsed_ms": t0.elapsed().as_millis()
+                }))
+                .into_response();
+            }
+            _ => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "engine": "rapidocr-onnx", "error": "Start Local GPU Worker to run RapidOCR ONNX" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     if engine == "vlm" || req.multimodal_context.unwrap_or(false) && engine != "windows-ocr" {
         match bmp_to_png_bytes(&bmp) {
             Ok(png) => {
@@ -2000,6 +2068,41 @@ async fn api_media_file(
     }
 }
 
+async fn api_vad_analyze(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<Value>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let cfg = st.worker_cfg.lock().clone();
+    let mut b = st
+        .http
+        .post(format!("{}/jobs", cfg.endpoint_url.trim_end_matches('/')))
+        .timeout(Duration::from_secs(20))
+        .json(&json!({
+            "kind": "vad",
+            "modelId": "silero-vad-v6-onnx",
+            "params": req,
+        }));
+    if !cfg.auth_token.is_empty() {
+        b = b.bearer_auth(&cfg.auth_token);
+    }
+    match b.send().await {
+        Ok(r) => {
+            let status = StatusCode::from_u16(r.status().as_u16()).unwrap_or(StatusCode::OK);
+            let body: Value = r.json().await.unwrap_or_default();
+            (status, Json(body)).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": format!("GPU worker unreachable for Silero VAD ONNX: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -2053,6 +2156,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/cloud/ws", get(api_cloud_ws))
         .route("/api/worker/provision", post(api_worker_provision))
         .route("/api/media/file", get(api_media_file))
+        .route("/api/vad/analyze", post(api_vad_analyze))
         .route("/api/dictate/status", get(api_dictate_status))
         .route("/api/dictate/hotkey/toggle", post(api_dictate_hotkey_toggle))
         .route("/api/worker/status", get(api_worker_status))

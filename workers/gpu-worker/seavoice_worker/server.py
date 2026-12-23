@@ -29,6 +29,12 @@ from seavoice_worker.media_executor import (
     probe_media,
     read_wav_as_b64,
 )
+from seavoice_worker.neural_engines import (
+    RapidOcrEngine,
+    SileroVadOnnxEngine,
+    analyze_video_shots_opencv,
+    probe_neural_capabilities,
+)
 
 
 def probe_gpu_telemetry() -> dict:
@@ -69,6 +75,8 @@ class ComputeWorkerServer:
         self.last_activity = time.monotonic()
         self.jobs_completed = 0
         self.asr = AsrRuntimeCache()
+        self.vad = SileroVadOnnxEngine()
+        self.rapidocr = RapidOcrEngine()
 
     @property
     def url(self) -> str:
@@ -108,6 +116,7 @@ class ComputeWorkerServer:
                             "loaded_models": worker.asr.loaded_models(),
                             "ffmpeg": bool(ffmpeg_path),
                             "ffprobe": bool(ffprobe_path),
+                            "neural": probe_neural_capabilities(),
                         },
                     )
                     return
@@ -157,6 +166,27 @@ class ComputeWorkerServer:
                         )
                         worker.jobs_completed += 1
                         self._json(200, {"job_id": job_id, "outputs": out})
+                        return
+
+                    if kind == "vad":
+                        out = worker.vad.analyze_wav_b64(
+                            params.get("audio_wav_b64", ""),
+                            threshold=float(params.get("threshold", 0.35)),
+                        )
+                        worker.jobs_completed += 1
+                        self._json(200, {"job_id": job_id, "outputs": out})
+                        return
+
+                    if kind == "rapidocr":
+                        out = worker.rapidocr.recognize_image_b64(params.get("image_b64", ""))
+                        worker.jobs_completed += 1
+                        self._json(200 if out.get("ok") else 400, {"job_id": job_id, "outputs": out})
+                        return
+
+                    if kind == "shots":
+                        shots = analyze_video_shots_opencv(Path(params.get("source_video", "")))
+                        worker.jobs_completed += 1
+                        self._json(200, {"job_id": job_id, "outputs": {"ok": True, "shots": shots}})
                         return
 
                     if kind == "probe":

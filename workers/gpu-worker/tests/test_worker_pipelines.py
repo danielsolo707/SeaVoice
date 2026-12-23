@@ -262,3 +262,91 @@ def test_real_ffmpeg_dubbing_and_lipsync_remux_end_to_end(tmp_path: Path):
         assert "SEAVOICE_WORKER_TOKEN" in snippet and "cloudflared" in snippet
     finally:
         srv.stop()
+
+
+def test_phase7_real_neural_engines_silero_vad_rapidocr_opencv_and_diarization(tmp_path: Path):
+    import base64
+    import math
+    import shutil
+    import subprocess
+    import wave
+    import cv2
+    import numpy as np
+    from seavoice_worker.neural_engines import (
+        analyze_video_shots_opencv,
+        diarize_cues_acoustic,
+        probe_neural_capabilities,
+    )
+
+    caps = probe_neural_capabilities()
+    assert caps["silero_vad_onnx"] is True
+    assert caps["rapidocr"] is True
+    assert caps["demucs"] is True
+    assert caps["opencv"] is True
+    assert caps["edge_tts"] is True
+
+    # 1. Build a synthetic WAV with 2 acoustically distinct voices (180Hz vs 740Hz) for real diarization + Silero VAD
+    wav_path = tmp_path / "two_speakers.wav"
+    sr = 16000
+    pcm = bytearray()
+    for sec_idx in range(3):
+        freq = 180.0 if sec_idx != 1 else 740.0
+        for i in range(sr):
+            val = int(12000 * math.sin(2.0 * math.pi * freq * (i / sr)))
+            pcm.extend(val.to_bytes(2, "little", signed=True))
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(bytes(pcm))
+
+    cues = [
+        {"index": 1, "start_sec": 0.0, "end_sec": 0.9, "speaker_id": "Speaker A", "original_text": "One"},
+        {"index": 2, "start_sec": 1.0, "end_sec": 1.9, "speaker_id": "Speaker A", "original_text": "Two"},
+        {"index": 3, "start_sec": 2.0, "end_sec": 2.9, "speaker_id": "Speaker A", "original_text": "Three"},
+    ]
+    diarized = diarize_cues_acoustic(wav_path, cues)
+    assert diarized[0]["speaker_id"] == diarized[2]["speaker_id"]
+    assert diarized[1]["speaker_id"] != diarized[0]["speaker_id"]
+
+    # 2. Render a real text image via OpenCV and verify RapidOCR ONNX + Silero VAD v6 ONNX via HTTP worker
+    img = np.full((120, 420, 3), 255, dtype=np.uint8)
+    cv2.putText(img, "SEAVOICE OCR", (22, 78), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (10, 10, 10), 3, cv2.LINE_AA)
+    ok_enc, png_buf = cv2.imencode(".png", img)
+    assert ok_enc
+    img_b64 = base64.b64encode(png_buf.tobytes()).decode("ascii")
+    wav_b64 = base64.b64encode(wav_path.read_bytes()).decode("ascii")
+
+    srv = ComputeWorkerServer(auth_token="p7-tok", host="127.0.0.1", port=0)
+    base = srv.start()
+    try:
+        def post_job(kind: str, params: dict) -> dict:
+            req = Request(
+                f"{base}/jobs",
+                data=json.dumps({"kind": kind, "modelId": kind, "params": params}).encode("utf-8"),
+                headers={"Authorization": "Bearer p7-tok", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        vad_out = post_job("vad", {"audio_wav_b64": wav_b64, "threshold": 0.35})["outputs"]
+        assert vad_out["ok"] is True
+        assert vad_out["model"] == "silero_vad_v6.onnx"
+
+        ocr_out = post_job("rapidocr", {"image_b64": img_b64})["outputs"]
+        assert ocr_out["ok"] is True
+        assert "SEAVOICE" in ocr_out["ocr_text"].upper()
+
+        # 3. Verify OpenCV shot analyzer on real FFmpeg MP4
+        ffmpeg = shutil.which("ffmpeg")
+        vid = tmp_path / "shots.mp4"
+        subprocess.run(
+            [ffmpeg, "-y", "-f", "lavfi", "-i", "color=c=0x1e5c5c:s=320x240:r=25:d=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid)],
+            capture_output=True,
+            timeout=20,
+        )
+        shots = analyze_video_shots_opencv(vid)
+        assert len(shots) >= 1
+    finally:
+        srv.stop()
