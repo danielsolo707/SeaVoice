@@ -1,7 +1,7 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
-import type { ComputeTier } from "@seavoice/protocol"
+import { closeStalePartials, wrapCueText, type ComputeTier } from "@seavoice/protocol"
 import type { SettingsTab } from "../components/SettingsModal.js"
 import {
   DAEMON_BASE,
@@ -98,12 +98,26 @@ export function LiveWorkspace(props: Props) {
       await refreshDiagnostics()
       const diagTimer = setInterval(() => void refreshDiagnostics(), 5000)
       onCleanup(() => clearInterval(diagTimer))
+      // A partial cue abandoned by long silence closes itself instead of
+      // streaming forever; history stays in the feed.
+      const silenceTimer = setInterval(() => {
+        setFeed((prev) =>
+          closeStalePartials(
+            prev.map((l) => ({ ...l, updated_at: l.updated_at ?? 0 })),
+            Date.now(),
+          ),
+        )
+      }, 1000)
+      onCleanup(() => clearInterval(silenceTimer))
 
       if (stRes) {
         setListening(stRes.running)
         if (stRes.target_app) setTargetApp(stRes.target_app)
       }
-      if (stateRes?.lines?.length) setFeed(stateRes.lines)
+      if (stateRes?.lines?.length) {
+        const now = Date.now()
+        setFeed(stateRes.lines.map((l) => ({ ...l, updated_at: now })))
+      }
       if (cfgRes) {
         setPipeCfg(cfgRes)
         props.onPipelineChanged?.(cfgRes)
@@ -124,7 +138,7 @@ export function LiveWorkspace(props: Props) {
 
       const evEs = new EventSource(`${DAEMON_BASE}/api/events`)
       evEs.onmessage = (ev) => {
-        const line = JSON.parse(ev.data) as LiveCue
+        const line = { ...(JSON.parse(ev.data) as LiveCue), updated_at: Date.now() }
         if (line.id === 0 && line.lang === "clear") {
           setFeed([])
           return
@@ -662,7 +676,9 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                     </div>
                   </div>
                   <div class="sv-muted sv-bidi" dir="auto">
-                    {item.original}
+                    <For each={wrapCueText(item.original, 42, 12)}>
+                      {(part) => <span class="sv-cue-line">{part}</span>}
+                    </For>
                   </div>
                   <div
                     class="sv-bidi"
@@ -673,7 +689,9 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                       "font-size": "16px",
                     }}
                   >
-                    {item.translation}
+                    <For each={wrapCueText(item.translation, 42, 12)}>
+                      {(part) => <span class="sv-cue-line">{part}</span>}
+                    </For>
                   </div>
                 </article>
               )

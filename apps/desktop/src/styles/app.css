@@ -1396,6 +1396,11 @@ input[type="range"]::-webkit-slider-thumb:hover {
   line-height: 1.48;
 }
 
+/* Wrapped cue lines (long segments break instead of walling the overlay) */
+.sv-cue-line {
+  display: block;
+}
+
 .sv-cinema-glass.is-swapped,
 .sv-stream-card.is-swapped {
   flex-direction: column-reverse;

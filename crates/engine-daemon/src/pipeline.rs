@@ -440,14 +440,25 @@ pub async fn process_captured_segment(
         }
     }
 
-    // Language Consensus Lock when auto-detecting (prevents single-utterance mis-detection)
+    // Language Consensus Lock when auto-detecting (prevents single-utterance mis-detection).
+    // Re-detection runs on every finalized VAD segment: if the spoken language switches
+    // mid-session, two consecutive detections of the new language re-lock automatically
+    // instead of forcing the first language onto all later segments.
     let eff_source = if cfg.asr_language != "auto" && !cfg.asr_language.is_empty() {
         cfg.asr_language.clone()
     } else if !asr.language.is_empty() && asr.language != "auto" {
-        lang_lock
-            .observe(&asr.language)
-            .map(String::from)
-            .unwrap_or_else(|| asr.language.clone())
+        let obs = lang_lock.observe_detailed(&asr.language);
+        if let Some((old, new)) = &obs.switched {
+            tracing::info!("Auto language switch: {old} -> {new}");
+            state.log_event(
+                "info",
+                "asr",
+                format!("Spoken language switched: {old} -> {new}"),
+                None,
+                None,
+            );
+        }
+        obs.locked.unwrap_or_else(|| asr.language.clone())
     } else {
         lang_lock
             .locked()

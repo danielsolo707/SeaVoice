@@ -13,6 +13,7 @@ import {
   type ModeId,
   type ThemeId,
 } from "@seavoice/sea-glass-kit"
+import { pruneExpiredCues, wrapCueText } from "@seavoice/protocol"
 import {
   DAEMON_BASE,
   DEFAULT_OVERLAY_PREFS,
@@ -30,6 +31,8 @@ interface LiveLine {
   translation: string
   lang: string
   partial?: boolean
+  /** Client-side last-upsert time; drives silence-close and display cap. */
+  updated_at: number
 }
 
 function FloatingOverlay() {
@@ -45,6 +48,7 @@ function FloatingOverlay() {
       original: "SeaVoice Movie Glass Subtitles ready",
       translation: "شیشه زیرنویس سینمایی SeaVoice آماده است — برای جابه‌جایی روی نوار بالا بکشید",
       partial: false,
+      updated_at: Date.now(),
     },
   ])
 
@@ -132,17 +136,31 @@ function FloatingOverlay() {
 
     let teardown: (() => void) | null = null
     let prefTimer: ReturnType<typeof setInterval> | null = null
+    let pruneTimer: ReturnType<typeof setInterval> | null = null
     let es: EventSource | null = null
 
     const startActive = () => {
       if (!teardown) teardown = initSeaGlassRuntime()
       void syncPrefs()
       if (!prefTimer) prefTimer = setInterval(() => void syncPrefs(), 2500)
+      if (!pruneTimer) {
+        // Silence-close + display cap: a cue that stops updating must not
+        // stick on screen (46s stuck subtitle in the Chinese stress test).
+        pruneTimer = setInterval(() => {
+          setLines((prev) => {
+            const next = pruneExpiredCues(prev, Date.now())
+            return next.length === prev.length &&
+              next.every((l, i) => l.partial === prev[i].partial)
+              ? prev
+              : next
+          })
+        }, 500)
+      }
       if (!es) {
         try {
           es = new EventSource(`${DAEMON_BASE}/api/events`)
           es.onmessage = (ev) => {
-            const next = JSON.parse(ev.data) as LiveLine
+            const next = { ...(JSON.parse(ev.data) as LiveLine), updated_at: Date.now() }
             if (next.id === 0 && next.lang === "clear") {
               setLines([])
               return
@@ -168,6 +186,10 @@ function FloatingOverlay() {
       if (prefTimer) {
         clearInterval(prefTimer)
         prefTimer = null
+      }
+      if (pruneTimer) {
+        clearInterval(pruneTimer)
+        pruneTimer = null
       }
       if (es) {
         es.close()
@@ -243,6 +265,11 @@ function FloatingOverlay() {
       ...(customColor ? { color: customColor } : {}),
     } as const
   }
+
+  // Long cues break into readable lines instead of a wall of text;
+  // ellipsis layout keeps its single nowrap line by design.
+  const wrapped = (text: string) =>
+    prefs().layout_mode === "ellipsis" ? [text] : wrapCueText(text)
 
   const showOriginal = () => prefs().display_lines !== "translation"
   const showTranslation = () => prefs().display_lines !== "original"
@@ -346,14 +373,22 @@ function FloatingOverlay() {
                 data-tauri-drag-region
               >
                 <Show when={showOriginal() && line().original}>
-                  <div class="sv-cinema-orig sv-bidi" dir="auto" style={lineTextStyle(line(), false)}>
-                    {line().original}
-                  </div>
+                  <For each={wrapped(line().original)}>
+                    {(part) => (
+                      <div class="sv-cinema-orig sv-bidi" dir="auto" style={lineTextStyle(line(), false)}>
+                        {part}
+                      </div>
+                    )}
+                  </For>
                 </Show>
                 <Show when={showTranslation() && (line().translation || line().original)}>
-                  <div class="sv-cinema-trans sv-bidi" dir="auto" style={lineTextStyle(line(), true)}>
-                    {line().translation || line().original}
-                  </div>
+                  <For each={wrapped(line().translation || line().original)}>
+                    {(part) => (
+                      <div class="sv-cinema-trans sv-bidi" dir="auto" style={lineTextStyle(line(), true)}>
+                        {part}
+                      </div>
+                    )}
+                  </For>
                 </Show>
               </div>
             )}
@@ -374,13 +409,17 @@ function FloatingOverlay() {
                       <div class="sv-stream-meta">
                         <span class="sv-stream-lang">{(line.lang || "AUTO").toUpperCase()}</span>
                         <span class="sv-stream-orig sv-bidi" dir="auto" style={lineTextStyle(line, false)}>
-                          {line.original}
+                          <For each={wrapped(line.original)}>
+                            {(part) => <span class="sv-cue-line">{part}</span>}
+                          </For>
                         </span>
                       </div>
                     </Show>
                     <Show when={showTranslation()}>
                       <div class="sv-stream-trans sv-bidi" dir="auto" style={lineTextStyle(line, true)}>
-                        {line.translation || line.original}
+                        <For each={wrapped(line.translation || line.original)}>
+                          {(part) => <span class="sv-cue-line">{part}</span>}
+                        </For>
                       </div>
                     </Show>
                   </article>

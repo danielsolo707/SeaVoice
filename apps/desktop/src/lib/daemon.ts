@@ -106,6 +106,8 @@ export interface LiveCue {
   translation: string
   lang: string
   partial: boolean
+  /** Client-side last-upsert time; drives silence-close of partial cues. */
+  updated_at?: number
 }
 
 export interface SessionSummary {

@@ -14,6 +14,7 @@ import { isRtl, STRINGS, type LangCode } from "./i18n/index.js"
 import { daemon, type PipelineConfig } from "./lib/daemon.js"
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal.js"
 import { StartupSplash, type BootStep } from "./components/StartupSplash.js"
+import { FirstRunWizard, FIRST_RUN_KEY } from "./components/FirstRunWizard.js"
 import { LiveWorkspace } from "./workspaces/LiveWorkspace.js"
 import { ComputeHubWorkspace } from "./workspaces/ComputeHubWorkspace.js"
 
@@ -53,6 +54,7 @@ export function App() {
     { id: "llm", label: "LM Studio Translator", detail: "Waiting for engine...", state: "pending" },
   ])
   const [toast, setToast] = createSignal<string | null>(null)
+  const [wizardVisible, setWizardVisible] = createSignal(false)
   let toastTimer: ReturnType<typeof setTimeout> | undefined
 
   if (qRoom) applyTheme(initTheme)
@@ -200,10 +202,20 @@ export function App() {
     setLocalOnline(Boolean(activeProv?.online))
   }
 
+  const maybeShowFirstRunWizard = async () => {
+    if (localStorage.getItem(FIRST_RUN_KEY)) return
+    const vault = await daemon.vaultList()
+    if (vault && vault.connected.length > 0) {
+      localStorage.setItem(FIRST_RUN_KEY, "1")
+      return
+    }
+    setWizardVisible(true)
+  }
+
   onMount(() => {
     const teardown = initSeaGlassRuntime()
     onCleanup(teardown)
-    void runStartupSequence()
+    void runStartupSequence().then(() => maybeShowFirstRunWizard())
     const statusPoll = setInterval(() => void syncLocalStatus(), 10000)
     onCleanup(() => clearInterval(statusPoll))
   })
@@ -365,6 +377,26 @@ export function App() {
           onLocalStatusChanged={(st) => {
             setLocalOnline(st.online)
             setLocalStarting(st.starting)
+          }}
+          onToast={showToast}
+        />
+      </Show>
+
+      <Show when={wizardVisible() && !splashVisible()}>
+        <FirstRunWizard
+          t={t}
+          pipeSummary={pipeSummary()}
+          onDone={(cfg) => {
+            if (cfg) {
+              setPipeSummary(cfg)
+              setActiveTier(cfg.translation_tier === "cloud-api" ? "cloud-api" : "local")
+            }
+            setWizardVisible(false)
+          }}
+          onSkip={() => setWizardVisible(false)}
+          onOpenLocalSettings={() => {
+            setWizardVisible(false)
+            openSettings("local")
           }}
           onToast={showToast}
         />

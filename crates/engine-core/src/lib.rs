@@ -477,11 +477,26 @@ pub fn classify_asr_segment(text: &str, seg_len_sec: f32) -> Result<(), FilterRe
 }
 
 /// Requires `required` consecutive matching auto-detections before locking a session language.
+///
+/// The lock is not permanent: after locking, `required` consecutive detections of a
+/// *different* language switch the lock to that language. Auto-detect models only
+/// detect once per segment, so a mid-video language switch (e.g. a Chinese segment
+/// followed by Japanese) must re-lock instead of silently forcing the old language
+/// onto every later segment, which produces fluent but hallucinated subtitles.
 #[derive(Debug, Clone)]
 pub struct LanguageConsensusLock {
     required: usize,
     history: VecDeque<String>,
     locked: Option<String>,
+}
+
+/// Result of feeding one auto-detected language into [`LanguageConsensusLock`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LanguageObservation {
+    /// Effective session language after this observation, if locked.
+    pub locked: Option<String>,
+    /// `Some((old, new))` when this observation switched an existing lock.
+    pub switched: Option<(String, String)>,
 }
 
 impl LanguageConsensusLock {
@@ -503,21 +518,48 @@ impl LanguageConsensusLock {
     }
 
     pub fn observe(&mut self, lang: &str) -> Option<&str> {
-        if self.locked.is_some() {
-            return self.locked.as_deref();
-        }
+        self.observe_detailed(lang);
+        self.locked.as_deref()
+    }
+
+    /// Feed one VAD segment's auto-detected language.
+    ///
+    /// Before locking, `required` consecutive matching detections lock the language.
+    /// After locking, detections matching the lock clear any pending switch, while
+    /// `required` consecutive detections of one different language switch the lock
+    /// and report `(old, new)` so the caller can log/broadcast the switch. A single
+    /// stray mis-detection never switches (hysteresis against flapping).
+    pub fn observe_detailed(&mut self, lang: &str) -> LanguageObservation {
         let code = lang.trim().to_ascii_lowercase();
         if code.is_empty() || code == "auto" {
-            return None;
+            return LanguageObservation {
+                locked: self.locked.clone(),
+                switched: None,
+            };
+        }
+        if self.locked.as_deref() == Some(code.as_str()) {
+            self.history.clear();
+            return LanguageObservation {
+                locked: self.locked.clone(),
+                switched: None,
+            };
         }
         if self.history.len() == self.required {
             self.history.pop_front();
         }
         self.history.push_back(code.clone());
+        let mut switched = None;
         if self.history.len() == self.required && self.history.iter().all(|x| x == &code) {
+            if let Some(old) = self.locked.take() {
+                switched = Some((old, code.clone()));
+            }
             self.locked = Some(code);
+            self.history.clear();
         }
-        self.locked.as_deref()
+        LanguageObservation {
+            locked: self.locked.clone(),
+            switched,
+        }
     }
 }
 
@@ -654,6 +696,29 @@ mod tests {
         assert_eq!(lock.observe("en"), Some("zh"));
         lock.reset();
         assert_eq!(lock.locked(), None);
+
+        // Mid-session language switch: two consecutive different detections re-lock.
+        let mut lock = LanguageConsensusLock::new(2);
+        assert_eq!(lock.observe("zh"), None);
+        assert_eq!(lock.observe("zh"), Some("zh"));
+        // One stray mis-detection must not switch (hysteresis).
+        let obs = lock.observe_detailed("ja");
+        assert_eq!(obs.locked.as_deref(), Some("zh"));
+        assert_eq!(obs.switched, None);
+        // A matching detection clears the pending switch.
+        assert_eq!(lock.observe("zh"), Some("zh"));
+        assert_eq!(lock.observe_detailed("ja").switched, None);
+        // Second consecutive ja switches and reports old -> new.
+        let obs = lock.observe_detailed("ja");
+        assert_eq!(obs.locked.as_deref(), Some("ja"));
+        assert_eq!(obs.switched, Some(("zh".to_string(), "ja".to_string())));
+        // Empty/auto detections never disturb the lock.
+        assert_eq!(lock.observe("auto"), Some("ja"));
+        assert_eq!(lock.observe(""), Some("ja"));
+        // Switching back works the same way.
+        assert_eq!(lock.observe("en"), Some("ja"));
+        let obs = lock.observe_detailed("EN");
+        assert_eq!(obs.switched, Some(("ja".to_string(), "en".to_string())));
 
         let mut cache = LruTranslationCache::new(16);
         cache.put("zh->en:你好".into(), "Hello".into());

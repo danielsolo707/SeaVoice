@@ -107,6 +107,14 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete crate map, RES
 
 ## 🚀 Quick Start
 
+### Download (Windows 10/11, recommended)
+
+1. Download the latest **`SeaVoice-vX.Y.Z-win64.zip`** from [GitHub Releases](https://github.com/danielsolo707/SeaVoice/releases/latest).
+2. Unzip it anywhere and double-click **`SeaVoice.exe`** (or `Launch-SeaVoice.bat`). No installer, no Python, no build tools.
+3. Pick your languages in **Live** and click **Start Listening**. Speech models download inside the app on first use.
+
+> Windows SmartScreen may warn because the portable build is not code-signed yet: choose **More info → Run anyway** if you downloaded it from this repository's Releases page.
+
 ### Build from Source (Windows 10/11)
 
 **Prerequisites:** [Rust](https://rustup.rs/) (`1.85+` MSVC), [Bun](https://bun.sh/) (`1.2+`), Visual Studio Build Tools (`CMake` + `Ninja`), and optionally **Vulkan SDK** for GPU decoding.

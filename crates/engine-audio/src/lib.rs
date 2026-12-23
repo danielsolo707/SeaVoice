@@ -155,6 +155,11 @@ pub fn rms_to_dbfs(rms: f32) -> f32 {
     }
 }
 
+/// A soft-merged short onset expires after this much silence.
+pub const SOFT_MERGE_MAX_SILENCE_SEC: f32 = 1.5;
+/// Minimum tail speech emitted on capture stop.
+pub const TAIL_MIN_SPEECH_SEC: f32 = 0.20;
+
 /// Stateful speech segmenter combining energy VAD + LiveTranslate's Progressive Silence,
 /// Adaptive Silence (P75), Backtrack Valley Split, and Short-Segment Soft-Merge.
 pub struct SpeechSegmenter {
@@ -169,6 +174,8 @@ pub struct SpeechSegmenter {
     pause_history_sec: Vec<f32>,
     speaking: bool,
     silence_samples: usize,
+    /// Silence accumulated while a soft-merged short onset waits in buffer.
+    soft_merge_silence_samples: usize,
     utterance_id: u64,
     last_partial_samples: usize,
     peak_hold_dbfs: f32,
@@ -188,6 +195,7 @@ impl SpeechSegmenter {
             pause_history_sec: Vec::new(),
             speaking: false,
             silence_samples: 0,
+            soft_merge_silence_samples: 0,
             utterance_id: 1,
             last_partial_samples: 0,
             peak_hold_dbfs: -60.0,
@@ -242,6 +250,7 @@ impl SpeechSegmenter {
             }
             self.speaking = true;
             self.silence_samples = 0;
+            self.soft_merge_silence_samples = 0;
             self.buffer.extend_from_slice(chunk);
             self.chunk_rms_history.push((self.buffer.len(), rms));
         } else if self.speaking {
@@ -252,6 +261,19 @@ impl SpeechSegmenter {
             let silence_sec = self.silence_samples as f32 / TARGET_SAMPLE_RATE as f32;
             if silence_sec >= self.effective_silence_limit(buf_sec) {
                 emitted = self.flush(false);
+            }
+        } else if !self.buffer.is_empty() {
+            // Soft-merged short onset waiting for more speech: expire it after
+            // long silence instead of gluing it to speech minutes later
+            // (stretched timestamps / stuck cue in the 32-min stress test).
+            self.soft_merge_silence_samples += chunk.len();
+            if self.soft_merge_silence_samples as f32 / TARGET_SAMPLE_RATE as f32
+                >= SOFT_MERGE_MAX_SILENCE_SEC
+            {
+                self.buffer.clear();
+                self.chunk_rms_history.clear();
+                self.soft_merge_silence_samples = 0;
+                self.last_partial_samples = 0;
             }
         }
 
@@ -325,6 +347,33 @@ impl SpeechSegmenter {
             }
         }
         self.flush(true)
+    }
+
+    /// Flush whatever speech remains when capture stops, so the file tail
+    /// is not lost. Shorter than the usual minimum is accepted here: the
+    /// downstream hallucination filter decides, silence does not.
+    pub fn flush_tail(&mut self) -> Option<CapturedSegment> {
+        self.speaking = false;
+        self.silence_samples = 0;
+        self.soft_merge_silence_samples = 0;
+        self.last_partial_samples = 0;
+        let dur = self.buffer.len() as f32 / TARGET_SAMPLE_RATE as f32;
+        let samples = std::mem::take(&mut self.buffer);
+        self.chunk_rms_history.clear();
+        if dur < TAIL_MIN_SPEECH_SEC {
+            return None;
+        }
+        let uid = self.utterance_id;
+        self.utterance_id = self.utterance_id.wrapping_add(1).max(1);
+        self.adaptive.record_utterance(dur, true);
+        Some(CapturedSegment {
+            utterance_id: uid,
+            partial: false,
+            channel: self.channel,
+            sample_rate: TARGET_SAMPLE_RATE,
+            samples,
+            duration_sec: dur,
+        })
     }
 
     pub fn flush(&mut self, forced: bool) -> Option<CapturedSegment> {
@@ -562,6 +611,13 @@ impl CaptureSession {
                                 }
                             }
                             drop(stream);
+                            if stop_clone.load(Ordering::Relaxed) {
+                                if let Ok(mut s) = seg.lock() {
+                                    if let Some(captured) = s.flush_tail() {
+                                        let _ = segment_tx.send(captured);
+                                    }
+                                }
+                            }
                         }
                         Err(e) => {
                             if let Some(tx) = first_notify.take() {
@@ -678,6 +734,55 @@ mod tests {
         let cap = emitted.expect("should emit speech segment after silence");
         assert_eq!(cap.channel, SpeakerChannel::Them);
         assert!(cap.duration_sec >= 1.0);
+    }
+
+    #[test]
+    fn soft_merged_onset_expires_after_long_silence() {
+        let mut seg = SpeechSegmenter::new(SpeakerChannel::Them, 0.05, MaxSpeechMode::Auto);
+        let speech_chunk = vec![0.25f32; 1600]; // 100ms loud
+        let quiet_chunk = vec![0.001f32; 1600]; // 100ms silent
+        // Brief onset below min_speech_sec: soft-merged, nothing emitted.
+        for _ in 0..3 {
+            let (_, out) = seg.push_16k(&speech_chunk);
+            assert!(out.is_none());
+        }
+        // Long silence must expire the onset, not keep it for later speech.
+        for _ in 0..40 {
+            let (_, out) = seg.push_16k(&quiet_chunk);
+            assert!(out.is_none());
+        }
+        assert!(!seg.is_speaking());
+        // Fresh speech starts a clean segment (duration excludes the onset).
+        let mut emitted = None;
+        for _ in 0..10 {
+            let (_, out) = seg.push_16k(&speech_chunk);
+            if out.is_some() {
+                emitted = out;
+            }
+        }
+        for _ in 0..10 {
+            let (_, out) = seg.push_16k(&quiet_chunk);
+            if out.is_some() {
+                emitted = out;
+                break;
+            }
+        }
+        let cap = emitted.expect("fresh speech should emit after silence");
+        assert!(cap.duration_sec < 1.6, "stale onset leaked: {}", cap.duration_sec);
+    }
+
+    #[test]
+    fn flush_tail_emits_remaining_speech_on_stop() {
+        let mut seg = SpeechSegmenter::new(SpeakerChannel::Them, 0.05, MaxSpeechMode::Auto);
+        let speech_chunk = vec![0.25f32; 1600]; // 100ms loud
+        for _ in 0..4 {
+            let (_, out) = seg.push_16k(&speech_chunk);
+            assert!(out.is_none());
+        }
+        let tail = seg.flush_tail().expect("tail speech must not be lost");
+        assert!(!tail.partial);
+        assert!(tail.duration_sec >= TAIL_MIN_SPEECH_SEC);
+        assert!(seg.flush_tail().is_none());
     }
 
     #[test]

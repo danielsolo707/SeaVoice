@@ -1,5 +1,7 @@
 import { z } from "zod"
 
+export * from "./layout.js"
+
 // ── 3-Tier Compute Architecture ──
 
 export const ComputeTierSchema = z.enum(["local", "cloud-api", "cloud-gpu"])
