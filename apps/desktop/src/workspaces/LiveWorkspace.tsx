@@ -1,7 +1,7 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
-import { closeStalePartials, TtsQueue, wrapCueText, type ComputeTier } from "@seavoice/protocol"
+import { closeStalePartials, wrapCueText, type ComputeTier } from "@seavoice/protocol"
 import type { SettingsTab } from "../components/SettingsModal.js"
 import {
   DAEMON_BASE,
@@ -30,50 +30,6 @@ export function LiveWorkspace(props: Props) {
   const tf = (k: string, vars: Record<string, string>) =>
     Object.entries(vars).reduce((acc, [name, v]) => acc.replaceAll(`{${name}}`, v), props.t(k))
   const [showMore, setShowMore] = createSignal(false)
-  const [ttsOn, setTtsOn] = createSignal(localStorage.getItem("seavoice_tts") === "true")
-  const ttsQueue = new TtsQueue(
-    {
-      speak: (item, rate, onEnd) => {
-        if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
-          onEnd()
-          return
-        }
-        const langMap: Record<string, string> = {
-          fa: "fa-IR",
-          en: "en-US",
-          zh: "zh-CN",
-          ja: "ja-JP",
-          ko: "ko-KR",
-          de: "de-DE",
-          fr: "fr-FR",
-          es: "es-ES",
-          ar: "ar-SA",
-          ru: "ru-RU",
-        }
-        const utterance = new SpeechSynthesisUtterance(item.text)
-        utterance.lang = langMap[item.lang] ?? item.lang
-        const voice = window.speechSynthesis
-          .getVoices()
-          .find((candidate) => candidate.lang.toLowerCase().startsWith(item.lang))
-        if (voice) utterance.voice = voice
-        utterance.rate = rate
-        utterance.onend = onEnd
-        utterance.onerror = onEnd
-        window.speechSynthesis.speak(utterance)
-      },
-      cancel: () => {
-        if ("speechSynthesis" in window) window.speechSynthesis.cancel()
-      },
-    },
-    {
-      maxPending: 3,
-      onDuckChange: (ducking) => {
-        if (daemonOnline()) {
-          void daemon.audioDuck(ducking)
-        }
-      },
-    },
-  )
   const [listening, setListening] = createSignal(false)
   const [daemonOnline, setDaemonOnline] = createSignal(false)
   const [diagHint, setDiagHint] = createSignal("")
@@ -191,28 +147,6 @@ export function LiveWorkspace(props: Props) {
 
   const effectivePipe = () => props.pipeSummary ?? pipeCfg()
 
-  const stopTts = () => {
-    ttsQueue.clear()
-  }
-
-  const speakTranslation = (line: LiveCue) => {
-    if (!ttsOn() || line.partial || !line.translation.trim()) return
-    const target = (effectivePipe().target_language || "en").toLowerCase()
-    ttsQueue.enqueue({ id: line.id, text: line.translation, lang: target })
-  }
-
-  const toggleTts = () => {
-    const next = !ttsOn()
-    if (next && (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined")) {
-      props.onToast(props.t("live_tts_unavailable"))
-      return
-    }
-    setTtsOn(next)
-    localStorage.setItem("seavoice_tts", String(next))
-    if (!next) stopTts()
-    props.onToast(props.t(next ? "live_tts_on" : "live_tts_off"))
-  }
-
   onMount(() => {
     let disposed = false
     let diagTimer: ReturnType<typeof setInterval> | undefined
@@ -245,7 +179,6 @@ export function LiveWorkspace(props: Props) {
       if (silenceTimer) clearInterval(silenceTimer)
       telEs?.close()
       evEs?.close()
-      stopTts()
       window.removeEventListener("keydown", onKey)
     })
 
@@ -316,10 +249,8 @@ export function LiveWorkspace(props: Props) {
         const line = { ...parsed, updated_at: Date.now() }
         if (line.id === 0 && line.lang === "clear") {
           setFeed([])
-          ttsQueue.resetHistory()
           return
         }
-        speakTranslation(line)
         setFeed((prev) => {
           const idx = prev.findIndex((x) => x.id === line.id)
           if (idx >= 0) {
@@ -341,7 +272,6 @@ export function LiveWorkspace(props: Props) {
     }
     if (listening()) {
       const stopRes = await daemon.liveStop()
-      stopTts()
       setListening(false)
       setRmsLevel(0)
       setSpeaking(false)
@@ -490,7 +420,6 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
 
   const clearFeed = async () => {
     setFeed([])
-    ttsQueue.resetHistory()
     if (daemonOnline()) {
       await daemon.liveClear()
     }
@@ -709,19 +638,6 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                 onClick={() => void unlockOverlayNow()}
               >
                 {props.t("live_unlock_overlay")}
-              </button>
-            </Show>
-
-            <Show when={showMore()}>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={ttsOn()}
-                title={props.t("live_tts_hint")}
-                class={`${glassClass(ttsOn() ? "mint" : "white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                onClick={toggleTts}
-              >
-                {props.t("live_tts")}: {ttsOn() ? "ON" : "OFF"}
               </button>
             </Show>
 
