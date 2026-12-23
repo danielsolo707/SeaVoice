@@ -213,7 +213,12 @@ export function LiveWorkspace(props: Props) {
 
       telEs = new EventSource(`${DAEMON_BASE}/api/telemetry`)
       telEs.onmessage = (ev) => {
-        const tel = JSON.parse(ev.data) as AudioTelemetry
+        let tel: AudioTelemetry
+        try {
+          tel = JSON.parse(ev.data) as AudioTelemetry
+        } catch {
+          return
+        }
         setRmsLevel(Math.min(100, Math.round(tel.rms * 350)))
         if (typeof tel.dbfs === "number") setDbfs(Math.round(tel.dbfs))
         if (typeof tel.peak_dbfs === "number") {
@@ -225,7 +230,13 @@ export function LiveWorkspace(props: Props) {
 
       evEs = new EventSource(`${DAEMON_BASE}/api/events`)
       evEs.onmessage = (ev) => {
-        const line = { ...(JSON.parse(ev.data) as LiveCue), updated_at: Date.now() }
+        let parsed: LiveCue
+        try {
+          parsed = JSON.parse(ev.data) as LiveCue
+        } catch {
+          return
+        }
+        const line = { ...parsed, updated_at: Date.now() }
         if (line.id === 0 && line.lang === "clear") {
           setFeed([])
           spokenCues.clear()

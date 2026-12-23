@@ -139,7 +139,33 @@ impl HypothesisBuffer {
             .zip(hyp[..n].iter())
             .take_while(|(a, b)| normalize_token(a) == normalize_token(b))
             .count();
-        &hyp[matched..]
+        if matched > 0 {
+            return &hyp[matched..];
+        }
+        // Revision-safe fallback: if ASR revised the first word(s) of the current
+        // utterance (e.g. "I think we should" -> "We think we should leave"),
+        // align the confirmed suffix against an early anchor inside `hyp` so
+        // already-confirmed tokens are never duplicated.
+        if self.confirmed.len() >= 2 && hyp.len() >= 2 {
+            let max_tail = self.confirmed.len().min(hyp.len());
+            for tail_len in (2..=max_tail).rev() {
+                let c_start = self.confirmed.len() - tail_len;
+                let max_h_start = (hyp.len() - tail_len).min(3);
+                for h_start in 0..=max_h_start {
+                    let all_match = self.confirmed[c_start..]
+                        .iter()
+                        .zip(hyp[h_start..h_start + tail_len].iter())
+                        .all(|(a, b)| {
+                            let na = normalize_token(a);
+                            !na.is_empty() && na == normalize_token(b)
+                        });
+                    if all_match {
+                        return &hyp[h_start + tail_len..];
+                    }
+                }
+            }
+        }
+        hyp
     }
 }
 
@@ -254,20 +280,61 @@ pub fn is_likely_mic_echo(
 
 // ── 4. Secret Redactor ──
 
+pub const REDACT_MAX_ERROR_CHARS: usize = 4_096;
+
 pub fn redact_secrets(input: &str) -> String {
     static RE_SK: OnceLock<Regex> = OnceLock::new();
+    static RE_AIZA: OnceLock<Regex> = OnceLock::new();
+    static RE_GSK: OnceLock<Regex> = OnceLock::new();
     static RE_BEARER: OnceLock<Regex> = OnceLock::new();
+    static RE_TOKEN: OnceLock<Regex> = OnceLock::new();
+    static RE_XAPIKEY: OnceLock<Regex> = OnceLock::new();
     static RE_URL: OnceLock<Regex> = OnceLock::new();
 
-    let sk = RE_SK.get_or_init(|| Regex::new(r"\bsk-[A-Za-z0-9_-]{12,}\b").unwrap());
+    // Match non-alphanumeric boundary (unlike `\b`, allows `_` such as `ERR_sk-...`).
+    let sk = RE_SK.get_or_init(|| Regex::new(r"(?i)(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{12,}").unwrap());
+    let aiza = RE_AIZA.get_or_init(|| Regex::new(r"(^|[^A-Za-z0-9])AIza[A-Za-z0-9_-]{20,}").unwrap());
+    let gsk = RE_GSK.get_or_init(|| Regex::new(r"(?i)(^|[^A-Za-z0-9])gsk_[A-Za-z0-9_-]{12,}").unwrap());
     let bearer =
         RE_BEARER.get_or_init(|| Regex::new(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}").unwrap());
+    let token =
+        RE_TOKEN.get_or_init(|| Regex::new(r"(?i)\b(Token\s+)[A-Za-z0-9._~+/=-]{8,}").unwrap());
+    let xapikey = RE_XAPIKEY.get_or_init(|| {
+        Regex::new(r#"(?i)(x-api-key["']?\s*[:=]\s*["']?)[A-Za-z0-9._~+/=-]{8,}"#).unwrap()
+    });
     let url = RE_URL
         .get_or_init(|| Regex::new(r"(?i)([a-z][a-z0-9+.-]*://[^/\s:@]+:)([^/\s@]+)(@)").unwrap());
 
-    let s1 = sk.replace_all(input, "sk-***");
-    let s2 = bearer.replace_all(&s1, "${1}***");
-    url.replace_all(&s2, "${1}***${3}").into_owned()
+    let s1 = sk.replace_all(input, "${1}sk-***");
+    let s2 = aiza.replace_all(&s1, "${1}AIza***");
+    let s3 = gsk.replace_all(&s2, "${1}gsk_***");
+    let s4 = bearer.replace_all(&s3, "${1}***");
+    let s5 = token.replace_all(&s4, "${1}***");
+    let s6 = xapikey.replace_all(&s5, "${1}***");
+    url.replace_all(&s6, "${1}***${3}").into_owned()
+}
+
+/// Scrub secrets from an untrusted error/body string and cap its returned length.
+/// Scans up to 16 KiB before truncating so keys straddling the output cap are
+/// still masked instead of leaking a prefix.
+pub fn redact_and_truncate(input: &str, max_chars: usize) -> String {
+    let scan_limit = max_chars.max(1).saturating_mul(4).max(16_384);
+    let was_huge = input.chars().count() > scan_limit;
+    let slice = match input.char_indices().nth(scan_limit) {
+        Some((idx, _)) => &input[..idx],
+        None => input,
+    };
+    let clean = redact_secrets(slice);
+    let char_count = clean.chars().count();
+    if char_count <= max_chars && !was_huge {
+        return clean;
+    }
+    let cut = clean
+        .char_indices()
+        .nth(max_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(clean.len());
+    format!("{}…[truncated]", &clean[..cut])
 }
 
 // ── 5. Battle-Tested ASR Hallucination, Noise & Repetition Filter (ported from LiveTranslate) ──
@@ -384,9 +451,21 @@ pub fn has_repeated_chars(text: &str, min_run: usize) -> bool {
 }
 
 /// Detects LLM or ASR decoder repetition loops (e.g. a 5+ char phrase repeating 3+ times consecutively).
+/// Scans only the trailing 2,000-char window so streaming checks remain sub-millisecond even on large outputs.
 pub fn detect_repetition_loop(text: &str) -> bool {
     let trimmed = text.trim();
-    let padded = format!("{trimmed} ");
+    let tail = if trimmed.chars().count() > 2_000 {
+        let skip = trimmed.chars().count() - 2_000;
+        let start_byte = trimmed
+            .char_indices()
+            .nth(skip)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        &trimmed[start_byte..]
+    } else {
+        trimmed
+    };
+    let padded = format!("{tail} ");
     let chars: Vec<char> = padded.chars().collect();
     let n = chars.len();
     if n < 18 {
@@ -667,6 +746,46 @@ mod tests {
         assert!(!out.contains("tok_supersecret"));
         assert!(!out.contains("secretpass"));
         assert!(out.contains("127.0.0.1:7890"));
+        // Regression: underscore boundary, Google, Groq, Deepgram Token, x-api-key
+        let extra = redact_secrets(
+            "ERR_sk-proj-SECRETKEY1234567890_x AIzaSyA123456789012345678901234567890 gsk_1234567890abcdefghijklmnop Authorization: Token dg_secret_123456789 x-api-key: anthropic_secret_98765",
+        );
+        assert!(!extra.contains("SECRETKEY1234567890"));
+        assert!(!extra.contains("AIzaSyA1234"));
+        assert!(!extra.contains("gsk_123456"));
+        assert!(!extra.contains("dg_secret_123456789"));
+        assert!(!extra.contains("anthropic_secret_98765"));
+
+        let huge = format!("ERR_sk-proj-SECRET999999999999 {}", "X".repeat(200_000));
+        let capped = redact_and_truncate(&huge, 128);
+        assert!(!capped.contains("SECRET999999999999"));
+        assert!(capped.ends_with("…[truncated]"));
+        assert!(capped.chars().count() < 200);
+    }
+
+    #[test]
+    fn local_agreement_handles_word1_revision_without_duplication() {
+        let mut hb = HypothesisBuffer::new();
+        assert!(hb.insert(&tokenize("I think we should go")).is_empty());
+        let c1 = hb.insert(&tokenize("I think we should leave"));
+        assert_eq!(detokenize(&c1), "I think we should");
+        let c2 = hb.insert(&tokenize("We think we should leave now"));
+        let tail = hb.flush();
+        let combined = format!("{} {} {}", detokenize(&c1), detokenize(&c2), detokenize(&tail));
+        assert_eq!(combined.matches("think").count(), 1, "duplicated: {combined}");
+        assert_eq!(hb.confirmed_text(), "I think we should leave now");
+    }
+
+    #[test]
+    fn repetition_loop_stays_fast_on_huge_text() {
+        let big = "abcdefghijklmnop".repeat(2_000);
+        assert!(detect_repetition_loop(&big));
+        let non_rep: String = (0..30_000)
+            .map(|i| (b'a' + (((i * 37 + 13) ^ (i >> 3)) % 26) as u8) as char)
+            .collect();
+        let t0 = std::time::Instant::now();
+        assert!(!detect_repetition_loop(&non_rep));
+        assert!(t0.elapsed().as_millis() < 15);
     }
 
     #[test]

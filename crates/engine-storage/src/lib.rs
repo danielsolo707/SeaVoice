@@ -326,7 +326,14 @@ pub fn render_srt(entries: &[TranscriptEntry]) -> String {
     let mut out = String::new();
     for (i, e) in entries.iter().enumerate() {
         let start = (e.ts - origin).max(0.0);
-        let end = start + e.dur.max(1.2);
+        let mut end = start + e.dur.max(1.2);
+        // Prevent overlapping cues when dialogue cadence is faster than `dur`.
+        if let Some(next) = entries.get(i + 1) {
+            let next_start = (next.ts - origin).max(start);
+            if next_start > start + 0.35 && end > next_start - 0.05 {
+                end = next_start - 0.05;
+            }
+        }
         out.push_str(&format!("{}\n{} --> {}\n", i + 1, format_srt_ts(start), format_srt_ts(end)));
         if !e.translation.is_empty() {
             out.push_str(&e.translation);
@@ -393,5 +400,12 @@ mod tests {
         let md = render_markdown("Product Kickoff", &entries, &store.get_chapters(sid).unwrap());
         assert!(md.contains("## Chapters"));
         assert!(md.contains("**You**"));
+
+        // Non-overlapping SRT clamp when utterances are 1.0s apart with 2.5s dur
+        let sid2 = store.new_session("Fast Dialogue", "live", 2000.0).unwrap();
+        store.add_entry(sid2, 2000.0, 2.5, "them", "en", "First line", "خط اول").unwrap();
+        store.add_entry(sid2, 2001.0, 2.5, "them", "en", "Second line", "خط دوم").unwrap();
+        let srt2 = render_srt(&store.get_entries(sid2).unwrap());
+        assert!(srt2.contains("00:00:00,000 --> 00:00:00,950"), "expected clamped end timestamp, got:\n{srt2}");
     }
 }

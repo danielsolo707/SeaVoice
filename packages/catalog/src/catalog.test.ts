@@ -63,4 +63,8 @@ describe("stress-test robustness fixes", () => {
     const mockFetch: typeof fetch = (async () => new Response("null", { status: 200 })) as unknown as typeof fetch
     expect(await fetchModelsDevCatalog(mockFetch)).toEqual([])
   })
+
+  test("no catalog entry references deleted uv-gpu-worker runtime", () => {
+    expect(LOCAL_MODEL_CATALOG.some((m) => (m.runtime as string) === "uv-gpu-worker")).toBe(false)
+  })
 })

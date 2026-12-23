@@ -100,7 +100,9 @@ pub fn list_audio_devices() -> Vec<AudioDeviceInfo> {
     out
 }
 
-/// Downmix interleaved PCM to mono and resample linearly to 16kHz.
+/// Downmix interleaved PCM to mono and resample to 16kHz.
+/// Uses a Blackman-windowed sinc anti-aliasing low-pass filter when downsampling
+/// so high-frequency energy (e.g. >8 kHz on 48 kHz media) does not alias into speech.
 pub fn downmix_and_resample_16k(interleaved: &[f32], channels: usize, src_rate: u32) -> Vec<f32> {
     if interleaved.is_empty() || channels == 0 || src_rate == 0 {
         return Vec::new();
@@ -120,13 +122,45 @@ pub fn downmix_and_resample_16k(interleaved: &[f32], channels: usize, src_rate: 
     let ratio = src_rate as f64 / TARGET_SAMPLE_RATE as f64;
     let out_len = ((mono.len() as f64) / ratio).floor() as usize;
     let mut resampled = Vec::with_capacity(out_len);
+    if src_rate < TARGET_SAMPLE_RATE {
+        for i in 0..out_len {
+            let pos = i as f64 * ratio;
+            let idx = pos as usize;
+            let frac = (pos - idx as f64) as f32;
+            let a = mono[idx];
+            let b = mono.get(idx + 1).copied().unwrap_or(a);
+            resampled.push(a + (b - a) * frac);
+        }
+        return resampled;
+    }
+    // Cutoff slightly below output Nyquist (7.0 kHz for 16 kHz output).
+    let fc = 0.43 / ratio;
+    let half_taps = (12.0 * ratio).ceil().clamp(16.0, 48.0) as isize;
+    let max_idx = (mono.len() - 1) as isize;
+    let pi = std::f64::consts::PI;
+    let two_pi = 2.0 * pi;
+    let inv_half = 1.0 / half_taps as f64;
     for i in 0..out_len {
-        let pos = i as f64 * ratio;
-        let idx = pos as usize;
-        let frac = (pos - idx as f64) as f32;
-        let a = mono[idx];
-        let b = mono.get(idx + 1).copied().unwrap_or(a);
-        resampled.push(a + (b - a) * frac);
+        let center = i as f64 * ratio;
+        let base = center.floor() as isize;
+        let mut acc = 0.0f64;
+        let mut w_sum = 0.0f64;
+        for k in (base - half_taps)..=(base + half_taps) {
+            let d = k as f64 - center;
+            if d.abs() > half_taps as f64 {
+                continue;
+            }
+            let x = two_pi * fc * d;
+            let sinc = if x.abs() < 1e-8 { 1.0 } else { x.sin() / x };
+            // Blackman window over [-half_taps, +half_taps]
+            let u = 0.5 * (d * inv_half + 1.0);
+            let win = 0.42 - 0.5 * (two_pi * u).cos() + 0.08 * (2.0 * two_pi * u).cos();
+            let w = sinc * win;
+            let s_idx = k.clamp(0, max_idx) as usize;
+            acc += mono[s_idx] as f64 * w;
+            w_sum += w;
+        }
+        resampled.push(if w_sum > 1e-12 { (acc / w_sum) as f32 } else { 0.0 });
     }
     resampled
 }
@@ -159,6 +193,19 @@ pub fn rms_to_dbfs(rms: f32) -> f32 {
 pub const SOFT_MERGE_MAX_SILENCE_SEC: f32 = 1.5;
 /// Minimum tail speech emitted on capture stop.
 pub const TAIL_MIN_SPEECH_SEC: f32 = 0.20;
+/// Trailing silence kept at the end of a finalized segment as ASR post-roll pad.
+pub const TRAILING_SILENCE_PAD_SEC: f32 = 0.15;
+/// Safe default RMS energy threshold when caller passes NaN/non-finite/non-positive values.
+pub const DEFAULT_ENERGY_THRESHOLD: f32 = 0.03;
+
+/// Sanitize caller-supplied RMS threshold so NaN never deafens VAD and 0.0 never triggers on digital silence.
+pub fn sanitize_energy_threshold(raw: f32) -> f32 {
+    if !raw.is_finite() || raw <= 0.0 {
+        DEFAULT_ENERGY_THRESHOLD
+    } else {
+        raw.clamp(0.001, 0.95)
+    }
+}
 
 /// Stateful speech segmenter combining energy VAD + LiveTranslate's Progressive Silence,
 /// Adaptive Silence (P75), Backtrack Valley Split, and Short-Segment Soft-Merge.
@@ -173,6 +220,8 @@ pub struct SpeechSegmenter {
     chunk_rms_history: Vec<(usize, f32)>,
     pause_history_sec: Vec<f32>,
     speaking: bool,
+    /// Actual voiced samples accumulated in `buffer` (excludes trailing silence padding).
+    speech_samples: usize,
     silence_samples: usize,
     /// Silence accumulated while a soft-merged short onset waits in buffer.
     soft_merge_silence_samples: usize,
@@ -185,7 +234,7 @@ impl SpeechSegmenter {
     pub fn new(channel: SpeakerChannel, energy_threshold: f32, mode: MaxSpeechMode) -> Self {
         Self {
             channel,
-            energy_threshold,
+            energy_threshold: sanitize_energy_threshold(energy_threshold),
             silence_limit_sec: 0.70,
             partial_interval_sec: 1.2,
             adaptive: AdaptiveMaxSpeech::new(mode, 0.5, 6.5),
@@ -194,6 +243,7 @@ impl SpeechSegmenter {
             chunk_rms_history: Vec::new(),
             pause_history_sec: Vec::new(),
             speaking: false,
+            speech_samples: 0,
             silence_samples: 0,
             soft_merge_silence_samples: 0,
             utterance_id: 1,
@@ -251,6 +301,7 @@ impl SpeechSegmenter {
             self.speaking = true;
             self.silence_samples = 0;
             self.soft_merge_silence_samples = 0;
+            self.speech_samples += chunk.len();
             self.buffer.extend_from_slice(chunk);
             self.chunk_rms_history.push((self.buffer.len(), rms));
         } else if self.speaking {
@@ -272,6 +323,7 @@ impl SpeechSegmenter {
             {
                 self.buffer.clear();
                 self.chunk_rms_history.clear();
+                self.speech_samples = 0;
                 self.soft_merge_silence_samples = 0;
                 self.last_partial_samples = 0;
             }
@@ -330,7 +382,9 @@ impl SpeechSegmenter {
                 let tail = self.buffer.split_off(cut);
                 let head = std::mem::replace(&mut self.buffer, tail);
                 self.chunk_rms_history.clear();
+                self.speech_samples = self.buffer.len();
                 self.silence_samples = 0;
+                self.soft_merge_silence_samples = 0;
                 self.last_partial_samples = 0;
                 let dur = head.len() as f32 / TARGET_SAMPLE_RATE as f32;
                 let uid = self.utterance_id;
@@ -357,10 +411,12 @@ impl SpeechSegmenter {
         self.silence_samples = 0;
         self.soft_merge_silence_samples = 0;
         self.last_partial_samples = 0;
+        let speech_dur = self.speech_samples as f32 / TARGET_SAMPLE_RATE as f32;
+        self.speech_samples = 0;
         let dur = self.buffer.len() as f32 / TARGET_SAMPLE_RATE as f32;
         let samples = std::mem::take(&mut self.buffer);
         self.chunk_rms_history.clear();
-        if dur < TAIL_MIN_SPEECH_SEC {
+        if speech_dur < TAIL_MIN_SPEECH_SEC {
             return None;
         }
         let uid = self.utterance_id;
@@ -377,21 +433,40 @@ impl SpeechSegmenter {
     }
 
     pub fn flush(&mut self, forced: bool) -> Option<CapturedSegment> {
+        let trailing_silence = self.silence_samples;
+        let speech_dur = self.speech_samples as f32 / TARGET_SAMPLE_RATE as f32;
         self.speaking = false;
         self.silence_samples = 0;
         self.last_partial_samples = 0;
-        let dur = self.buffer.len() as f32 / TARGET_SAMPLE_RATE as f32;
-        // Short-segment soft merge (LiveTranslate pattern): keep brief onset in buffer instead of discarding
-        if !forced && dur < self.adaptive.min_speech_sec {
+        // Short-segment soft merge (LiveTranslate pattern): judge against ACTUAL voiced
+        // duration (not trailing silence padding), keep the voiced onset in buffer, and
+        // preserve elapsed silence so it expires cleanly after SOFT_MERGE_MAX_SILENCE_SEC.
+        if !forced && speech_dur < self.adaptive.min_speech_sec {
+            let voiced_len = self.buffer.len().saturating_sub(trailing_silence);
+            self.buffer.truncate(voiced_len);
+            self.chunk_rms_history.retain(|(pos, _)| *pos <= voiced_len);
+            self.soft_merge_silence_samples = trailing_silence;
             if self.buffer.len() > TARGET_SAMPLE_RATE as usize {
                 self.buffer.clear();
                 self.chunk_rms_history.clear();
+                self.speech_samples = 0;
+                self.soft_merge_silence_samples = 0;
             }
             return None;
         }
-        let samples = std::mem::take(&mut self.buffer);
+        let mut samples = std::mem::take(&mut self.buffer);
         self.chunk_rms_history.clear();
-        if dur < self.adaptive.min_speech_sec {
+        self.speech_samples = 0;
+        self.soft_merge_silence_samples = 0;
+        if !forced && trailing_silence > 0 {
+            let pad = (TRAILING_SILENCE_PAD_SEC * TARGET_SAMPLE_RATE as f32) as usize;
+            if trailing_silence > pad {
+                let keep = samples.len().saturating_sub(trailing_silence - pad);
+                samples.truncate(keep);
+            }
+        }
+        let dur = samples.len() as f32 / TARGET_SAMPLE_RATE as f32;
+        if speech_dur < self.adaptive.min_speech_sec {
             return None;
         }
         let uid = self.utterance_id;
@@ -783,6 +858,32 @@ mod tests {
         assert!(!tail.partial);
         assert!(tail.duration_sec >= TAIL_MIN_SPEECH_SEC);
         assert!(seg.flush_tail().is_none());
+    }
+
+    #[test]
+    fn resampler_attenuates_stopband_aliasing_48k_to_16k() {
+        let src_rate = 48_000u32;
+        let sine: Vec<f32> = (0..src_rate)
+            .map(|i| (2.0 * std::f32::consts::PI * 12_000.0 * i as f32 / src_rate as f32).sin())
+            .collect();
+        let down = downmix_and_resample_16k(&sine, 1, src_rate);
+        let (orig_rms, _) = compute_rms_peak(&sine);
+        let (alias_rms, _) = compute_rms_peak(&down[100..down.len() - 100]);
+        assert!(
+            alias_rms / orig_rms < 0.02,
+            "excessive 12kHz aliasing: {:.2}%",
+            (alias_rms / orig_rms) * 100.0
+        );
+    }
+
+    #[test]
+    fn energy_threshold_sanitizes_nan_and_zero() {
+        let mut seg = SpeechSegmenter::new(SpeakerChannel::Them, f32::NAN, MaxSpeechMode::Auto);
+        let (tel, _) = seg.push_16k(&vec![0.25f32; 1600]);
+        assert!(tel.speaking);
+        let mut zero_seg = SpeechSegmenter::new(SpeakerChannel::Them, 0.0, MaxSpeechMode::Auto);
+        let (tel0, _) = zero_seg.push_16k(&vec![0.0f32; 1600]);
+        assert!(!tel0.speaking);
     }
 
     #[test]

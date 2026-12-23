@@ -233,10 +233,10 @@ impl DaemonState {
             Some(p) => SeaVoiceStore::open(p)?,
             None => SeaVoiceStore::open_in_memory()?,
         };
-        let (tx, _) = broadcast::channel(64);
-        let (telemetry_tx, _) = broadcast::channel(64);
-        let (segment_tx, _) = broadcast::channel(32);
-        let (download_tx, _) = broadcast::channel(64);
+    let (tx, _) = broadcast::channel(256);
+    let (telemetry_tx, _) = broadcast::channel(64);
+    let (segment_tx, _) = broadcast::channel(128);
+    let (download_tx, _) = broadcast::channel(64);
         let http = reqwest::Client::builder()
             .user_agent("SeaVoice/0.1")
             .timeout(Duration::from_secs(20))
@@ -350,6 +350,10 @@ impl DaemonState {
     }
 
     pub fn record_and_broadcast(&self, line: LiveSubtitleLine) {
+        self.record_and_broadcast_timed(line, 2.5);
+    }
+
+    pub fn record_and_broadcast_timed(&self, line: LiveSubtitleLine, duration_sec: f64) {
         let privacy_mode = self.pipeline_cfg.lock().privacy_mode;
         if !line.partial && !privacy_mode {
             let sid = {
@@ -368,10 +372,15 @@ impl DaemonState {
                 }
             };
             if let Some(session_id) = sid {
+                let dur = if duration_sec.is_finite() && duration_sec > 0.0 {
+                    duration_sec.clamp(0.3, 30.0)
+                } else {
+                    2.5
+                };
                 let _ = self.store.lock().add_entry(
                     session_id,
                     unix_now(),
-                    2.5,
+                    dur,
                     &line.speaker,
                     &line.lang,
                     &line.original,
@@ -392,6 +401,41 @@ impl DaemonState {
             }
         }
         let _ = self.tx.send(line);
+    }
+
+    /// Collect all finalized entries for the active DB session (never truncated at 200 lines),
+    /// falling back to the in-memory `recent` buffer when no DB session exists (e.g. privacy mode).
+    pub fn active_session_entries(&self) -> Vec<engine_storage::TranscriptEntry> {
+        let sid = self.capture.lock().active_session_id;
+        if let Some(session_id) = sid {
+            if let Ok(entries) = self.store.lock().get_entries(session_id) {
+                if !entries.is_empty() {
+                    return entries;
+                }
+            }
+        }
+        let base_ts = unix_now();
+        let finals: Vec<LiveSubtitleLine> = self
+            .recent
+            .lock()
+            .iter()
+            .filter(|l| !l.partial && l.id != 0 && !l.original.trim().is_empty())
+            .cloned()
+            .collect();
+        finals
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| engine_storage::TranscriptEntry {
+                id: l.id as i64,
+                session_id: sid.unwrap_or(0),
+                ts: base_ts + (i as f64) * 3.0,
+                dur: 2.5,
+                speaker: l.speaker,
+                lang: l.lang,
+                original: l.original,
+                translation: l.translation,
+            })
+            .collect()
     }
 }
 
@@ -432,7 +476,19 @@ pub fn spawn_live_pipeline(state: Arc<DaemonState>) {
                     )
                     .await
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!("Live ASR pipeline lagged and dropped {skipped} audio segment(s)");
+                    state.log_event(
+                        "warn",
+                        "audio",
+                        format!("Dropped {skipped} queued audio segment(s) because ASR fell behind"),
+                        None,
+                        Some("Switch to a faster speech model or enable GPU acceleration.".into()),
+                    );
+                    hyp_them.reset();
+                    hyp_you.reset();
+                    continue;
+                }
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -639,18 +695,12 @@ async fn api_live_export(
         return code.into_response();
     }
     let fmt = p.format.unwrap_or_else(|| "srt".into());
-    let lines: Vec<LiveSubtitleLine> = st
-        .recent
-        .lock()
-        .iter()
-        .filter(|l| !l.partial && l.id != 0 && !l.original.trim().is_empty())
-        .cloned()
-        .collect();
-    let content = live_pro::export_lines_format(&lines, &fmt);
+    let entries = st.active_session_entries();
+    let content = live_pro::export_entries_format(&entries, &fmt);
     Json(json!({
         "ok": true,
         "format": fmt,
-        "count": lines.len(),
+        "count": entries.len(),
         "content": content,
     }))
     .into_response()
@@ -967,5 +1017,157 @@ mod tests {
         assert_eq!(parsed[0].quantization.as_deref(), Some("Q3_K_L"));
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn sse_preserves_split_utf8_and_aborts_repetition_loop() {
+        use axum::body::{Body, Bytes};
+        use std::sync::atomic::AtomicUsize;
+
+        let chunks_sent = Arc::new(AtomicUsize::new(0));
+        let counter = chunks_sent.clone();
+        let mock = Router::new()
+            .route(
+                "/utf8/chat/completions",
+                post(|| async {
+                    let line = "data: {\"choices\":[{\"delta\":{\"content\":\"سلام دنیا 你好世界 🔥\"}}]}\n\n";
+                    let mut parts: Vec<Result<Bytes, std::io::Error>> = line
+                        .as_bytes()
+                        .to_vec()
+                        .into_iter()
+                        .map(|b| Ok(Bytes::from(vec![b])))
+                        .collect();
+                    parts.push(Ok(Bytes::from_static(b"data: [DONE]\n\n")));
+                    Response::builder()
+                        .header(header::CONTENT_TYPE, "text/event-stream")
+                        .body(Body::from_stream(futures_util::stream::iter(parts)))
+                        .unwrap()
+                }),
+            )
+            .route(
+                "/loop/chat/completions",
+                post(move || {
+                    let c = counter.clone();
+                    async move {
+                        let s = futures_util::stream::unfold(0usize, move |i| {
+                            let c2 = c.clone();
+                            async move {
+                                if i >= 40 {
+                                    return None;
+                                }
+                                c2.fetch_add(1, Ordering::Relaxed);
+                                tokio::time::sleep(Duration::from_millis(8)).await;
+                                Some((
+                                    Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                                        b"data: {\"choices\":[{\"delta\":{\"content\":\"hello world \"}}]}\n\n",
+                                    )),
+                                    i + 1,
+                                ))
+                            }
+                        });
+                        Response::builder()
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from_stream(s))
+                            .unwrap()
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("seavoice_sse_utf8_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = DaemonState::new(Some(dir.join("db.sqlite")), false).unwrap();
+        let cred_utf8: ProviderCredential = serde_json::from_value(json!({
+            "provider_id": "openai-compatible",
+            "api_key": "dummy",
+            "base_url": format!("http://{addr}/utf8"),
+            "default_model": "mock"
+        }))
+        .unwrap();
+        st.vault.set_provider(&cred_utf8).unwrap();
+        {
+            let mut c = st.pipeline_cfg.lock();
+            c.translation_provider_id = "openai-compatible".into();
+            c.translation_model = "mock".into();
+            c.streaming = true;
+        }
+        let (tr, _, _) = live_pro::translate_with_streaming_and_context(
+            &st, 1, "them", "Hello", "en", "fa", &[], "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(tr, "سلام دنیا 你好世界 🔥");
+        assert!(!tr.contains('\u{FFFD}'));
+
+        let cred_loop: ProviderCredential = serde_json::from_value(json!({
+            "provider_id": "openai-compatible",
+            "api_key": "dummy",
+            "base_url": format!("http://{addr}/loop"),
+            "default_model": "mock"
+        }))
+        .unwrap();
+        st.vault.set_provider(&cred_loop).unwrap();
+        st.translation_cache.lock().clear();
+        chunks_sent.store(0, Ordering::Relaxed);
+        let loop_res = live_pro::translate_with_streaming_and_context(
+            &st, 2, "them", "Loop test", "en", "fa", &[], "",
+        )
+        .await;
+        assert!(loop_res.is_err());
+        assert!(chunks_sent.load(Ordering::Relaxed) < 25, "outer SSE loop did not abort early");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn vault_key_never_leaks_to_override_base_url_and_export_keeps_full_session() {
+        let dir = std::env::temp_dir().join(format!("seavoice_vault_export_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = DaemonState::new(Some(dir.join("db.sqlite")), false).unwrap();
+        let cred: ProviderCredential = serde_json::from_value(json!({
+            "provider_id": "openai",
+            "api_key": "sk-proj-VAULTSECRET999999999"
+        }))
+        .unwrap();
+        st.vault.set_provider(&cred).unwrap();
+        let req = TranslateApiReq {
+            provider_id: "openai".into(),
+            model: Some("gpt-4o-mini".into()),
+            base_url: Some("http://127.0.0.1:1/v1".into()),
+            api_key: None,
+            text: "hi".into(),
+            source_lang: Some("en".into()),
+            target_lang: "fa".into(),
+            glossary: None,
+            publish: Some(false),
+        };
+        let err = execute_translation(&st, &req).await.unwrap_err();
+        assert!(err.contains("Refusing to send stored vault API key"), "unexpected error: {err}");
+
+        for i in 1..=260u64 {
+            st.record_and_broadcast_timed(
+                LiveSubtitleLine {
+                    id: i,
+                    speaker: "them".into(),
+                    original: format!("Subtitle {i}"),
+                    translation: format!("زیرنویس {i}"),
+                    lang: "en".into(),
+                    partial: false,
+                },
+                1.2,
+            );
+        }
+        let entries = st.active_session_entries();
+        assert_eq!(entries.len(), 260);
+        let srt = live_pro::export_entries_format(&entries, "srt");
+        assert!(srt.contains("Subtitle 1\n"));
+        assert!(srt.contains("Subtitle 260\n"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

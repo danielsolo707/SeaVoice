@@ -27,7 +27,18 @@ pub(crate) async fn api_live_summarize(
         .and_then(|b| b.0.target_lang)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| st.pipeline_cfg.lock().target_language.clone());
-    let lines = st.recent.lock().clone();
+    let lines: Vec<LiveSubtitleLine> = st
+        .active_session_entries()
+        .into_iter()
+        .map(|e| LiveSubtitleLine {
+            id: e.id as u64,
+            speaker: e.speaker,
+            original: e.original,
+            translation: e.translation,
+            lang: e.lang,
+            partial: false,
+        })
+        .collect();
     Json(live_pro::summarize_live_lines(&st, &lines, &tgt).await).into_response()
 }
 

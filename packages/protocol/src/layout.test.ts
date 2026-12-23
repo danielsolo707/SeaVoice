@@ -106,4 +106,14 @@ describe("wrapCueText (wall-of-text guard)", () => {
       expect([...line].length).toBeLessThanOrEqual(MAX_CUE_LINE_CHARS)
     }
   })
+
+  test("preserves mixed RTL+LTR tokens, drops invisible-only text, and caps runaway walls", () => {
+    const mixed = "نسخه v0.2.0 در تاریخ 2026/12/23 ساعت 23:30 روی پورت http://127.0.0.1:8787 اجرا شد و خطای HTTP 502 داد!"
+    const wrapped = wrapCueText(mixed)
+    expect(wrapped.join(" ").split(/\s+/)).toEqual(mixed.split(/\s+/))
+    expect(wrapCueText("   \u200b\u200c\u200f   ")).toEqual([])
+    const wall = wrapCueText("word ".repeat(2000))
+    expect(wall.length).toBeLessThanOrEqual(3)
+    expect(wall[wall.length - 1].length).toBeLessThanOrEqual(MAX_CUE_LINE_CHARS)
+  })
 })

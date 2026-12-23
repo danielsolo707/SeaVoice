@@ -41,16 +41,7 @@ function FloatingOverlay() {
   const [editMode, setEditMode] = createSignal(false)
   const [silentHidden, setSilentHidden] = createSignal(false)
   const [listening, setListening] = createSignal(false)
-  const [lines, setLines] = createSignal<LiveLine[]>([
-    {
-      id: 1,
-      lang: "EN",
-      original: "SeaVoice Movie Glass Subtitles ready",
-      translation: "شیشه زیرنویس سینمایی SeaVoice آماده است — برای جابه‌جایی روی نوار بالا بکشید",
-      partial: false,
-      updated_at: Date.now(),
-    },
-  ])
+  const [lines, setLines] = createSignal<LiveLine[]>([])
 
   let lastTheme: ThemeId | null = null
   let lastMode: ModeId | null = null
@@ -160,7 +151,13 @@ function FloatingOverlay() {
         try {
           es = new EventSource(`${DAEMON_BASE}/api/events`)
           es.onmessage = (ev) => {
-            const next = { ...(JSON.parse(ev.data) as LiveLine), updated_at: Date.now() }
+            let parsed: LiveLine
+            try {
+              parsed = JSON.parse(ev.data) as LiveLine
+            } catch {
+              return
+            }
+            const next = { ...parsed, updated_at: Date.now() }
             if (next.id === 0 && next.lang === "clear") {
               setLines([])
               return

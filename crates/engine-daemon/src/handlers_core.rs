@@ -153,7 +153,7 @@ pub(crate) async fn api_live_start(
         old.stop();
     }
 
-    let thresh = req.energy_threshold.unwrap_or(0.006);
+    let thresh = engine_audio::sanitize_energy_threshold(req.energy_threshold.unwrap_or(0.006));
     let vad_mode = if req.vad_mode.as_deref() == Some("fixed") {
         MaxSpeechMode::Fixed
     } else {
@@ -278,6 +278,9 @@ pub(crate) async fn api_state(State(st): State<Arc<DaemonState>>, headers: Heade
     Json(json!({ "lines": lines })).into_response()
 }
 
+pub(crate) const MAX_SUBTITLE_TEXT_CHARS: usize = 2_000;
+pub(crate) const MAX_SUBTITLE_LANG_CHARS: usize = 35;
+
 pub(crate) async fn api_publish(
     State(st): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -285,6 +288,16 @@ pub(crate) async fn api_publish(
 ) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
+    }
+    if line.original.chars().count() > MAX_SUBTITLE_TEXT_CHARS
+        || line.translation.chars().count() > MAX_SUBTITLE_TEXT_CHARS
+        || line.lang.chars().count() > MAX_SUBTITLE_LANG_CHARS
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "subtitle text exceeds maximum allowed length" })),
+        )
+            .into_response();
     }
     st.record_and_broadcast(line);
     StatusCode::ACCEPTED.into_response()
@@ -489,24 +502,29 @@ pub(crate) fn human_lang_name(code: &str) -> &str {
 
 pub(crate) async fn execute_translation(st: &DaemonState, req: &TranslateApiReq) -> Result<String, String> {
     let stored = st.vault.get_provider(&req.provider_id).ok().flatten();
-    let api_key = req
-        .api_key
-        .clone()
-        .filter(|s| !s.is_empty())
-        .or_else(|| stored.as_ref().map(|c| c.api_key.clone()))
-        .unwrap_or_default();
+    let explicit_key = req.api_key.clone().filter(|s| !s.is_empty());
     let local_llm_url = if req.provider_id == "local-gguf" {
         st.llm_mgr.lock().base_url()
     } else {
         None
     };
-    let base_url = req
-        .base_url
+    let expected_base = local_llm_url
         .clone()
-        .filter(|s| !s.is_empty())
-        .or(local_llm_url)
         .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()))
         .unwrap_or_else(|| default_base_url(&req.provider_id).to_string());
+    let override_base = req.base_url.clone().filter(|s| !s.trim().is_empty());
+    // Never send a stored vault API key to a caller-supplied override URL.
+    let api_key = if let Some(k) = explicit_key {
+        k
+    } else if let (Some(ov), Some(_)) = (&override_base, &stored) {
+        if !ov.trim().trim_end_matches('/').eq_ignore_ascii_case(expected_base.trim().trim_end_matches('/')) {
+            return Err("Refusing to send stored vault API key to a custom base_url; provide api_key explicitly.".into());
+        }
+        stored.as_ref().map(|c| c.api_key.clone()).unwrap_or_default()
+    } else {
+        stored.as_ref().map(|c| c.api_key.clone()).unwrap_or_default()
+    };
+    let base_url = override_base.unwrap_or(expected_base);
     let model = req
         .model
         .clone()
@@ -552,7 +570,10 @@ pub(crate) async fn execute_translation(st: &DaemonState, req: &TranslateApiReq)
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(format!("HTTP {status}: {}", redact_secrets(&body)));
+            return Err(format!(
+                "HTTP {status}: {}",
+                engine_core::redact_and_truncate(&body, engine_core::REDACT_MAX_ERROR_CHARS)
+            ));
         }
         let v: Value = resp.json().await.map_err(|e| e.to_string())?;
         return Ok(v["content"][0]["text"].as_str().unwrap_or("").trim().to_string());
@@ -611,7 +632,10 @@ pub(crate) async fn execute_translation(st: &DaemonState, req: &TranslateApiReq)
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("HTTP {status}: {}", redact_secrets(&body)));
+        return Err(format!(
+            "HTTP {status}: {}",
+            engine_core::redact_and_truncate(&body, engine_core::REDACT_MAX_ERROR_CHARS)
+        ));
     }
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
     let raw = v["choices"][0]["message"]["content"]
@@ -754,6 +778,22 @@ pub(crate) async fn api_pipeline_set(
 ) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
+    }
+    if !matches!(cfg.asr_tier.as_str(), "local" | "cloud-api" | "cloud-gpu")
+        || !matches!(cfg.translation_tier.as_str(), "local" | "cloud-api" | "cloud-gpu")
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid tier: expected local, cloud-api, or cloud-gpu" })),
+        )
+            .into_response();
+    }
+    cfg.context_turns = cfg.context_turns.min(12);
+    if cfg.custom_prompt.chars().count() > 4_000 {
+        cfg.custom_prompt = cfg.custom_prompt.chars().take(4_000).collect();
+    }
+    if cfg.vocabulary.chars().count() > 1_000 {
+        cfg.vocabulary = cfg.vocabulary.chars().take(1_000).collect();
     }
     cfg.glossary_pairs = crate::pipeline::sanitize_glossary_pairs(&cfg.glossary_pairs);
     *st.pipeline_cfg.lock() = cfg.clone();

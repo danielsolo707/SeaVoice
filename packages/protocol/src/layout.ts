@@ -75,14 +75,29 @@ export function closeStalePartials<T extends TimedCue>(cues: readonly T[], now: 
 
 const CLAUSE_BREAKS = new Set([..."。！？!?…；;：:，,、·—"])
 const SENTENCE_ENDS = new Set([..."。！？!?…"])
+const INVISIBLE_ONLY_RE = /^[\s\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]*$/
+const CJK_RE = /[\u2e80-\u2fdf\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]/
+
+const graphemeSegmenter =
+  typeof Intl !== "undefined" && "Segmenter" in Intl
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : null
+
+function splitGraphemes(text: string): string[] {
+  if (!graphemeSegmenter) return [...text]
+  return Array.from(graphemeSegmenter.segment(text), (s) => s.segment)
+}
+
+function isBreakChar(g: string): boolean {
+  return g === " " || CLAUSE_BREAKS.has(g) || SENTENCE_ENDS.has(g) || CJK_RE.test(g)
+}
 
 /**
- * Split cue text into readable lines of at most `maxChars` chars.
- * Prefers clause/sentence boundaries, then spaces; spaceless scripts (CJK)
- * are hard-split. Balanced: a 107-char cue becomes 3 lines of ~36, not
- * 42+42+23. Returns at most `maxLines` lines unless the text cannot fit,
- * in which case the last line carries the remainder (feed shows everything;
- * overlay additionally caps with CSS).
+ * Split cue text into readable, grapheme-safe lines of at most `maxChars` code points.
+ * - Drops whitespace/invisible-only cues (`ZWSP`/`ZWNJ`/`RLM`).
+ * - Keeps ZWJ emoji sequences and Arabic/Persian combining marks intact.
+ * - Never splits LTR words, URLs, or dates mid-token unless a single unbroken token
+ *   alone exceeds `maxChars`.
  */
 export function wrapCueText(
   text: string,
@@ -90,46 +105,77 @@ export function wrapCueText(
   maxLines: number = MAX_CUE_LINES,
 ): string[] {
   const clean = text.replace(/\s+/g, " ").trim()
-  if (!clean) return []
-  const chars = [...clean]
-  if (chars.length <= maxChars) return [clean]
+  if (!clean || INVISIBLE_ONLY_RE.test(clean)) return []
+  const cpLen = [...clean].length
+  if (cpLen <= maxChars) return [clean]
 
-  const lineCount = Math.min(maxLines, Math.ceil(chars.length / maxChars))
-  const target = Math.ceil(chars.length / lineCount)
+  const lineCount = Math.min(maxLines, Math.ceil(cpLen / maxChars))
+  const target = Math.ceil(cpLen / lineCount)
   const lines: string[] = []
   let rest = clean
 
   while (lines.length < lineCount - 1) {
-    const restChars = [...rest]
-    if (restChars.length <= maxChars) break
-    const cut = pickCut(rest, Math.min(target, maxChars), maxChars)
-    lines.push(rest.slice(0, cut).trim())
-    rest = rest.slice(cut).trim()
+    if ([...rest].length <= maxChars) break
+    const restG = splitGraphemes(rest)
+    const cut = pickCut(restG, Math.min(target, maxChars), maxChars)
+    const head = restG.slice(0, cut).join("").trim()
+    const tail = restG.slice(cut).join("").trim()
+    if (!head) break
+    lines.push(head)
+    rest = tail
   }
-  if (rest) lines.push(rest)
-  return lines.filter(Boolean)
+  if (rest) {
+    if ([...rest].length > maxChars && lines.length >= maxLines - 1) {
+      const restG = splitGraphemes(rest)
+      const hasSpaces = rest.includes(" ")
+      if (hasSpaces && [...rest].length > maxChars * 2) {
+        let cp = 0
+        let cut = 0
+        let lastBreak = 0
+        for (let i = 0; i < restG.length; i++) {
+          const nextCp = cp + [...restG[i]].length
+          if (nextCp > maxChars - 1) break
+          cp = nextCp
+          cut = i + 1
+          if (isBreakChar(restG[i])) lastBreak = cut
+        }
+        const finalCut = lastBreak > 8 ? lastBreak : Math.max(1, cut)
+        lines.push(`${restG.slice(0, finalCut).join("").trim()}…`)
+      } else {
+        lines.push(rest)
+      }
+    } else {
+      lines.push(rest)
+    }
+  }
+  return lines.filter((l) => l && !INVISIBLE_ONLY_RE.test(l))
 }
 
-/** Choose a cut index (in UTF-16 units) near `target`, never beyond `maxChars` chars. */
-function pickCut(text: string, target: number, maxChars: number): number {
-  const chars = [...text]
-  const limit = Math.min(maxChars, chars.length - 1)
+/** Choose a grapheme cut index near `target` (measured in code points), keeping tokens intact. */
+function pickCut(graphemes: string[], target: number, maxChars: number): number {
+  let cpSoFar = 0
   let best = -1
   let bestScore = -Infinity
-  for (let i = Math.max(8, Math.floor(target * 0.55)); i <= limit; i++) {
-    const ch = chars[i - 1]
-    const next = chars[i]
-    let score = -Math.abs(i - target)
-    if (SENTENCE_ENDS.has(ch)) score += 40
-    else if (CLAUSE_BREAKS.has(ch)) score += 25
-    else if (ch === " " || next === " ") score += 15
-    else if (ch === "." && next === " ") score += 40
+  let maxSafeIdx = 1
+  const minPos = Math.max(1, Math.floor(target * 0.45))
+
+  for (let i = 1; i < graphemes.length; i++) {
+    cpSoFar += [...graphemes[i - 1]].length
+    if (cpSoFar > maxChars) break
+    maxSafeIdx = i
+    if (cpSoFar < minPos) continue
+    const ch = graphemes[i - 1]
+    const next = graphemes[i]
+    let score = -Math.abs(cpSoFar - target)
+    if (SENTENCE_ENDS.has(ch)) score += 60
+    else if (CLAUSE_BREAKS.has(ch)) score += 40
+    else if (ch === " " || next === " ") score += 50
+    else if (CJK_RE.test(ch) || CJK_RE.test(next)) score += 10
+    else continue // Do NOT break inside Latin/Persian/number/URL tokens!
     if (score > bestScore) {
       bestScore = score
       best = i
     }
   }
-  if (best < 0) best = limit
-  // Convert char index back to a string slice index.
-  return chars.slice(0, best).join("").length
+  return best >= 0 ? best : maxSafeIdx
 }

@@ -4,7 +4,7 @@ export interface LocalModelSpec {
   readonly id: string
   readonly name: string
   readonly category: ModelCategory
-  readonly runtime: "transcribe-cpp" | "llama-server" | "omnivoice-gguf" | "audio-cpp" | "uv-gpu-worker" | "windows-ocr"
+  readonly runtime: "transcribe-cpp" | "llama-server" | "omnivoice-gguf" | "audio-cpp" | "cloud-gpu" | "windows-ocr"
   readonly quant?: string
   readonly sizeGb: number
   readonly minVramGb: number
@@ -85,7 +85,7 @@ export const LOCAL_MODEL_CATALOG: readonly LocalModelSpec[] = [
     id: "qwen3-asr-1.7b",
     name: "Qwen3-ASR 1.7B (Studio Accuracy)",
     category: "asr",
-    runtime: "uv-gpu-worker",
+    runtime: "cloud-gpu",
     quant: "BF16",
     sizeGb: 3.5,
     minVramGb: 5,
@@ -187,7 +187,7 @@ export const LOCAL_MODEL_CATALOG: readonly LocalModelSpec[] = [
     id: "cosyvoice-3",
     name: "CosyVoice 3 (Commercial-Safe Voice Clone)",
     category: "tts",
-    runtime: "uv-gpu-worker",
+    runtime: "cloud-gpu",
     quant: "FP16",
     sizeGb: 3.1,
     minVramGb: 4,
@@ -205,7 +205,7 @@ export const LOCAL_MODEL_CATALOG: readonly LocalModelSpec[] = [
     id: "qwen3-tts",
     name: "Qwen3-TTS (Expressive Streaming + Voice Design)",
     category: "tts",
-    runtime: "uv-gpu-worker",
+    runtime: "cloud-gpu",
     quant: "BF16",
     sizeGb: 3.4,
     minVramGb: 4,
@@ -224,7 +224,7 @@ export const LOCAL_MODEL_CATALOG: readonly LocalModelSpec[] = [
     id: "htdemucs",
     name: "HTDemucs (Keep Music & Ambience)",
     category: "separation",
-    runtime: "uv-gpu-worker",
+    runtime: "cloud-gpu",
     quant: "FP16",
     sizeGb: 0.32,
     minVramGb: 2,
@@ -261,7 +261,7 @@ export const LOCAL_MODEL_CATALOG: readonly LocalModelSpec[] = [
     id: "facefusion-edtalk-256",
     name: "FaceFusion EDTalk 256 (Fast Lip-Sync Preview)",
     category: "lipsync",
-    runtime: "uv-gpu-worker",
+    runtime: "cloud-gpu",
     quant: "ONNX FP16",
     sizeGb: 0.8,
     minVramGb: 4,
@@ -279,7 +279,7 @@ export const LOCAL_MODEL_CATALOG: readonly LocalModelSpec[] = [
     id: "musetalk-1.5",
     name: "MuseTalk 1.5 Realtime (Local Production 25fps)",
     category: "lipsync",
-    runtime: "uv-gpu-worker",
+    runtime: "cloud-gpu",
     quant: "FP16",
     sizeGb: 3.2,
     minVramGb: 4,
@@ -297,7 +297,7 @@ export const LOCAL_MODEL_CATALOG: readonly LocalModelSpec[] = [
     id: "latentsync-1.6",
     name: "LatentSync 1.6 (512x512 Cinema Closeup — Cloud GPU)",
     category: "lipsync",
-    runtime: "uv-gpu-worker",
+    runtime: "cloud-gpu",
     quant: "FP16",
     sizeGb: 5.4,
     minVramGb: 18,
@@ -334,7 +334,7 @@ export const LOCAL_MODEL_CATALOG: readonly LocalModelSpec[] = [
     id: "rapidocr-onnx",
     name: "RapidOCR (ONNX Multi-Script Game/Manga)",
     category: "ocr",
-    runtime: "uv-gpu-worker",
+    runtime: "cloud-gpu",
     quant: "ONNX",
     sizeGb: 0.12,
     minVramGb: 0,

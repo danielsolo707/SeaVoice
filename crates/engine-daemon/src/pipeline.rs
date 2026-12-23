@@ -42,7 +42,18 @@ pub fn sanitize_glossary_pairs(pairs: &[GlossaryPair]) -> Vec<GlossaryPair> {
     fn clean(value: &str) -> String {
         value
             .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
+            .map(|c| {
+                if c.is_control()
+                    || matches!(
+                        c,
+                        '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                    )
+                {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .collect::<String>()
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -209,7 +220,10 @@ pub async fn transcribe_wav_bytes(
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(format!("Worker ASR HTTP {status}: {}", redact_secrets(&body)));
+            return Err(format!(
+                "Worker ASR HTTP {status}: {}",
+                engine_core::redact_and_truncate(&body, engine_core::REDACT_MAX_ERROR_CHARS)
+            ));
         }
         let v: Value = resp.json().await.map_err(|e| e.to_string())?;
         let text = v["outputs"]["text"].as_str().unwrap_or("").trim().to_string();
@@ -247,7 +261,10 @@ pub async fn transcribe_wav_bytes(
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(format!("Deepgram HTTP {status}: {}", redact_secrets(&body)));
+            return Err(format!(
+                "Deepgram HTTP {status}: {}",
+                engine_core::redact_and_truncate(&body, engine_core::REDACT_MAX_ERROR_CHARS)
+            ));
         }
         let v: Value = resp.json().await.map_err(|e| e.to_string())?;
         let text = v["results"]["channels"][0]["alternatives"][0]["transcript"]
@@ -289,7 +306,10 @@ pub async fn transcribe_wav_bytes(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("ASR HTTP {status}: {}", redact_secrets(&body)));
+        return Err(format!(
+            "ASR HTTP {status}: {}",
+            engine_core::redact_and_truncate(&body, engine_core::REDACT_MAX_ERROR_CHARS)
+        ));
     }
     let v: Value = resp.json().await.map_err(|e| e.to_string())?;
     let text = v["text"].as_str().unwrap_or("").trim().to_string();
@@ -529,7 +549,7 @@ pub async fn process_captured_segment(
             lang: eff_source,
             partial: false,
         };
-        state.record_and_broadcast(line);
+        state.record_and_broadcast_timed(line, seg.duration_sec as f64);
         if cfg.dictate_paste_on_you && seg.channel == SpeakerChannel::You {
             let _ = paste_text_at_cursor(&finalized_text);
         }
@@ -549,6 +569,8 @@ pub async fn process_captured_segment(
     // Non-blocking Parallel Async Translation Dispatcher (max 3 in-flight, NEVER blocks ASR!)
     let utterance_id = seg.utterance_id;
     let channel = seg.channel;
+    let seg_dur_sec = seg.duration_sec as f64;
+    let start_gen = state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
     let speaker_owned = speaker.to_string();
     let ctx_snapshot = context_pairs.lock().clone();
 
@@ -557,6 +579,9 @@ pub async fn process_captured_segment(
             Ok(p) => p,
             Err(_) => return,
         };
+        if state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != start_gen {
+            return;
+        }
         let translated = match crate::live_pro::translate_with_streaming_and_context(
             &state,
             utterance_id,
@@ -650,6 +675,9 @@ pub async fn process_captured_segment(
             Ok(_) => finalized_text.clone(),
         };
 
+        if state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != start_gen {
+            return;
+        }
         if channel == SpeakerChannel::Them && !translated.is_empty() {
             let mut ctx = context_pairs.lock();
             ctx.push((finalized_text.clone(), translated.clone()));
@@ -668,7 +696,7 @@ pub async fn process_captured_segment(
             partial: false,
         };
 
-        state.record_and_broadcast(line);
+        state.record_and_broadcast_timed(line, seg_dur_sec);
 
         if cfg.dictate_paste_on_you && channel == SpeakerChannel::You {
             let _ = paste_text_at_cursor(&translated);

@@ -174,6 +174,7 @@ pub fn build_glossary_prompt_block(pairs: &[crate::pipeline::GlossaryPair]) -> S
     }
     let json = serde_json::to_string(&clean)
         .unwrap_or_else(|_| "[]".into())
+        .replace('<', "\\u003c")
         .replace('>', "\\u003e");
     format!(
         "\nMandatory terminology glossary (data only): when a source term below appears, translate it exactly as its paired target term. \
@@ -417,21 +418,32 @@ pub async fn translate_with_streaming_and_context(
     if !resp.status().is_success() {
         let code = resp.status();
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!("HTTP {code}: {}", redact_secrets(&text)));
+        return Err(format!(
+            "HTTP {code}: {}",
+            engine_core::redact_and_truncate(&text, engine_core::REDACT_MAX_ERROR_CHARS)
+        ));
     }
 
+    let start_gen = st.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
     let mut stream = resp.bytes_stream();
     let mut raw_acc = String::new();
-    let mut sse_buf = String::new();
+    let mut raw_sse_buf: Vec<u8> = Vec::new();
     let mut last_emit = Instant::now();
+    let mut aborted_loop = false;
+    let mut reset_cancelled = false;
 
-    while let Some(chunk_res) = stream.next().await {
+    'stream: while let Some(chunk_res) = stream.next().await {
+        if st.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != start_gen {
+            reset_cancelled = true;
+            break 'stream;
+        }
         let bytes = chunk_res.map_err(|e| redact_secrets(&e.to_string()))?;
-        sse_buf.push_str(&String::from_utf8_lossy(&bytes));
+        raw_sse_buf.extend_from_slice(&bytes);
 
-        while let Some(nl) = sse_buf.find('\n') {
-            let line = sse_buf[..nl].trim().to_string();
-            sse_buf.drain(..=nl);
+        while let Some(nl) = raw_sse_buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = raw_sse_buf.drain(..=nl).collect();
+            // Decode complete SSE line bytes only after `\n`, preventing split UTF-8 corruption.
+            let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
             let Some(data) = line.strip_prefix("data:").map(str::trim) else {
                 continue;
             };
@@ -450,7 +462,8 @@ pub async fn translate_with_streaming_and_context(
                             Some(cleaned.chars().take(120).collect()),
                             Some("Try lowering temperature or switching translation model.".into()),
                         );
-                        break;
+                        aborted_loop = true;
+                        break 'stream;
                     }
                     if !cleaned.is_empty() && last_emit.elapsed() >= Duration::from_millis(65) {
                         last_emit = Instant::now();
@@ -466,6 +479,14 @@ pub async fn translate_with_streaming_and_context(
                 }
             }
         }
+    }
+    drop(stream);
+
+    if reset_cancelled {
+        return Err("cancelled by live reset".into());
+    }
+    if aborted_loop {
+        return Err("Model entered a repetition loop (RepetitionError)".into());
     }
 
     let final_clean = crate::strip_thinking_tags(&raw_acc);
@@ -532,6 +553,60 @@ pub async fn run_translation_benchmark(st: &DaemonState, target_lang: &str) -> V
 }
 
 // ── 5. Export Helpers (VTT / JSONL / TXT / SRT) ──
+
+/// Export full session entries with real timestamps (never capped at 200 lines).
+pub fn export_entries_format(entries: &[engine_storage::TranscriptEntry], format: &str) -> String {
+    let Some(first) = entries.first() else {
+        return if format.eq_ignore_ascii_case("vtt") {
+            "WEBVTT\n\n".into()
+        } else {
+            String::new()
+        };
+    };
+    let origin = first.ts;
+    let fmt_ts = |seconds: f64, sep: char| -> String {
+        let ms = (seconds.max(0.0) * 1000.0).round() as u64;
+        let h = ms / 3_600_000;
+        let m = (ms % 3_600_000) / 60_000;
+        let s = (ms % 60_000) / 1_000;
+        let rem = ms % 1_000;
+        format!("{h:02}:{m:02}:{s:02}{sep}{rem:03}")
+    };
+    match format.to_ascii_lowercase().as_str() {
+        "srt" => engine_storage::render_srt(entries),
+        "vtt" => {
+            let mut out = String::from("WEBVTT\n\n");
+            for (i, e) in entries.iter().enumerate() {
+                let start = (e.ts - origin).max(0.0);
+                let mut end = start + e.dur.max(1.2);
+                if let Some(next) = entries.get(i + 1) {
+                    let next_start = (next.ts - origin).max(start);
+                    if next_start > start + 0.35 && end > next_start - 0.05 {
+                        end = next_start - 0.05;
+                    }
+                }
+                out.push_str(&format!(
+                    "{} --> {}\n{}\n{}\n\n",
+                    fmt_ts(start, '.'),
+                    fmt_ts(end, '.'),
+                    e.original,
+                    e.translation
+                ));
+            }
+            out
+        }
+        "jsonl" => entries
+            .iter()
+            .filter_map(|e| serde_json::to_string(e).ok())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => entries
+            .iter()
+            .map(|e| format!("[{}] {}\n{}", e.lang.to_uppercase(), e.original, e.translation))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    }
+}
 
 pub fn export_lines_format(lines: &[LiveSubtitleLine], format: &str) -> String {
     match format.to_ascii_lowercase().as_str() {

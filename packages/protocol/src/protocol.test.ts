@@ -27,7 +27,19 @@ describe("@seavoice/protocol subtitle schema", () => {
 
   test("rejects negative ts, fractional/huge ids, and garbage lang", () => {
     expect(SubtitleEventSchema.safeParse({ type: "upsert", ts: -1 }).success).toBe(false)
+    expect(SubtitleEventSchema.safeParse({ type: "upsert", ts: Infinity }).success).toBe(false)
     expect(SubtitleEventSchema.safeParse({ type: "upsert", id: 1.5 }).success).toBe(false)
+    expect(SubtitleEventSchema.safeParse({ type: "upsert", id: Number.MAX_SAFE_INTEGER + 10 }).success).toBe(false)
+    expect(SubtitleEventSchema.safeParse({ type: "upsert", lang: "" }).success).toBe(false)
     expect(SubtitleEventSchema.safeParse({ type: "upsert", lang: "../../etc/passwd".repeat(10) }).success).toBe(false)
+  })
+
+  test("rejects control chars, prototype keys, and oversized translations map", () => {
+    expect(SubtitleEventSchema.safeParse({ type: "upsert", original: "hi\u0000\u001b[31m" }).success).toBe(false)
+    expect(
+      SubtitleEventSchema.safeParse(JSON.parse('{"type":"upsert","translations":{"__proto__":"evil"}}')).success,
+    ).toBe(false)
+    const many = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`l${i}`, "ok"]))
+    expect(SubtitleEventSchema.safeParse({ type: "upsert", translations: many }).success).toBe(false)
   })
 })

@@ -148,7 +148,7 @@ pub fn builtin_downloadable_catalog() -> Vec<CatalogModelEntry> {
             id: "htdemucs".into(),
             name: "HTDemucs (Vocal / Music Separation)".into(),
             category: "separation".into(),
-            runtime: "uv-gpu-worker".into(),
+            runtime: "cloud-gpu".into(),
             quant: "FP16".into(),
             filename: "separation/htdemucs/955717e8-8726e21a.th".into(),
             size_bytes: 335_000_000,
