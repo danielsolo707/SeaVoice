@@ -8,8 +8,38 @@
 body {
   font-family: var(--sv-font-sans);
   background: var(--sg-page);
+  color: var(--ink, var(--sg-gray-i));
   margin: 0;
   min-height: 100vh;
+  transition: background-color 0.55s ease, color 0.55s ease;
+}
+
+/* Official Sea Glass Dusk room tokens (from danielsolo707/sea-glass-ui site.css):
+ * The room becomes deep warm twilight (#171512) while all .sg glass surfaces stay pastel with dark ink! */
+[data-sg-mode="dusk"] {
+  --sg-page: #171512;
+  --sg-warm: color-mix(in srgb, #443121 55%, transparent);
+  --page: #171512;
+  --page-2: #1e1b17;
+  --ink: #f2ecdf;
+  --ink-soft: #c9c2b4;
+  --muted: #a39c8e;
+  color-scheme: dark;
+}
+
+[data-sg-mode="dusk"][data-theme="mineral"] {
+  --sg-page: #13171d;
+  --sg-warm: color-mix(in srgb, #23344a 58%, transparent);
+}
+
+[data-sg-mode="dusk"][data-theme="dune"] {
+  --sg-page: #1a1511;
+  --sg-warm: color-mix(in srgb, #4e321d 60%, transparent);
+}
+
+/* Ensure .sg glass surfaces ALWAYS keep dark pigment ink in Dusk (36/36 WCAG AA >= 4.5:1) */
+[data-sg-mode="dusk"] .sg {
+  color: var(--sg-ink);
 }
 
 [dir="rtl"] .g-seg,

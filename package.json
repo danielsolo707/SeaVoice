@@ -1,9 +1,18 @@
 {
   "name": "seavoice",
   "version": "0.1.0",
+  "description": "Real-Time Translation, Global Hold-to-Speak Dictation, Dual-Channel Meetings, Screen OCR, and Video Dubbing & Lip-Sync Studio with Authentic Sea Glass UI and 3-Tier Compute Mesh",
   "private": true,
   "type": "module",
   "license": "MIT",
+  "homepage": "https://github.com/danielsolo707/SeaVoice",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/danielsolo707/SeaVoice.git"
+  },
+  "bugs": {
+    "url": "https://github.com/danielsolo707/SeaVoice/issues"
+  },
   "workspaces": [
     "packages/*",
     "apps/desktop"

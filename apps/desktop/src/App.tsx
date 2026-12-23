@@ -22,15 +22,33 @@ import { ComputeHubWorkspace } from "./workspaces/ComputeHubWorkspace.js"
 type WorkspaceId = "live" | "dictate" | "meetings" | "ocr" | "dubbing" | "hub"
 
 export function App() {
+  const params = new URLSearchParams(window.location.search)
+  const qRoom = params.get("room")
+  const qMode = params.get("mode")
+  const qLang = params.get("lang")
+  const qWs = params.get("ws")
+  const qTier = params.get("tier")
+
   const saved = restoreSavedTheme()
-  const [theme, setTheme] = createSignal<ThemeId>(saved.theme)
-  const [mode, setMode] = createSignal<ModeId>(saved.mode)
-  const [lang, setLang] = createSignal<LangCode>("en")
+  const initTheme: ThemeId = qRoom === "sea" || qRoom === "dune" || qRoom === "mineral" ? qRoom : saved.theme
+  const initMode: ModeId = qMode === "day" || qMode === "dusk" ? qMode : saved.mode
+  const initLang: LangCode = qLang === "en" || qLang === "fa" || qLang === "zh" ? qLang : "en"
+  const validWs: WorkspaceId[] = ["live", "dictate", "meetings", "ocr", "dubbing", "hub"]
+  const initWs: WorkspaceId = validWs.includes(qWs as WorkspaceId) ? (qWs as WorkspaceId) : "live"
+  const initTier: ComputeTier =
+    qTier === "local" || qTier === "cloud-api" || qTier === "cloud-gpu" ? qTier : "local"
+
+  const [theme, setTheme] = createSignal<ThemeId>(initTheme)
+  const [mode, setMode] = createSignal<ModeId>(initMode)
+  const [lang, setLang] = createSignal<LangCode>(initLang)
   const [soundOn, setSoundOn] = createSignal(foley.isEnabled())
-  const [workspace, setWorkspace] = createSignal<WorkspaceId>("live")
-  const [activeTier, setActiveTier] = createSignal<ComputeTier>("local")
+  const [workspace, setWorkspace] = createSignal<WorkspaceId>(initWs)
+  const [activeTier, setActiveTier] = createSignal<ComputeTier>(initTier)
   const [toast, setToast] = createSignal<string | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | undefined
+
+  if (qRoom) applyTheme(initTheme)
+  if (qMode) applyMode(initMode)
 
   const t = (key: string) => STRINGS[lang()][key] ?? STRINGS.en[key] ?? key
 
