@@ -82,8 +82,19 @@ export function App() {
   }
 
   const applyPipelineConfig = (cfg: PipelineConfig) => {
+    const prev = pipeSummary()
     setPipeSummary(cfg)
-    setActiveTier(cfg.translation_tier === "cloud-api" ? "cloud-api" : "local")
+    // Only follow the persisted pipeline's tier when the translation route itself changes.
+    // Passive refreshes (Live mount, status polling) return the same config and must not
+    // yank the user back to the Local tab while they are browsing the Cloud APIs tab.
+    const routeChanged =
+      !prev ||
+      prev.translation_tier !== cfg.translation_tier ||
+      prev.translation_provider_id !== cfg.translation_provider_id ||
+      prev.translation_model !== cfg.translation_model
+    if (routeChanged) {
+      setActiveTier(cfg.translation_tier === "cloud-api" ? "cloud-api" : "local")
+    }
   }
 
   const openSettings = (initial: SettingsTab = "appearance") => {
@@ -222,7 +233,9 @@ export function App() {
       daemon.workerStatus(),
     ])
     if (cfg) {
-      applyPipelineConfig(cfg)
+      // Status polling must only refresh the summary; never override the user's
+      // active Local / Cloud APIs tab selection.
+      setPipeSummary(cfg)
     }
     const pid = cfg?.translation_provider_id ?? "lmstudio"
     const activeProv = provRes?.providers?.find((p) => p.id === pid)
