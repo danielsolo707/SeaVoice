@@ -336,6 +336,10 @@ pub(crate) async fn api_pipeline_diagnostics(
     Json(json!({
         "ok": true,
         "asr_ready": asr_ready,
+        "asr_loaded": eng_status.loaded,
+        "asr_model": eng_status.model_id,
+        "asr_inferring": eng_status.inferring,
+        "bootstrap_in_progress": st.bootstrap_in_progress.load(Ordering::Relaxed),
         "translation_ready": mt_ready,
         "local_worker_running": local_worker,
         "llm_running": llm_running,
@@ -347,6 +351,10 @@ pub(crate) async fn api_pipeline_diagnostics(
         "last_translate_ttft_ms": st.last_translate_ttft_ms.load(Ordering::Relaxed),
         "translate_cache_hits": st.translate_cache_hits.load(Ordering::Relaxed),
         "translate_cache_misses": st.translate_cache_misses.load(Ordering::Relaxed),
+        "panic_count": st.watchdog.panic_count.load(Ordering::Relaxed),
+        "stall_count": st.watchdog.stall_count.load(Ordering::Relaxed),
+        "recovery_count": st.watchdog.recovery_count.load(Ordering::Relaxed),
+        "unclean_exit_detected": st.watchdog.unclean_exit_detected.load(Ordering::Relaxed),
     }))
     .into_response()
 }

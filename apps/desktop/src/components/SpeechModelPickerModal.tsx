@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-j
 import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import { DAEMON_BASE, daemon, type DownloadProgress, type FoundModel, type VerifiedAsrModel } from "../lib/daemon.js"
+import { GlassSelect } from "./GlassSelect.js"
 
 interface Props {
   t: (k: string) => string
@@ -86,7 +87,20 @@ export function SpeechModelPickerModal(props: Props) {
     try {
       es = new EventSource(`${DAEMON_BASE}/api/models/progress`)
       es.onmessage = (ev) => {
-        const prog = JSON.parse(ev.data) as DownloadProgress
+        let prog: DownloadProgress
+        try {
+          prog = JSON.parse(ev.data) as DownloadProgress
+        } catch {
+          return
+        }
+        // Ignore system prerequisite events so they never pollute ASR picker errors.
+        if (
+          prog.model_id === "vulkan-sdk" ||
+          prog.model_id === "silero-vad" ||
+          prog.model_id === "llama-server"
+        ) {
+          return
+        }
         setDlProgress((prev) => ({ ...prev, [prog.model_id]: prog }))
         if (prog.stage === "installed") {
           props.onToast(prog.message || `${prog.model_id} downloaded & verified!`)
@@ -468,18 +482,20 @@ export function SpeechModelPickerModal(props: Props) {
                 {view() === "compare" ? props.t("sp_title_compare") : props.t("sp_title_all")}
               </h2>
               <Show when={view() === "compare"}>
-                <select
-                  class="sv-select sv-select--compact"
-                  aria-label={props.t("sp_title_compare")}
+                <GlassSelect
+                  ariaLabel={props.t("sp_title_compare")}
+                  size="sm"
+                  minMenuWidth={220}
+                  searchable
+                  searchPlaceholder={props.t("live_search_options")}
+                  emptyLabel={props.t("live_no_options")}
                   value={lang()}
-                  onChange={(e) => {
-                    const next = e.currentTarget.value
+                  options={LANG_CHOICES.map((c) => ({ value: c.code, label: c.label }))}
+                  onChange={(next) => {
                     setLang(next)
                     void refresh(next)
                   }}
-                >
-                  <For each={LANG_CHOICES}>{(c) => <option value={c.code}>{c.label}</option>}</For>
-                </select>
+                />
               </Show>
             </div>
             <div class="sv-row" style={{ gap: "8px" }}>

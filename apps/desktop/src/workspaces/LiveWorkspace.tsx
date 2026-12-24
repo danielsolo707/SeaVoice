@@ -3,6 +3,7 @@ import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import { closeStalePartials, wrapCueText, type ComputeTier } from "@seavoice/protocol"
 import type { SettingsTab } from "../components/SettingsModal.js"
+import { GlassSelect, type GlassSelectOption } from "../components/GlassSelect.js"
 import {
   DAEMON_BASE,
   DEFAULT_OVERLAY_PREFS,
@@ -31,7 +32,12 @@ export function LiveWorkspace(props: Props) {
     Object.entries(vars).reduce((acc, [name, v]) => acc.replaceAll(`{${name}}`, v), props.t(k))
   const [showMore, setShowMore] = createSignal(false)
   const [listening, setListening] = createSignal(false)
+  const [paused, setPaused] = createSignal(false)
+  const [toggleBusy, setToggleBusy] = createSignal(false)
   const [daemonOnline, setDaemonOnline] = createSignal(false)
+  const [watchdogAlert, setWatchdogAlert] = createSignal<string | null>(null)
+  const [recoverBusy, setRecoverBusy] = createSignal(false)
+  let lastStateSeq = -1
   const [diagHint, setDiagHint] = createSignal("")
   const [diagErr, setDiagErr] = createSignal("")
   const [dismissedDiag, setDismissedDiag] = createSignal("")
@@ -108,9 +114,29 @@ export function LiveWorkspace(props: Props) {
         hits: d.translate_cache_hits ?? 0,
         misses: d.translate_cache_misses ?? 0,
       })
+      if ((d.panic_count ?? 0) > 0 || (d.stall_count ?? 0) > 0 || d.unclean_exit_detected) {
+        setWatchdogAlert(props.t("watchdog_banner"))
+      } else {
+        setWatchdogAlert(null)
+      }
     }
     if (ov) {
       setOverlayLocked(Boolean(ov.click_through))
+    }
+  }
+
+  const runQuickRecover = async (hard = false) => {
+    setRecoverBusy(true)
+    try {
+      const r = await daemon.systemRecover(hard)
+      if (r.ok && r.data?.ok) {
+        setWatchdogAlert(null)
+        setDaemonOnline(true)
+        props.onToast(props.t("toast_resumed"))
+        void refreshDiagnostics()
+      }
+    } finally {
+      setRecoverBusy(false)
     }
   }
 
@@ -153,6 +179,74 @@ export function LiveWorkspace(props: Props) {
     let silenceTimer: ReturnType<typeof setInterval> | undefined
     let telEs: EventSource | undefined
     let evEs: EventSource | undefined
+    let lastResetGen: number | null = null
+
+    const syncStateFromDaemon = async () => {
+      const stateRes = await daemon.state()
+      if (disposed) return
+      if (!stateRes) {
+        setDaemonOnline(false)
+        return
+      }
+      if (!daemonOnline()) setDaemonOnline(true)
+      const seq = typeof stateRes.state_seq === "number" ? stateRes.state_seq : null
+      if (seq === null || seq >= lastStateSeq) {
+        if (seq !== null) lastStateSeq = seq
+        if (typeof stateRes.running === "boolean") {
+          setListening(stateRes.running)
+        }
+        if (typeof stateRes.paused === "boolean") {
+          setPaused(stateRes.paused)
+          if (stateRes.paused) {
+            setRmsLevel(0)
+            setSpeaking(false)
+          }
+        }
+      }
+      if (stateRes.target_app && !paused()) {
+        setTargetApp(stateRes.target_app)
+      }
+      const serverLines = (stateRes.lines ?? []).filter((l) => !(l.id === 0 && l.lang === "clear"))
+      const serverGen = typeof stateRes.reset_gen === "number" ? stateRes.reset_gen : null
+      const now = Date.now()
+      if (serverGen !== null && (lastResetGen === null || serverGen !== lastResetGen)) {
+        lastResetGen = serverGen
+        setFeed(serverLines.slice(-120).map((l) => ({ ...l, updated_at: now })))
+        return
+      }
+      if (serverLines.length === 0) {
+        if (feed().length > 0) setFeed([])
+        return
+      }
+      setFeed((prev) => {
+        const prevMap = new Map(prev.map((l) => [l.id, l]))
+        const sliced = serverLines.slice(-120)
+        let changed = prev.length !== sliced.length
+        const merged = sliced.map((srv) => {
+          const cur = prevMap.get(srv.id)
+          if (!cur) {
+            changed = true
+            return { ...srv, updated_at: now }
+          }
+          if (
+            cur.original !== srv.original ||
+            cur.translation !== srv.translation ||
+            cur.partial !== srv.partial ||
+            cur.lang !== srv.lang
+          ) {
+            changed = true
+            return { ...srv, updated_at: now }
+          }
+          return cur
+        })
+        return changed ? merged : prev
+      })
+    }
+
+    const onVisibility = () => {
+      if (!document.hidden) void syncStateFromDaemon()
+    }
+    document.addEventListener("visibilitychange", onVisibility)
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -179,6 +273,7 @@ export function LiveWorkspace(props: Props) {
       if (silenceTimer) clearInterval(silenceTimer)
       telEs?.close()
       evEs?.close()
+      document.removeEventListener("visibilitychange", onVisibility)
       window.removeEventListener("keydown", onKey)
     })
 
@@ -186,16 +281,19 @@ export function LiveWorkspace(props: Props) {
       const h = await daemon.health()
       if (disposed || !h?.ok) return
       setDaemonOnline(true)
-      const [stRes, stateRes, cfgRes, appsRes] = await Promise.all([
+      const [stRes, cfgRes, appsRes] = await Promise.all([
         daemon.liveStatus(),
-        daemon.state(),
         daemon.pipelineGet(),
         daemon.audioApps(),
+        syncStateFromDaemon(),
       ])
       if (disposed) return
       await refreshDiagnostics()
       if (disposed) return
-      diagTimer = setInterval(() => void refreshDiagnostics(), 5000)
+      diagTimer = setInterval(() => {
+        void refreshDiagnostics()
+        void syncStateFromDaemon()
+      }, 4000)
       // A partial cue abandoned by long silence closes itself instead of
       // streaming forever; history stays in the feed.
       silenceTimer = setInterval(() => {
@@ -208,12 +306,12 @@ export function LiveWorkspace(props: Props) {
       }, 1000)
 
       if (stRes) {
+        if (typeof stRes.state_seq === "number" && stRes.state_seq >= lastStateSeq) {
+          lastStateSeq = stRes.state_seq
+        }
         setListening(stRes.running)
+        setPaused(Boolean(stRes.paused))
         if (stRes.target_app) setTargetApp(stRes.target_app)
-      }
-      if (stateRes?.lines?.length) {
-        const now = Date.now()
-        setFeed(stateRes.lines.map((l) => ({ ...l, updated_at: now })))
       }
       if (cfgRes) {
         setPipeCfg(cfgRes)
@@ -239,6 +337,9 @@ export function LiveWorkspace(props: Props) {
       }
 
       evEs = new EventSource(`${DAEMON_BASE}/api/events`)
+      evEs.onopen = () => {
+        void syncStateFromDaemon()
+      }
       evEs.onmessage = (ev) => {
         let parsed: LiveCue
         try {
@@ -264,38 +365,120 @@ export function LiveWorkspace(props: Props) {
     })()
   })
 
+  // Instant Start / Pause / Resume (keeps session, target app, device & loaded models warm!).
   const toggleCapture = async () => {
+    if (toggleBusy()) return
     if (!daemonOnline()) {
       setListening(!listening())
+      setPaused(false)
       props.onToast(props.t("toast_preview_mode"))
       return
     }
-    if (listening()) {
-      const stopRes = await daemon.liveStop()
-      setListening(false)
-      setRmsLevel(0)
-      setSpeaking(false)
-props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "toast_stopped"))
-    } else {
-      const appVal = targetApp()
-      const res = await daemon.liveStart({
-        loopback_device: localStorage.getItem("seavoice_audio_device") || "default",
-        vad_mode: localStorage.getItem("seavoice_vad_mode") || "auto",
-        mode: "live",
-        target_app: appVal !== "all" ? appVal : undefined,
-      })
-      setListening(Boolean(res.data?.running))
-      props.onToast(
-        res.data?.running
-          ? appVal !== "all"
-            ? tf("toast_listening_app", { app: appVal })
-            : props.t("toast_listening_all")
-          : tf("toast_capture_failed", {
-              reason: (res.data?.warnings ?? [props.t("toast_no_audio_device")]).join(", "),
-            }),
-      )
+    setToggleBusy(true)
+    try {
+      if (listening() && !paused()) {
+        // Optimistic instant UI pause (<1ms perceived response!)
+        setPaused(true)
+        setRmsLevel(0)
+        setSpeaking(false)
+        setFeed((prev) => prev.map((l) => (l.partial ? { ...l, partial: false } : l)))
+        const res = await daemon.livePause()
+        if (res.data?.state_seq !== undefined) lastStateSeq = Math.max(lastStateSeq, res.data.state_seq)
+        setListening(Boolean(res.data?.running ?? true))
+        setPaused(Boolean(res.data?.paused ?? true))
+        props.onToast(props.t("toast_paused"))
+      } else if (listening() && paused()) {
+        // Instant resume on warm stream (<1ms!)
+        setPaused(false)
+        const res = await daemon.liveResume()
+        if (res.data?.state_seq !== undefined) lastStateSeq = Math.max(lastStateSeq, res.data.state_seq)
+        setListening(Boolean(res.data?.running ?? true))
+        setPaused(Boolean(res.data?.paused ?? false))
+        props.onToast(props.t("toast_resumed"))
+      } else {
+        const appVal = targetApp()
+        const res = await daemon.liveStart({
+          loopback_device: localStorage.getItem("seavoice_audio_device") || "default",
+          vad_mode: localStorage.getItem("seavoice_vad_mode") || "auto",
+          mode: "live",
+          target_app: appVal !== "all" ? appVal : undefined,
+        })
+        if (res.data?.state_seq !== undefined) lastStateSeq = Math.max(lastStateSeq, res.data.state_seq)
+        setListening(Boolean(res.data?.running))
+        setPaused(Boolean(res.data?.paused))
+        props.onToast(
+          res.data?.running
+            ? appVal !== "all"
+              ? tf("toast_listening_app", { app: appVal })
+              : props.t("toast_listening_all")
+            : tf("toast_capture_failed", {
+                reason: (res.data?.warnings ?? [props.t("toast_no_audio_device")]).join(", "),
+              }),
+        )
+      }
+    } finally {
+      setToggleBusy(false)
     }
   }
+
+  // Explicit End Session (closes capture & saves transcript bundle while keeping loaded models warm).
+  const endSession = async () => {
+    if (toggleBusy()) return
+    setToggleBusy(true)
+    try {
+      setListening(false)
+      setPaused(false)
+      setRmsLevel(0)
+      setSpeaking(false)
+      setFeed((prev) => prev.map((l) => (l.partial ? { ...l, partial: false } : l)))
+      const stopRes = await daemon.liveStop()
+      if (stopRes.data?.state_seq !== undefined) lastStateSeq = Math.max(lastStateSeq, stopRes.data.state_seq)
+      props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "toast_stopped"))
+    } finally {
+      setToggleBusy(false)
+    }
+  }
+
+  const audioSourceOptions = (): GlassSelectOption[] => [
+    { value: "all", label: props.t("live_all_system_audio"), dot: "ready" },
+    ...audioApps().map((a) => ({
+      value: a.process_name,
+      label: a.display_name,
+      hint: a.process_name,
+      dot: (a.is_active ? "live" : "idle") as "live" | "idle",
+    })),
+  ]
+
+  const sourceLangOptions = (): GlassSelectOption[] => [
+    { value: "auto", label: props.t("lang_auto") },
+    { value: "zh", label: "中文 (Chinese)" },
+    { value: "en", label: "English" },
+    { value: "ja", label: "日本語" },
+    { value: "fa", label: "فارسی" },
+    { value: "ko", label: "한국어" },
+    { value: "de", label: "Deutsch" },
+    { value: "fr", label: "Français" },
+    { value: "es", label: "Español" },
+    { value: "ar", label: "العربية" },
+    { value: "ru", label: "Русский" },
+  ]
+
+  const targetLangOptions = (): GlassSelectOption[] => sourceLangOptions().filter((o) => o.value !== "auto")
+
+  const exportOptions = (): GlassSelectOption[] => [
+    { value: "srt", label: props.t("live_export_srt_opt") },
+    { value: "ass", label: props.t("live_export_ass_opt") },
+    { value: "vtt", label: props.t("live_export_vtt_opt") },
+    { value: "jsonl", label: props.t("live_export_jsonl_opt") },
+    { value: "txt", label: props.t("live_export_txt_opt") },
+  ]
+
+  const toneOptions = (): GlassSelectOption[] => [
+    { value: "daily", label: props.t("tone_daily") },
+    { value: "anime", label: props.t("tone_anime") },
+    { value: "esports", label: props.t("tone_esports") },
+    { value: "technical", label: props.t("tone_technical") },
+  ]
 
   const updateLanguages = async (patch: { asr_language?: string; target_language?: string }) => {
     const next = { ...effectivePipe(), ...patch }
@@ -451,11 +634,15 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
     const q = searchQuery().trim().toLowerCase()
     const favOnly = onlyFavorites()
     const favs = favorites()
-    return feed().filter((item) => {
-      if (favOnly && !favs[item.id]) return false
-      if (!q) return true
-      return item.original.toLowerCase().includes(q) || item.translation.toLowerCase().includes(q)
-    })
+    // Newest translation appears FIRST at the top in the main app;
+    // underlying `feed()` stays chronological for exports.
+    return feed()
+      .filter((item) => {
+        if (favOnly && !favs[item.id]) return false
+        if (!q) return true
+        return item.original.toLowerCase().includes(q) || item.translation.toLowerCase().includes(q)
+      })
+      .reverse()
   }
 
   const dbfsPercent = () => Math.max(0, Math.min(100, Math.round(((dbfs() + 60) / 60) * 100)))
@@ -543,62 +730,96 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
         </section>
       </Show>
 
-      {/* Calm, focused Hero Bar: Start Listening + Movie Glass Overlay + Quick Target Language */}
+      {/* Watchdog Recovery Banner (shown only on crash/stall recovery or daemon disconnect) */}
+      <Show when={watchdogAlert()}>
+        {(msg) => (
+          <section class={`${glassClass("amber")} sv-panel sv-panel--slim`}>
+            <div class="sv-panel__head">
+              <p class="sv-muted" style={{ margin: 0, "font-weight": "650", flex: "1", "min-width": "200px" }}>
+                {msg()}
+              </p>
+              <div class="sv-row" style={{ gap: "8px" }}>
+                <button
+                  type="button"
+                  disabled={recoverBusy()}
+                  class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                  onClick={() => void runQuickRecover(false)}
+                >
+                  {props.t("watchdog_recover")}
+                </button>
+                <button
+                  type="button"
+                  disabled={recoverBusy()}
+                  class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                  onClick={() => void runQuickRecover(true)}
+                >
+                  {props.t("watchdog_hard_recover")}
+                </button>
+                <button
+                  type="button"
+                  class="sv-banner-close"
+                  aria-label={props.t("live_dismiss")}
+                  onClick={() => setWatchdogAlert(null)}
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+          </section>
+        )}
+      </Show>
+
+      {/* Calm, focused Hero Bar: Audio Source + Languages + Pause/Resume + End Session */}
       <section class={`${glassClass("card")} sv-panel`}>
         <div class="sv-panel__head">
           <div>
             <div class="sv-row" style={{ gap: "8px" }}>
-              <span class={`sv-status-dot ${listening() ? "is-live" : daemonOnline() ? "is-ready" : ""}`} />
+              <span
+                class={`sv-status-dot ${
+                  listening() && paused()
+                    ? "is-paused"
+                    : listening()
+                      ? "is-live"
+                      : daemonOnline()
+                        ? "is-ready"
+                        : ""
+                }`}
+              />
               <h2 class="sv-panel__title">{props.t("ws_live")}</h2>
             </div>
             <p class="sv-muted">{props.t("live_quiet_desc")}</p>
           </div>
 
           <div class="sv-row sv-live-hero-actions">
-            {/* Secondary controls live behind "More" so a first-time user sees only language + Start. */}
-            <Show when={showMore()}>
-            <select
-              aria-label={props.t("live_target_app")}
+            {/* Polished Sea Glass Audio Source Picker (always crisp & accessible) */}
+            <GlassSelect
+              ariaLabel={props.t("live_target_app")}
               title={props.t("live_target_app_hint")}
-              class="sv-select sv-select--mini"
-              style={{ "max-width": "165px" }}
+              size="pill"
+              leadingIcon="audio"
+              maxWidth="195px"
+              minMenuWidth={240}
               value={targetApp()}
-              onFocus={() => void refreshAudioApps()}
-              onChange={(e) => setTargetApp(e.currentTarget.value)}
-            >
-              <option value="all">{props.t("live_all_system_audio")}</option>
-              <For each={audioApps()}>
-                {(a) => (
-                  <option value={a.process_name}>
-                    {a.is_active ? "● " : ""}
-                    {a.display_name}
-                  </option>
-                )}
-              </For>
-            </select>
-            </Show>
+              options={audioSourceOptions()}
+              searchPlaceholder={props.t("live_search_options")}
+              emptyLabel={props.t("live_no_options")}
+              onOpen={() => void refreshAudioApps()}
+              onChange={(val) => setTargetApp(val)}
+            />
 
             {/* Source → Target Language Pair Pill */}
             <div class="sv-lang-pair" role="group" aria-label={props.t("live_lang_pair")}>
-              <select
-                aria-label={props.t("live_source_lang")}
+              <GlassSelect
+                ariaLabel={props.t("live_source_lang")}
                 title={props.t("live_source_lang")}
-                class="sv-select sv-select--compact sv-lang-pair__sel"
+                size="sm"
+                minMenuWidth={190}
                 value={effectivePipe().asr_language || "auto"}
-                onChange={(e) => void updateLanguages({ asr_language: e.currentTarget.value })}
-              >
-                <option value="auto">{props.t("lang_auto")}</option>
-                <option value="zh">中文 (Chinese)</option>
-                <option value="en">English</option>
-                <option value="ja">日本語</option>
-                <option value="fa">فارسی</option>
-                <option value="ko">한국어</option>
-                <option value="de">Deutsch</option>
-                <option value="fr">Français</option>
-                <option value="es">Español</option>
-                <option value="ar">العربية</option>
-                <option value="ru">Русский</option>
-              </select>
+                options={sourceLangOptions()}
+                searchPlaceholder={props.t("live_search_options")}
+                emptyLabel={props.t("live_no_options")}
+                onChange={(val) => void updateLanguages({ asr_language: val })}
+              />
 
               <button
                 type="button"
@@ -611,24 +832,18 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                 →
               </button>
 
-              <select
-                aria-label={props.t("live_target_lang")}
+              <GlassSelect
+                ariaLabel={props.t("live_target_lang")}
                 title={props.t("live_target_lang")}
-                class="sv-select sv-select--compact sv-lang-pair__sel"
+                size="sm"
+                minMenuWidth={190}
+                align="end"
                 value={effectivePipe().target_language || "en"}
-                onChange={(e) => void updateLanguages({ target_language: e.currentTarget.value })}
-              >
-                <option value="en">English</option>
-                <option value="fa">فارسی</option>
-                <option value="zh">中文 (Chinese)</option>
-                <option value="ja">日本語</option>
-                <option value="ko">한국어</option>
-                <option value="de">Deutsch</option>
-                <option value="fr">Français</option>
-                <option value="es">Español</option>
-                <option value="ar">العربية</option>
-                <option value="ru">Русский</option>
-              </select>
+                options={targetLangOptions()}
+                searchPlaceholder={props.t("live_search_options")}
+                emptyLabel={props.t("live_no_options")}
+                onChange={(val) => void updateLanguages({ target_language: val })}
+              />
             </div>
 
             <Show when={showMore() && overlayLocked()}>
@@ -665,11 +880,27 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
 
             <button
               type="button"
-              class={`${glassClass(listening() ? "coral" : "mint", { button: true, ripple: true })} g-btn`}
+              disabled={toggleBusy()}
+              class={`${glassClass(listening() && !paused() ? "amber" : "mint", { button: true, ripple: true })} g-btn`}
               onClick={toggleCapture}
             >
-              {listening() ? props.t("btn_stop_live") : props.t("btn_start_live")}
+              {!listening()
+                ? props.t("btn_start_live")
+                : paused()
+                  ? props.t("btn_resume_live")
+                  : props.t("btn_pause_live")}
             </button>
+
+            <Show when={listening()}>
+              <button
+                type="button"
+                disabled={toggleBusy()}
+                class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => void endSession()}
+              >
+                {props.t("btn_end_session")}
+              </button>
+            </Show>
           </div>
         </div>
 
@@ -677,13 +908,19 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
         <div class="sv-audio-strip">
           <div class="sv-meter sv-meter--slim sv-meter--peak">
             <div class="sv-meter__fill" style={{ width: `${Math.max(rmsLevel(), dbfsPercent())}%` }} />
-            <Show when={listening() && peakPercent() > 4}>
+            <Show when={listening() && !paused() && peakPercent() > 4}>
               <div class="sv-meter__peak" style={{ "inset-inline-start": `${peakPercent()}%` }} />
             </Show>
           </div>
           <span class="sv-muted sv-mono" style={{ "white-space": "nowrap", "font-size": "11.5px" }}>
-            {listening() ? `${dbfs()} dBFS · ` : ""}
-            {speaking() ? props.t("live_state_speech") : listening() ? props.t("live_state_listening") : props.t("live_state_idle")}
+            {listening() && !paused() ? `${dbfs()} dBFS · ` : ""}
+            {paused()
+              ? props.t("live_state_paused")
+              : speaking()
+                ? props.t("live_state_speech")
+                : listening()
+                  ? props.t("live_state_listening")
+                  : props.t("live_state_idle")}
             {activeDeviceName() ? ` · ${activeDeviceName()}` : ""}
           </span>
         </div>
@@ -755,25 +992,20 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
             >
               {props.t("live_history")}
             </button>
-            <select
-              aria-label={props.t("live_export_hint")}
-              class="sv-select sv-select--mini"
+            <GlassSelect
+              ariaLabel={props.t("live_export_hint")}
+              placeholder={props.t("live_export")}
+              leadingIcon="export"
+              size="sm"
+              resetAfterSelect
+              align="end"
+              minMenuWidth={200}
               value=""
-              onChange={(e) => {
-                const v = e.currentTarget.value as "srt" | "vtt" | "ass" | "jsonl" | "txt" | ""
-                if (v) {
-                  void exportLive(v)
-                  e.currentTarget.value = ""
-                }
+              options={exportOptions()}
+              onChange={(v) => {
+                if (v) void exportLive(v as "srt" | "vtt" | "ass" | "jsonl" | "txt")
               }}
-            >
-              <option value="">{props.t("live_export")}</option>
-              <option value="srt">{props.t("live_export_srt_opt")}</option>
-              <option value="ass">{props.t("live_export_ass_opt")}</option>
-              <option value="vtt">{props.t("live_export_vtt_opt")}</option>
-              <option value="jsonl">{props.t("live_export_jsonl_opt")}</option>
-              <option value="txt">{props.t("live_export_txt_opt")}</option>
-            </select>
+            />
             <button
               type="button"
               class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
@@ -827,25 +1059,21 @@ props.onToast(props.t(stopRes.data?.transcript_saved ? "toast_stopped_saved" : "
                         {isFav() ? "★" : "☆"}
                       </button>
                       <Show when={!item.partial && daemonOnline()}>
-                        <select
-                          aria-label={props.t("live_retranslate_hint")}
-                          class="sv-select sv-select--mini"
-                          value=""
+                        <GlassSelect
+                          ariaLabel={props.t("live_retranslate_hint")}
+                          placeholder={props.t("live_tone")}
+                          leadingIcon="tone"
+                          size="sm"
+                          resetAfterSelect
+                          align="end"
+                          minMenuWidth={155}
                           disabled={retranslatingId() === item.id}
-                          onChange={(e) => {
-                            const v = e.currentTarget.value as "anime" | "daily" | "esports" | "technical" | ""
-                            if (v) {
-                              e.currentTarget.value = ""
-                              void retranslateCue(item, v)
-                            }
+                          value=""
+                          options={toneOptions()}
+                          onChange={(v) => {
+                            if (v) void retranslateCue(item, v as "anime" | "daily" | "esports" | "technical")
                           }}
-                        >
-                          <option value="">{props.t("live_tone")}</option>
-                          <option value="daily">{props.t("tone_daily")}</option>
-                          <option value="anime">{props.t("tone_anime")}</option>
-                          <option value="esports">{props.t("tone_esports")}</option>
-                          <option value="technical">{props.t("tone_technical")}</option>
-                        </select>
+                        />
                         <button
                           type="button"
                           class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}

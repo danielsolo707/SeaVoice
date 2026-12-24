@@ -11,10 +11,18 @@ import {
 } from "@seavoice/sea-glass-kit"
 import type { ComputeTier } from "@seavoice/protocol"
 import { isRtl, STRINGS, type LangCode } from "./i18n/index.js"
-import { daemon, type PipelineConfig } from "./lib/daemon.js"
+import {
+  daemon,
+  getShutdownSummary,
+  markExitHandlerReady,
+  quitAppCompletely,
+  type PipelineConfig,
+  type ShutdownSummary,
+} from "./lib/daemon.js"
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal.js"
 import { StartupSplash, type BootStep } from "./components/StartupSplash.js"
 import { FirstRunWizard, FIRST_RUN_KEY } from "./components/FirstRunWizard.js"
+import { ExitConfirmModal } from "./components/ExitConfirmModal.js"
 import { LiveWorkspace } from "./workspaces/LiveWorkspace.js"
 import { ComputeHubWorkspace } from "./workspaces/ComputeHubWorkspace.js"
 
@@ -55,6 +63,9 @@ export function App() {
   ])
   const [toast, setToast] = createSignal<string | null>(null)
   const [wizardVisible, setWizardVisible] = createSignal(false)
+  const [exitOpen, setExitOpen] = createSignal(false)
+  const [exitBusy, setExitBusy] = createSignal(false)
+  const [exitSummary, setExitSummary] = createSignal<ShutdownSummary | null>(null)
   let toastTimer: ReturnType<typeof setTimeout> | undefined
 
   if (qRoom) applyTheme(initTheme)
@@ -89,7 +100,7 @@ export function App() {
     setSplashError(null)
     setBootSteps([
       { id: "daemon", label: "SeaVoice Engine", detail: "Connecting to local daemon (127.0.0.1:8787)...", state: "loading" },
-      { id: "asr", label: "GPU Speech Recognition", detail: "Preparing CUDA speech model...", state: "pending" },
+      { id: "asr", label: "Local Speech Recognition", detail: "Preparing native speech model (transcribe.cpp)...", state: "pending" },
       { id: "llm", label: "LM Studio Translator", detail: "Preparing local translation model...", state: "pending" },
     ])
 
@@ -168,8 +179,8 @@ export function App() {
         setStep("asr", {
           state: boot.data.gpu_worker_ready ? "done" : "error",
           detail: boot.data.gpu_worker_ready
-            ? `${wh?.gpu_name ?? "CUDA GPU"} · ${loadedAsr}`
-            : "Local GPU worker did not start (check Settings → Logs)",
+            ? `${wh?.gpu_name ?? "Local Engine"} · ${loadedAsr}`
+            : "Local speech model not loaded (open Local AI → Prerequisites)",
         })
         setStep("llm", {
           state: boot.data.lmstudio_ready ? "done" : "error",
@@ -179,7 +190,14 @@ export function App() {
         })
         setLocalOnline(Boolean(boot.data.lmstudio_ready))
         if (boot.data.warnings && boot.data.warnings.length > 0) {
-          setSplashError(boot.data.warnings.join(" | "))
+          // Don't trap the user behind a blurred splash screen if one engine is ready;
+          // let them enter immediately with a clear toast pointing to Local AI setup.
+          if (boot.data.gpu_worker_ready || boot.data.lmstudio_ready) {
+            setSplashVisible(false)
+            showToast(boot.data.warnings[0] ?? "Open Local AI to finish setup")
+          } else {
+            setSplashError(boot.data.warnings.join(" | "))
+          }
         } else {
           setTimeout(() => setSplashVisible(false), 450)
         }
@@ -192,14 +210,27 @@ export function App() {
   }
 
   const syncLocalStatus = async () => {
-    const [cfg, provRes] = await Promise.all([daemon.pipelineGet(), daemon.localProviders()])
+    const [cfg, provRes, wRes] = await Promise.all([
+      daemon.pipelineGet(),
+      daemon.localProviders(),
+      daemon.workerStatus(),
+    ])
     if (cfg) {
       setPipeSummary(cfg)
       setActiveTier(cfg.translation_tier === "cloud-api" ? "cloud-api" : "local")
     }
     const pid = cfg?.translation_provider_id ?? "lmstudio"
     const activeProv = provRes?.providers?.find((p) => p.id === pid)
-    setLocalOnline(Boolean(activeProv?.online))
+    const lmOnline = Boolean(activeProv?.online)
+    setLocalOnline(lmOnline)
+    // Clear any stale `localStarting` flag as soon as backend reports bootstrap is not running
+    // or models are already loaded and ready!
+    const asrLoaded = (wRes?.health?.loaded_models?.length ?? 0) > 0
+    if (provRes && !provRes.bootstrap_in_progress) {
+      setLocalStarting(false)
+    } else if (asrLoaded && lmOnline) {
+      setLocalStarting(false)
+    }
   }
 
   const maybeShowFirstRunWizard = async () => {
@@ -215,6 +246,16 @@ export function App() {
   onMount(() => {
     const teardown = initSeaGlassRuntime()
     onCleanup(teardown)
+    const onCloseRequested = async () => {
+      const summary = await getShutdownSummary()
+      setExitSummary(summary)
+      setExitBusy(false)
+      setExitOpen(true)
+    }
+    const closeListener = () => void onCloseRequested()
+    window.addEventListener("seavoice-close-requested", closeListener)
+    void markExitHandlerReady()
+    onCleanup(() => window.removeEventListener("seavoice-close-requested", closeListener))
     void runStartupSequence().then(() => maybeShowFirstRunWizard())
     const statusPoll = setInterval(() => void syncLocalStatus(), 10000)
     onCleanup(() => clearInterval(statusPoll))
@@ -230,8 +271,8 @@ export function App() {
   ]
 
   const engineChipLabel = () => {
-    if (localStarting()) return `${t("tier_local")} · ${t("status_starting")}`
     const cfg = pipeSummary()
+    if (localStarting() && !localOnline()) return `${t("tier_local")} · ${t("status_starting")}`
     if (cfg?.translation_provider_id === "lmstudio") {
       if (!localOnline()) return `LM Studio · ${t("status_offline")}`
       return `LM Studio${cfg.translation_model ? ` · ${cfg.translation_model}` : ""}`
@@ -409,6 +450,21 @@ export function App() {
           error={splashError()}
           onSkip={() => setSplashVisible(false)}
           onRetry={() => void runStartupSequence()}
+        />
+      </Show>
+
+      <Show when={exitOpen()}>
+        <ExitConfirmModal
+          t={t}
+          summary={exitSummary()}
+          busy={exitBusy()}
+          onCancel={() => {
+            if (!exitBusy()) setExitOpen(false)
+          }}
+          onConfirm={() => {
+            setExitBusy(true)
+            void quitAppCompletely()
+          }}
         />
       </Show>
 

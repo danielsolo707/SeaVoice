@@ -48,11 +48,22 @@ export function ComputeHubWorkspace(props: Props) {
     try {
       const es = new EventSource(`${DAEMON_BASE}/api/models/progress`)
       es.onmessage = (ev) => {
-        const prog = JSON.parse(ev.data) as DownloadProgress
+        let prog: DownloadProgress
+        try {
+          prog = JSON.parse(ev.data) as DownloadProgress
+        } catch {
+          return
+        }
+        // Vulkan SDK & Silero VAD are handled by LocalProvidersPanel's Prerequisites section.
+        if (prog.model_id === "vulkan-sdk" || prog.model_id === "silero-vad") return
         setDlProgress((prev) => ({ ...prev, [prog.model_id]: prog }))
         if (prog.stage === "installed") {
           setInstalledMap((prev) => ({ ...prev, [prog.model_id]: true }))
-          props.onToast(`${prog.model_id} installed & SHA-256 verified!`)
+          props.onToast(
+            prog.model_id === "llama-server"
+              ? (prog.message || "llama-server installed!")
+              : `${prog.model_id} installed & SHA-256 verified!`,
+          )
         }
       }
       onCleanup(() => es.close())
@@ -200,21 +211,50 @@ export function ComputeHubWorkspace(props: Props) {
                     <div class="sv-list-row__main">
                       <strong>{props.t("hub_llama_title")}</strong>
                       <span class="sv-muted">{props.t("hub_llama_desc")}</span>
+                      <Show
+                        when={
+                          dlProgress()["llama-server"]?.stage === "downloading" ||
+                          dlProgress()["llama-server"]?.stage === "verifying"
+                        }
+                      >
+                        <div class="sv-meter sv-meter--slim" style={{ "margin-top": "4px" }}>
+                          <div
+                            class="sv-meter__fill"
+                            style={{ width: `${Math.max(4, dlProgress()["llama-server"]!.percent)}%` }}
+                          />
+                        </div>
+                      </Show>
                     </div>
-                    <button
-                      type="button"
-                      class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
-                      onClick={async () => {
-                        const r = await daemon.installRuntime("llama-server")
-                        props.onToast(
-                          r.ok
-                            ? "Downloading official llama-server Vulkan binary..."
-                            : (r.data?.error ?? "Daemon offline"),
-                        )
-                      }}
+                    <Show
+                      when={
+                        dlProgress()["llama-server"]?.stage === "downloading" ||
+                        dlProgress()["llama-server"]?.stage === "verifying"
+                      }
+                      fallback={
+                        <button
+                          type="button"
+                          class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={async () => {
+                            const r = await daemon.installRuntime("llama-server")
+                            props.onToast(
+                              r.ok
+                                ? "Downloading official llama-server Vulkan binary..."
+                                : (r.data?.error ?? "Daemon offline"),
+                            )
+                          }}
+                        >
+                          {props.t("hub_llama_install")}
+                        </button>
+                      }
                     >
-                      {props.t("hub_llama_install")}
-                    </button>
+                      <button
+                        type="button"
+                        class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={() => void daemon.modelCancel("llama-server")}
+                      >
+                        {props.t("hub_cancel")}
+                      </button>
+                    </Show>
                   </div>
 
                   <For each={offlineTranslators()}>

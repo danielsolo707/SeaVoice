@@ -1,7 +1,8 @@
-import { createSignal, For, Show } from "solid-js"
+import { createSignal, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import { daemon, type PipelineConfig } from "../lib/daemon.js"
+import { GlassSelect } from "./GlassSelect.js"
 
 export const FIRST_RUN_KEY = "seavoice_first_run_done"
 
@@ -189,14 +190,14 @@ export function FirstRunWizard(props: Props) {
           <Show when={path() === "cloud"}>
             <div class="sv-field">
               <label for="wizard-provider">{props.t("wizard_provider")}</label>
-              <select
+              <GlassSelect
                 id="wizard-provider"
-                class="sv-select"
+                ariaLabel={props.t("wizard_provider")}
+                size="md"
                 value={providerId()}
-                onChange={(e) => setProviderId(e.currentTarget.value)}
-              >
-                <For each={[...CLOUD_PROVIDERS]}>{(p) => <option value={p.id}>{p.label}</option>}</For>
-              </select>
+                options={CLOUD_PROVIDERS.map((p) => ({ value: p.id, label: p.label }))}
+                onChange={(val) => setProviderId(val)}
+              />
             </div>
             <div class="sv-field">
               <label for="wizard-api-key">{props.t("wizard_api_key")}</label>

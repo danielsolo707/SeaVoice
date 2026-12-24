@@ -28,6 +28,7 @@ import {
 } from "../lib/daemon.js"
 import { LocalProvidersPanel } from "./LocalProvidersPanel.js"
 import { SpeechModelPickerModal } from "./SpeechModelPickerModal.js"
+import { GlassSelect } from "./GlassSelect.js"
 
 /** Only render daemon-generated QR SVG; reject anything with scripts,
  * event handlers, or external references (defense in depth with CSP). */
@@ -90,6 +91,14 @@ export function SettingsModal(props: Props) {
   const [ankiStatus, setAnkiStatus] = createSignal("")
   const [diagEvents, setDiagEvents] = createSignal<DiagnosticEvent[]>([])
   const [diagErrorCount, setDiagErrorCount] = createSignal(0)
+  const [watchdogInfo, setWatchdogInfo] = createSignal<{
+    healthy: boolean
+    panic_count: number
+    stall_count: number
+    recovery_count: number
+    unclean_exit_detected: boolean
+  } | null>(null)
+  const [recoverBusy, setRecoverBusy] = createSignal(false)
   const [pipeCfg, setPipeCfg] = createSignal<PipelineConfig>({
     asr_tier: "cloud-api",
     asr_provider_id: "groq",
@@ -142,7 +151,7 @@ export function SettingsModal(props: Props) {
   }
 
   const loadAll = async () => {
-    const [ov, dev, pipe, auto, qr, wStat, logs, mem] = await Promise.all([
+    const [ov, dev, pipe, auto, qr, wStat, logs, mem, wd] = await Promise.all([
       daemon.overlayPrefsGet(),
       daemon.devices(),
       daemon.pipelineGet(),
@@ -151,6 +160,7 @@ export function SettingsModal(props: Props) {
       daemon.workerStatus(),
       daemon.diagnosticsLogs(),
       daemon.systemMemory(),
+      daemon.systemWatchdog(),
     ])
     if (ov) setOverlayPrefs({ ...DEFAULT_OVERLAY_PREFS, ...ov })
     if (dev?.devices) setDevices(dev.devices)
@@ -166,6 +176,15 @@ export function SettingsModal(props: Props) {
       setDiagErrorCount(logs.error_count)
     }
     if (mem?.ok) setMemSnap(mem)
+    if (wd?.ok) {
+      setWatchdogInfo({
+        healthy: wd.healthy,
+        panic_count: wd.panic_count,
+        stall_count: wd.stall_count,
+        recovery_count: wd.recovery_count,
+        unclean_exit_detected: wd.unclean_exit_detected,
+      })
+    }
   }
 
   onMount(() => {
@@ -632,36 +651,40 @@ export function SettingsModal(props: Props) {
               <div class="sv-row">
                 <div class="sv-field">
                   <label for="ov-autohide">{props.t("ov_auto_hide")}</label>
-                  <select
+                  <GlassSelect
                     id="ov-autohide"
-                    class="sv-select"
+                    ariaLabel={props.t("ov_auto_hide")}
+                    size="md"
                     value={String(overlayPrefs().auto_hide_sec)}
-                    onChange={(e) => void saveOverlay({ auto_hide_sec: Number(e.currentTarget.value) })}
-                  >
-                    <option value="0">{props.t("ov_auto_hide_off")}</option>
-                    <option value="3">3s</option>
-                    <option value="6">6s</option>
-                    <option value="10">10s</option>
-                    <option value="15">15s</option>
-                  </select>
+                    options={[
+                      { value: "0", label: props.t("ov_auto_hide_off") },
+                      { value: "3", label: "3s" },
+                      { value: "6", label: "6s" },
+                      { value: "10", label: "10s" },
+                      { value: "15", label: "15s" },
+                    ]}
+                    onChange={(v) => void saveOverlay({ auto_hide_sec: Number(v) })}
+                  />
                 </div>
                 <div class="sv-field">
                   <label for="ov-layout">{props.t("ov_layout_title")}</label>
-                  <select
+                  <GlassSelect
                     id="ov-layout"
-                    class="sv-select"
+                    ariaLabel={props.t("ov_layout_title")}
+                    size="md"
                     value={overlayPrefs().layout_mode}
-                    onChange={(e) =>
+                    options={[
+                      { value: "rollup", label: props.t("ov_layout_rollup") },
+                      { value: "wrap", label: props.t("ov_layout_wrap") },
+                      { value: "shrink", label: props.t("ov_layout_shrink") },
+                      { value: "ellipsis", label: props.t("ov_layout_ellipsis") },
+                    ]}
+                    onChange={(v) =>
                       void saveOverlay({
-                        layout_mode: e.currentTarget.value as OverlayPrefs["layout_mode"],
+                        layout_mode: v as OverlayPrefs["layout_mode"],
                       })
                     }
-                  >
-                    <option value="rollup">{props.t("ov_layout_rollup")}</option>
-                    <option value="wrap">{props.t("ov_layout_wrap")}</option>
-                    <option value="shrink">{props.t("ov_layout_shrink")}</option>
-                    <option value="ellipsis">{props.t("ov_layout_ellipsis")}</option>
-                  </select>
+                  />
                 </div>
               </div>
 
@@ -835,27 +858,31 @@ export function SettingsModal(props: Props) {
                       <strong>{props.t("live_device")}</strong>
                       <span class="sv-muted">{props.t("pipe_dev_desc")}</span>
                     </div>
-                    <select
+                    <GlassSelect
                       id="set-dev"
-                      aria-label={props.t("live_device")}
-                      class="sv-select sv-select--mini"
-                      style={{ "max-width": "240px" }}
+                      ariaLabel={props.t("live_device")}
+                      size="sm"
+                      maxWidth="250px"
+                      minMenuWidth={250}
+                      leadingIcon="audio"
+                      align="end"
                       value={selectedDevice()}
-                      onChange={(e) => {
-                        setSelectedDevice(e.currentTarget.value)
-                        localStorage.setItem("seavoice_audio_device", e.currentTarget.value)
+                      options={[
+                        { value: "default", label: props.t("pipe_dev_default"), dot: "ready" },
+                        ...devices()
+                          .filter((d) => d.kind === "loopback")
+                          .map((d) => ({
+                            value: d.name,
+                            label: d.name,
+                            hint: d.is_default ? props.t("ov_color_default") : undefined,
+                            dot: (d.is_default ? "live" : "idle") as "live" | "idle",
+                          })),
+                      ]}
+                      onChange={(v) => {
+                        setSelectedDevice(v)
+                        localStorage.setItem("seavoice_audio_device", v)
                       }}
-                    >
-                      <option value="default">{props.t("pipe_dev_default")}</option>
-                      <For each={devices().filter((d) => d.kind === "loopback")}>
-                        {(d) => (
-                          <option value={d.name}>
-                            {d.name}
-                            {d.is_default ? ` (${props.t("ov_color_default")})` : ""}
-                          </option>
-                        )}
-                      </For>
-                    </select>
+                    />
                   </div>
 
                   <div class="sv-list-row">
@@ -863,13 +890,22 @@ export function SettingsModal(props: Props) {
                       <strong>{props.t("live_asr_backend")}</strong>
                       <span class="sv-muted">{props.t("pipe_asr_desc")}</span>
                     </div>
-                    <select
+                    <GlassSelect
                       id="set-asr"
-                      aria-label={props.t("live_asr_backend")}
-                      class="sv-select sv-select--mini"
+                      ariaLabel={props.t("live_asr_backend")}
+                      size="sm"
+                      minMenuWidth={250}
+                      align="end"
                       value={`${pipeCfg().asr_tier}:${pipeCfg().asr_provider_id}`}
-                      onChange={(e) => {
-                        const [tier, prov] = e.currentTarget.value.split(":")
+                      options={[
+                        { value: "local:transcribe-cpp", label: props.t("pipe_asr_local") },
+                        { value: "cloud-api:groq", label: props.t("pipe_asr_groq") },
+                        { value: "cloud-api:openai", label: props.t("pipe_asr_openai") },
+                        { value: "cloud-api:deepgram", label: props.t("pipe_asr_deepgram") },
+                        { value: "cloud-api:soniox", label: props.t("pipe_asr_soniox") },
+                      ]}
+                      onChange={(val) => {
+                        const [tier, prov] = val.split(":")
                         void updatePipe({
                           asr_tier: tier,
                           asr_provider_id: prov,
@@ -885,13 +921,7 @@ export function SettingsModal(props: Props) {
                                     : "whisper-large-v3-turbo",
                         })
                       }}
-                    >
-                      <option value="local:transcribe-cpp">{props.t("pipe_asr_local")}</option>
-                      <option value="cloud-api:groq">{props.t("pipe_asr_groq")}</option>
-                      <option value="cloud-api:openai">{props.t("pipe_asr_openai")}</option>
-                      <option value="cloud-api:deepgram">{props.t("pipe_asr_deepgram")}</option>
-                      <option value="cloud-api:soniox">{props.t("pipe_asr_soniox")}</option>
-                    </select>
+                    />
                   </div>
 
                   <div class="sv-list-row sv-list-row--interactive" onClick={() => setSpeechPickerOpen(true)}>
@@ -918,13 +948,27 @@ export function SettingsModal(props: Props) {
                       <span class="sv-muted">{props.t("pipe_mt_desc")}</span>
                     </div>
                     <div class="sv-row" style={{ gap: "6px" }}>
-                      <select
+                      <GlassSelect
                         id="set-mt"
-                        aria-label={props.t("live_translator")}
-                        class="sv-select sv-select--mini"
+                        ariaLabel={props.t("live_translator")}
+                        size="sm"
+                        minMenuWidth={200}
+                        searchable
+                        searchPlaceholder={props.t("live_search_options")}
+                        emptyLabel={props.t("live_no_options")}
                         value={pipeCfg().translation_provider_id}
-                        onChange={(e) => {
-                          const prov = e.currentTarget.value
+                        options={[
+                          { value: "lmstudio", label: "LM Studio (Local)" },
+                          { value: "ollama", label: "Ollama (Local)" },
+                          { value: "local-gguf", label: "llama-server" },
+                          { value: "openai-compatible", label: "Custom Local" },
+                          { value: "deepseek", label: "DeepSeek Flash" },
+                          { value: "openai", label: "OpenAI GPT-5 Mini" },
+                          { value: "google", label: "Gemini 2.5 Flash" },
+                          { value: "anthropic", label: "Claude Sonnet 4.5" },
+                          { value: "openrouter", label: "OpenRouter" },
+                        ]}
+                        onChange={(prov) => {
                           const tier =
                             prov === "lmstudio" || prov === "ollama" || prov === "local-gguf" ? "local" : "cloud-api"
                           void updatePipe({
@@ -944,17 +988,7 @@ export function SettingsModal(props: Props) {
                                         : "deepseek-flash",
                           })
                         }}
-                      >
-                        <option value="lmstudio">LM Studio (Local)</option>
-                        <option value="ollama">Ollama (Local)</option>
-                        <option value="local-gguf">llama-server</option>
-                        <option value="openai-compatible">Custom Local</option>
-                        <option value="deepseek">DeepSeek Flash</option>
-                        <option value="openai">OpenAI GPT-5 Mini</option>
-                        <option value="google">Gemini 2.5 Flash</option>
-                        <option value="anthropic">Claude Sonnet 4.5</option>
-                        <option value="openrouter">OpenRouter</option>
-                      </select>
+                      />
                       <input
                         id="set-mt-model"
                         dir="ltr"
@@ -978,19 +1012,23 @@ export function SettingsModal(props: Props) {
                       <strong>{props.t("pipe_preset_title")}</strong>
                       <span class="sv-muted">{props.t("pipe_preset_desc")}</span>
                     </div>
-                    <select
+                    <GlassSelect
                       id="set-preset"
-                      aria-label={props.t("pipe_preset_title")}
-                      class="sv-select sv-select--mini"
+                      ariaLabel={props.t("pipe_preset_title")}
+                      size="sm"
+                      minMenuWidth={210}
+                      align="end"
+                      leadingIcon="tone"
                       value={pipeCfg().prompt_preset || "anime"}
-                      onChange={(e) => void updatePipe({ prompt_preset: e.currentTarget.value })}
-                    >
-                      <option value="anime">{props.t("pipe_preset_anime")}</option>
-                      <option value="daily">{props.t("pipe_preset_daily")}</option>
-                      <option value="esports">{props.t("pipe_preset_esports")}</option>
-                      <option value="technical">{props.t("pipe_preset_technical")}</option>
-                      <option value="custom">{props.t("pipe_preset_custom")}</option>
-                    </select>
+                      options={[
+                        { value: "anime", label: props.t("pipe_preset_anime") },
+                        { value: "daily", label: props.t("pipe_preset_daily") },
+                        { value: "esports", label: props.t("pipe_preset_esports") },
+                        { value: "technical", label: props.t("pipe_preset_technical") },
+                        { value: "custom", label: props.t("pipe_preset_custom") },
+                      ]}
+                      onChange={(v) => void updatePipe({ prompt_preset: v })}
+                    />
                   </div>
 
                   <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "8px" }}>
@@ -1350,6 +1388,70 @@ export function SettingsModal(props: Props) {
                   <div class="sv-hotkey-row">
                     <span>{props.t("sys_hk_clear")}</span>
                     <kbd class="sv-kbd" dir="ltr">Ctrl + Alt + C</kbd>
+                  </div>
+                </div>
+              </div>
+
+              {/* Crash & Hang Watchdog Health + One-Click Recovery */}
+              <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
+                <div class="sv-row sv-space">
+                  <div>
+                    <div class="sv-row" style={{ gap: "8px" }}>
+                      <strong>{props.t("sys_watchdog_title")}</strong>
+                      <span
+                        class={`sv-mini-tag ${
+                          watchdogInfo()?.healthy !== false ? "is-green" : "is-coral"
+                        }`}
+                      >
+                        {watchdogInfo()?.healthy !== false
+                          ? `✓ ${props.t("sys_watchdog_healthy")}`
+                          : props.t("sys_watchdog_degraded")}
+                      </span>
+                    </div>
+                    <Show when={watchdogInfo()}>
+                      {(wd) => (
+                        <p class="sv-muted sv-mono" dir="ltr">
+                          Panics: {wd().panic_count} · Stalls: {wd().stall_count} · Recoveries: {wd().recovery_count}
+                          {wd().unclean_exit_detected ? " · unclean previous exit" : ""}
+                        </p>
+                      )}
+                    </Show>
+                  </div>
+                  <div class="sv-row" style={{ gap: "6px" }}>
+                    <button
+                      type="button"
+                      disabled={recoverBusy()}
+                      class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                      onClick={async () => {
+                        setRecoverBusy(true)
+                        try {
+                          const r = await daemon.systemRecover(false)
+                          await loadAll()
+                          props.onToast(r.ok ? props.t("toast_resumed") : "Recover failed")
+                        } finally {
+                          setRecoverBusy(false)
+                        }
+                      }}
+                    >
+                      {props.t("sys_watchdog_recover_soft")}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={recoverBusy()}
+                      class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
+                      onClick={async () => {
+                        setRecoverBusy(true)
+                        try {
+                          const r = await daemon.systemRecover(true)
+                          await loadAll()
+                          props.onToast(r.ok ? props.t("toast_resumed") : "Hard reload failed")
+                        } finally {
+                          setRecoverBusy(false)
+                        }
+                      }}
+                    >
+                      {props.t("sys_watchdog_recover_hard")}
+                    </button>
                   </div>
                 </div>
               </div>

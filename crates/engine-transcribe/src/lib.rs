@@ -16,9 +16,9 @@ pub mod gguf_header;
 pub mod subtitle_credits;
 
 pub use catalog::{
-    choices_for_language, find_catalog_model, language_name, resolve_model_path,
-    resolve_silero_vad_path, CatalogModel, ModelRecommendation, ModelStatusReport,
-    RecommendationKind, CATALOG_MODELS, LANGUAGES, SILERO_VAD_ARTIFACT,
+    check_single_catalog_model_status, choices_for_language, find_catalog_model, language_name,
+    resolve_model_path, resolve_silero_vad_path, CatalogModel, ModelRecommendation,
+    ModelStatusReport, RecommendationKind, CATALOG_MODELS, LANGUAGES, SILERO_VAD_ARTIFACT,
 };
 pub use download::{download_catalog_model, download_silero_vad, DownloadEvent, DownloadStage};
 pub use engine::{

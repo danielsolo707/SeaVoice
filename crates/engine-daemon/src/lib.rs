@@ -9,6 +9,7 @@
 pub mod features;
 pub mod live_pro;
 pub mod pipeline;
+pub mod watchdog;
 pub mod worker_supervisor;
 pub mod ws_asr;
 
@@ -21,6 +22,7 @@ mod mcp;
 
 pub use auth::*;
 pub use mcp::*;
+pub use watchdog::{install_panic_hook, perform_recovery, BreakerState, CircuitBreaker, WatchdogState};
 pub(crate) use handlers_core::*;
 pub(crate) use handlers_extra::*;
 pub(crate) use handlers_system::*;
@@ -95,6 +97,13 @@ pub struct LiveCaptureHandles {
     pub active_session_id: Option<i64>,
     pub target_app: Option<String>,
     pub capture_mode: String,
+    pub paused: bool,
+    pub last_loopback_device: Option<String>,
+    pub last_mic_device: Option<String>,
+    pub last_include_mic: bool,
+    pub last_vad_mode: String,
+    pub last_mode: String,
+    pub last_energy_threshold: f32,
 }
 
 fn default_overlay_style() -> String {
@@ -296,8 +305,15 @@ pub struct DaemonState {
     pub worker_health_cache: Mutex<Option<(Instant, String, Option<Value>)>>,
     pub lms_disk_cache: Mutex<Option<(Instant, Vec<DiscoveredLocalModel>)>>,
     pub bootstrap_in_progress: AtomicBool,
+    pub lmstudio_server_started_by_us: AtomicBool,
+    pub lmstudio_model_loaded_by_us: Mutex<Option<String>>,
+    /// Serializes LM Studio load/unload calls so concurrent clicks never race.
+    pub lmstudio_op_lock: tokio::sync::Mutex<()>,
+    pub shutting_down: AtomicBool,
     pub translation_cache: Mutex<LruTranslationCache>,
     pub live_reset_gen: AtomicU64,
+    pub live_state_seq: AtomicU64,
+    pub watchdog: WatchdogState,
     pub last_speech_epoch: AtomicU64,
     /// Last finalized local ASR inference time in ms (drives adaptive CPU partial gating).
     pub last_asr_elapsed_ms: AtomicU64,
@@ -368,6 +384,8 @@ impl DaemonState {
         let room_token: String = engine_native_win::os_random_bytes(12)
             .map(|b| b.iter().map(|x| format!("{x:02x}")).collect())
             .unwrap_or_else(|_| auth_token.chars().take(24).collect());
+        let watchdog = WatchdogState::new(data_dir.clone());
+        let unclean_prev = watchdog.unclean_exit_detected.load(Ordering::Relaxed);
         let state = Arc::new(Self {
             vault: SecureVault::new(data_dir.join("vault.json")),
             models: LocalModelStore::new(data_dir.join("models")),
@@ -391,6 +409,13 @@ impl DaemonState {
                 active_session_id: None,
                 target_app: None,
                 capture_mode: "idle".into(),
+                paused: false,
+                last_loopback_device: None,
+                last_mic_device: None,
+                last_include_mic: false,
+                last_vad_mode: "auto".into(),
+                last_mode: "live".into(),
+                last_energy_threshold: 0.006,
             }),
             llm_mgr: Mutex::new(LocalLlmServerManager::default()),
             worker_cfg: Mutex::new(init_worker),
@@ -402,8 +427,14 @@ impl DaemonState {
             worker_health_cache: Mutex::new(None),
             lms_disk_cache: Mutex::new(None),
             bootstrap_in_progress: AtomicBool::new(false),
+            lmstudio_server_started_by_us: AtomicBool::new(false),
+            lmstudio_model_loaded_by_us: Mutex::new(None),
+            lmstudio_op_lock: tokio::sync::Mutex::new(()),
+            shutting_down: AtomicBool::new(false),
             translation_cache: Mutex::new(LruTranslationCache::new(256)),
             live_reset_gen: AtomicU64::new(0),
+            live_state_seq: AtomicU64::new(0),
+            watchdog,
             last_speech_epoch: AtomicU64::new(0),
             last_asr_elapsed_ms: AtomicU64::new(0),
             last_translate_ms: AtomicU64::new(0),
@@ -420,14 +451,24 @@ impl DaemonState {
             room_locks: Mutex::new(HashMap::new()),
         });
 
+        if unclean_prev {
+            state.log_event(
+                "warn",
+                "watchdog",
+                "Previous session exited unexpectedly — recovery guard activated",
+                None,
+                Some("Review System → Diagnostics or press Recover if needed.".into()),
+            );
+        }
+
         let prereq = live_pro::detect_system_prereqs(&state.data_dir);
         if let Some(warn_msg) = prereq["warning_message"].as_str() {
             state.log_event(
-                "warn",
+                "info",
                 "vulkan-sdk",
                 warn_msg.to_string(),
                 Some(format!("Official SDK: {}", live_pro::VULKAN_SDK_OFFICIAL_PAGE)),
-                Some("Open Compute & Models → Status & Hardware and click 'Download Vulkan SDK'.".into()),
+                Some("Open Local AI → Prerequisites to manage GPU & runtime setup.".into()),
             );
         }
 
@@ -437,6 +478,116 @@ impl DaemonState {
     pub fn touch_last_speech(&self) {
         self.last_speech_epoch
             .store(unix_now() as u64, Ordering::Relaxed);
+    }
+
+    pub fn is_live_paused(&self) -> bool {
+        self.capture.lock().paused
+    }
+
+    /// Snapshot of active background processes/resources owned by SeaVoice,
+    /// shown in the exit confirmation dialog.
+    pub fn shutdown_summary(&self) -> Value {
+        let listening = {
+            let cap = self.capture.lock();
+            cap.loopback.is_some() || cap.mic.is_some() || {
+                #[cfg(windows)]
+                { cap.process_loopback.is_some() }
+                #[cfg(not(windows))]
+                { false }
+            }
+        };
+        let eng = self.transcribe.status();
+        let active_downloads = self.download_cancels.lock().len();
+        let llama_server_running = self.llm_mgr.lock().is_running();
+        let lmstudio_model = self.lmstudio_model_loaded_by_us.lock().clone();
+        let lmstudio_server = self.lmstudio_server_started_by_us.load(Ordering::Relaxed);
+
+        json!({
+            "listening": listening,
+            "active_downloads": active_downloads,
+            "asr_model": eng.model_id,
+            "vad_loaded": eng.vad_loaded,
+            "llama_server_running": llama_server_running,
+            "lmstudio_model_loaded_by_us": lmstudio_model,
+            "lmstudio_server_started_by_us": lmstudio_server,
+        })
+    }
+
+    /// Idempotently stop every background capture, download, subprocess, GPU model,
+    /// and LM Studio server/model started by SeaVoice.
+    pub fn shutdown_all(&self) {
+        if self
+            .shutting_down
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        tracing::info!("SeaVoice shutting down all background processes and resources...");
+
+        // 1. Cancel all in-flight downloads.
+        {
+            let mut cancels = self.download_cancels.lock();
+            for (_, flag) in cancels.drain() {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // 2. Stop active audio capture threads, close SQLite session, and persist live transcript.
+        let had_capture = {
+            let mut cap = self.capture.lock();
+            let active = cap.loopback.is_some() || cap.mic.is_some() || {
+                #[cfg(windows)]
+                { cap.process_loopback.is_some() }
+                #[cfg(not(windows))]
+                { false }
+            };
+            if let Some(mut old) = cap.loopback.take() {
+                old.stop();
+            }
+            #[cfg(windows)]
+            if let Some(mut old) = cap.process_loopback.take() {
+                old.stop();
+            }
+            if let Some(mut old) = cap.mic.take() {
+                old.stop();
+            }
+            cap.capture_mode = "idle".into();
+            cap.target_app = None;
+            if let Some(sid) = cap.active_session_id.take() {
+                let _ = self.store.lock().end_session(sid, unix_now());
+            }
+            active
+        };
+        if had_capture && !self.pipeline_cfg.lock().privacy_mode {
+            let lines = self.recent.lock().clone();
+            let _ = live_pro::save_live_session_bundle(&self.data_dir, &lines);
+        }
+
+        // 3. Stop supervised llama-server subprocess (Win32 Job Object).
+        let _ = self.llm_mgr.lock().stop();
+
+        // 4. Unload in-process transcribe.cpp ASR model and Silero VAD (frees GPU VRAM).
+        let _ = self.transcribe.unload_all();
+
+        // 5. Flush persisted settings atomically & clear crash sentinel so next boot knows exit was clean.
+        save_persisted_settings(self);
+        self.watchdog.clear_sentinel();
+
+        // 6. Release any LM Studio model/server that SeaVoice itself started or loaded
+        //    (bounded timeout so exit can never hang if lms.exe stalls).
+        let lm_model = self.lmstudio_model_loaded_by_us.lock().take();
+        let stop_lm_server = self.lmstudio_server_started_by_us.swap(false, Ordering::SeqCst);
+        if lm_model.is_some() || stop_lm_server {
+            if let Some(lms) = discover_lms_cli() {
+                if let Some(m) = lm_model {
+                    let _ = run_lms_hidden_timeout(&lms, &["unload", &m], Duration::from_secs(4));
+                }
+                if stop_lm_server {
+                    let _ = run_lms_hidden_timeout(&lms, &["server", "stop"], Duration::from_secs(4));
+                }
+            }
+        }
     }
 
     pub fn log_event(
@@ -554,98 +705,157 @@ impl DaemonState {
 }
 
 pub fn spawn_live_pipeline(state: Arc<DaemonState>) {
-    let mut rx = state.segment_tx.subscribe();
     tokio::spawn(async move {
-        let mut recent_them = Vec::new();
-        let mut hyp_them = HypothesisBuffer::new();
-        let mut hyp_you = HypothesisBuffer::new();
-        let mut lang_lock = LanguageConsensusLock::new(2);
-        let context_pairs = Arc::new(Mutex::new(pipeline::OrderedContextBuffer::new(12)));
-        let translate_sem = Arc::new(tokio::sync::Semaphore::new(3));
-        let mut seen_gen = state.live_reset_gen.load(Ordering::Relaxed);
-        let (mut last_src, mut last_tgt, mut last_preset, mut last_custom) = {
-            let c = state.pipeline_cfg.lock();
-            (
-                c.asr_language.clone(),
-                c.target_language.clone(),
-                c.prompt_preset.clone(),
-                c.custom_prompt.clone(),
-            )
-        };
+        let mut backoff_ms = 50u64;
         loop {
-            match rx.recv().await {
-                Ok(seg) => {
-                    let cur_gen = state.live_reset_gen.load(Ordering::Relaxed);
-                    let (cur_src, cur_tgt, cur_preset, cur_custom) = {
-                        let c = state.pipeline_cfg.lock();
-                        (
-                            c.asr_language.clone(),
-                            c.target_language.clone(),
-                            c.prompt_preset.clone(),
-                            c.custom_prompt.clone(),
-                        )
-                    };
-                    if cur_gen != seen_gen || cur_src != last_src {
-                        seen_gen = cur_gen;
-                        last_src = cur_src;
-                        last_tgt = cur_tgt;
-                        last_preset = cur_preset;
-                        last_custom = cur_custom;
-                        lang_lock.reset();
-                        context_pairs.lock().clear();
-                        recent_them.clear();
-                        hyp_them = HypothesisBuffer::new();
-                        hyp_you = HypothesisBuffer::new();
-                    } else if cur_tgt != last_tgt
-                        || cur_preset != last_preset
-                        || cur_custom != last_custom
-                    {
-                        // Switching target language or style invalidates few-shot translation context
-                        // without discarding ASR consensus lock or echo-guard state.
-                        last_tgt = cur_tgt;
-                        last_preset = cur_preset;
-                        last_custom = cur_custom;
-                        context_pairs.lock().clear();
+            if state.shutting_down.load(Ordering::Relaxed) {
+                break;
+            }
+            if !state.watchdog.pipeline_breaker.lock().allow() {
+                state
+                    .watchdog
+                    .mark_error("pipeline", "crashed", "Pipeline circuit breaker open; waiting for cooldown");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+            state.watchdog.heartbeat("pipeline", "healthy");
+            let st_run = state.clone();
+            let handle = tokio::spawn(async move {
+                run_live_pipeline_inner(st_run).await;
+            });
+            match handle.await {
+                Ok(()) => break, // broadcast channel closed cleanly
+                Err(join_err) => {
+                    if state.shutting_down.load(Ordering::Relaxed) {
+                        break;
                     }
-                    process_captured_segment(
-                        state.clone(),
-                        seg,
-                        &mut recent_them,
-                        &mut hyp_them,
-                        &mut hyp_you,
-                        &mut lang_lock,
-                        context_pairs.clone(),
-                        translate_sem.clone(),
-                    )
-                    .await
-                }
-                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                    tracing::warn!("Live ASR pipeline lagged and dropped {skipped} audio segment(s)");
+                    let msg = if join_err.is_panic() {
+                        "Live pipeline task panicked — restarting automatically".to_string()
+                    } else {
+                        format!("Live pipeline task aborted: {join_err}")
+                    };
+                    state.watchdog.record_panic("pipeline", msg.clone());
+                    let bstate = state.watchdog.pipeline_breaker.lock().record_failure();
                     state.log_event(
-                        "warn",
-                        "audio",
-                        format!("Dropped {skipped} queued audio segment(s) because ASR fell behind"),
-                        None,
-                        Some("Switch to a faster speech model or enable GPU acceleration.".into()),
+                        "error",
+                        "watchdog",
+                        msg,
+                        Some(format!("Circuit breaker: {bstate:?}, retry in {backoff_ms}ms")),
+                        Some("SeaVoice restarted the live pipeline automatically.".into()),
                     );
-                    hyp_them.reset();
-                    hyp_you.reset();
-                    continue;
+                    state.watchdog.record_recovery("pipeline");
+                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    backoff_ms = (backoff_ms * 3).min(5_000);
                 }
-                Err(broadcast::error::RecvError::Closed) => break,
             }
         }
     });
 }
 
-/// Pure-Rust Memory Watchdog:
-/// Periodically monitors single-process RSS + GPU VRAM while idle and cleanly recycles
-/// cached translation strings if approaching the memory ceiling (zero Python subprocesses!).
+async fn run_live_pipeline_inner(state: Arc<DaemonState>) {
+    let mut rx = state.segment_tx.subscribe();
+    let mut recent_them = Vec::new();
+    let mut hyp_them = HypothesisBuffer::new();
+    let mut hyp_you = HypothesisBuffer::new();
+    let mut lang_lock = LanguageConsensusLock::new(2);
+    let context_pairs = Arc::new(Mutex::new(pipeline::OrderedContextBuffer::new(12)));
+    let translate_sem = Arc::new(tokio::sync::Semaphore::new(3));
+    let mut seen_gen = state.live_reset_gen.load(Ordering::Relaxed);
+    let (mut last_src, mut last_tgt, mut last_preset, mut last_custom) = {
+        let c = state.pipeline_cfg.lock();
+        (
+            c.asr_language.clone(),
+            c.target_language.clone(),
+            c.prompt_preset.clone(),
+            c.custom_prompt.clone(),
+        )
+    };
+    loop {
+        match rx.recv().await {
+            Ok(seg) => {
+                state.watchdog.heartbeat("pipeline", "healthy");
+                // Drop stale partial segments queued right before a Pause.
+                if seg.partial && state.is_live_paused() {
+                    continue;
+                }
+                let cur_gen = state.live_reset_gen.load(Ordering::Relaxed);
+                let (cur_src, cur_tgt, cur_preset, cur_custom) = {
+                    let c = state.pipeline_cfg.lock();
+                    (
+                        c.asr_language.clone(),
+                        c.target_language.clone(),
+                        c.prompt_preset.clone(),
+                        c.custom_prompt.clone(),
+                    )
+                };
+                if cur_gen != seen_gen || cur_src != last_src {
+                    seen_gen = cur_gen;
+                    last_src = cur_src;
+                    last_tgt = cur_tgt;
+                    last_preset = cur_preset;
+                    last_custom = cur_custom;
+                    lang_lock.reset();
+                    context_pairs.lock().clear();
+                    recent_them.clear();
+                    hyp_them = HypothesisBuffer::new();
+                    hyp_you = HypothesisBuffer::new();
+                } else if cur_tgt != last_tgt
+                    || cur_preset != last_preset
+                    || cur_custom != last_custom
+                {
+                    last_tgt = cur_tgt;
+                    last_preset = cur_preset;
+                    last_custom = cur_custom;
+                    context_pairs.lock().clear();
+                }
+                process_captured_segment(
+                    state.clone(),
+                    seg,
+                    &mut recent_them,
+                    &mut hyp_them,
+                    &mut hyp_you,
+                    &mut lang_lock,
+                    context_pairs.clone(),
+                    translate_sem.clone(),
+                )
+                .await;
+                state.watchdog.pipeline_breaker.lock().record_success();
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                tracing::warn!("Live ASR pipeline lagged and dropped {skipped} audio segment(s)");
+                state.log_event(
+                    "warn",
+                    "audio",
+                    format!("Dropped {skipped} queued audio segment(s) because ASR fell behind"),
+                    None,
+                    Some("Switch to a faster speech model or enable GPU acceleration.".into()),
+                );
+                hyp_them.reset();
+                hyp_you.reset();
+                continue;
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+/// Active Hang / Stall / Memory Watchdog:
+/// - Every 3s: cancels stalled ASR inference (>30s), detects dead audio capture threads.
+/// - Every 20s: monitors RSS + GPU VRAM while idle and clears cached translations near memory ceiling.
 pub fn spawn_worker_watchdog(state: Arc<DaemonState>) {
     tokio::spawn(async move {
+        let mut tick = 0u64;
         loop {
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            if state.bootstrap_in_progress.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            if state.shutting_down.load(Ordering::Relaxed) {
+                break;
+            }
+            tick = tick.wrapping_add(1);
+            let _actions = state
+                .watchdog
+                .check_stalls(&state, watchdog::ASR_STALL_TIMEOUT_MS);
+
+            if tick % 7 != 0 || state.bootstrap_in_progress.load(Ordering::Relaxed) {
                 continue;
             }
             let now_sec = unix_now() as u64;
@@ -706,6 +916,8 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/qr", get(api_qr))
         .route("/api/room/translate", get(api_room_translate))
         .route("/api/live/start", post(api_live_start))
+        .route("/api/live/pause", post(api_live_pause))
+        .route("/api/live/resume", post(api_live_resume))
         .route("/api/live/stop", post(api_live_stop))
         .route("/api/live/status", get(api_live_status))
         .route("/api/telemetry", get(api_telemetry))
@@ -755,8 +967,11 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/models/custom/{id}", delete(api_models_delete_custom))
         .route("/api/system/prereqs", get(api_system_prereqs))
         .route("/api/system/install-vulkan", post(api_system_install_vulkan))
+        .route("/api/system/install-vad", post(api_system_install_vad))
         .route("/api/translate/benchmark", post(api_translate_benchmark))
         .route("/api/system/memory", get(api_system_memory))
+        .route("/api/system/watchdog", get(watchdog::api_system_watchdog))
+        .route("/api/system/recover", post(watchdog::api_system_recover))
         .route("/api/worker/restart", post(api_worker_restart))
         .route("/api/live/clear", post(api_live_clear))
         .route("/api/live/retranslate", post(api_live_retranslate))
@@ -787,47 +1002,83 @@ pub fn clear_live_subtitles(st: &DaemonState) {
     });
 }
 
+pub fn finalize_recent_partials(st: &DaemonState) {
+    let updated: Vec<LiveSubtitleLine> = {
+        let mut recent = st.recent.lock();
+        let mut out = Vec::new();
+        for l in recent.iter_mut() {
+            if l.partial {
+                l.partial = false;
+                out.push(l.clone());
+            }
+        }
+        out
+    };
+    for line in updated {
+        let _ = st.tx.send(line);
+    }
+}
+
+/// Instant (<1ms) global hotkey toggle (`Ctrl+Alt+P`):
+/// If a session is already active, toggles Pause/Resume while preserving session, target app, device & models!
+/// Only starts a brand new session when completely idle.
 pub fn toggle_live_capture_quick(st: &DaemonState) -> bool {
     let mut cap = st.capture.lock();
-    let running = cap.loopback.is_some() || cap.mic.is_some() || {
+    let has_streams = cap.loopback.is_some() || cap.mic.is_some() || {
         #[cfg(windows)]
         { cap.process_loopback.is_some() }
         #[cfg(not(windows))]
         { false }
     };
-    if running {
-        if let Some(mut old) = cap.loopback.take() {
-            old.stop();
+    if has_streams {
+        let next_paused = !cap.paused;
+        if let Some(ref lb) = cap.loopback {
+            lb.set_paused(next_paused);
         }
         #[cfg(windows)]
-        if let Some(mut old) = cap.process_loopback.take() {
-            old.stop();
+        if let Some(ref pl) = cap.process_loopback {
+            pl.set_paused(next_paused);
         }
-        if let Some(mut old) = cap.mic.take() {
-            old.stop();
+        if let Some(ref mic) = cap.mic {
+            mic.set_paused(next_paused);
         }
-        cap.capture_mode = "idle".into();
-        if let Some(sid) = cap.active_session_id.take() {
-            let _ = st.store.lock().end_session(sid, unix_now());
+        cap.paused = next_paused;
+        st.live_state_seq.fetch_add(1, Ordering::SeqCst);
+        drop(cap);
+        if next_paused {
+            finalize_recent_partials(st);
+            st.watchdog.heartbeat("audio_loopback", "paused");
+        } else {
+            st.watchdog.heartbeat("audio_loopback", "healthy");
         }
-        false
-    } else {
-        if let Ok(sess) = CaptureSession::start(
-            None,
-            SpeakerChannel::Them,
-            0.006,
-            MaxSpeechMode::Auto,
-            st.telemetry_tx.clone(),
-            st.segment_tx.clone(),
-        ) {
-            cap.loopback = Some(sess);
+        return !next_paused;
+    }
+
+    if let Ok(sess) = CaptureSession::start(
+        cap.last_loopback_device.clone(),
+        SpeakerChannel::Them,
+        cap.last_energy_threshold.max(0.001),
+        if cap.last_vad_mode == "fixed" {
+            MaxSpeechMode::Fixed
+        } else {
+            MaxSpeechMode::Auto
+        },
+        st.telemetry_tx.clone(),
+        st.segment_tx.clone(),
+    ) {
+        cap.loopback = Some(sess);
+        cap.paused = false;
+        cap.capture_mode = "wasapi-loopback".into();
+        if cap.active_session_id.is_none() {
             if let Ok(sid) = st.store.lock().new_session("Live Session", "live", unix_now()) {
                 cap.active_session_id = Some(sid);
             }
-            true
-        } else {
-            false
         }
+        st.live_state_seq.fetch_add(1, Ordering::SeqCst);
+        st.watchdog.heartbeat("audio_loopback", "healthy");
+        true
+    } else {
+        false
     }
 }
 
@@ -864,6 +1115,7 @@ async fn api_live_export(
 
 pub async fn serve(addr: SocketAddr, state: Arc<DaemonState>) -> std::io::Result<()> {
     *state.port.lock() = addr.port();
+    watchdog::install_panic_hook(&state);
     spawn_live_pipeline(state.clone());
     spawn_worker_watchdog(state.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -1633,6 +1885,35 @@ mod tests {
         assert!(!sys_after.contains("StylePreset:"), "preset leaked into glossary: {sys_after}");
 
         srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_all_cancels_downloads_and_is_idempotent() {
+        let dir = std::env::temp_dir().join(format!(
+            "seavoice_shutdown_{}_{}",
+            std::process::id(),
+            unix_now() as u64
+        ));
+        let st = DaemonState::new(Some(dir.join("seavoice.db")), false).unwrap();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        st.download_cancels
+            .lock()
+            .insert("test-model".into(), cancel_flag.clone());
+        let summary = st.shutdown_summary();
+        assert_eq!(summary["active_downloads"].as_u64(), Some(1));
+        assert_eq!(summary["listening"].as_bool(), Some(false));
+        assert_eq!(summary["llama_server_running"].as_bool(), Some(false));
+
+        st.shutdown_all();
+        assert!(cancel_flag.load(Ordering::SeqCst));
+        assert!(st.download_cancels.lock().is_empty());
+        assert!(st.shutting_down.load(Ordering::SeqCst));
+
+        // Second call must be a safe no-op.
+        st.shutdown_all();
+        assert!(st.shutting_down.load(Ordering::SeqCst));
+        drop(st);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

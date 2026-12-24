@@ -1119,6 +1119,24 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+/// Native Win32 Yes/No confirmation dialog (fallback when WebView2 UI isn't ready
+/// or when quitting from the System Tray while the main window is hidden).
+#[cfg(windows)]
+pub fn confirm_exit_dialog(title: &str, message: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+    };
+    let w_title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let w_msg: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let flags = MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND;
+    unsafe { MessageBoxW(std::ptr::null_mut(), w_msg.as_ptr(), w_title.as_ptr(), flags) == IDYES }
+}
+
+#[cfg(not(windows))]
+pub fn confirm_exit_dialog(_title: &str, _message: &str) -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

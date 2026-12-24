@@ -283,7 +283,7 @@ pub(crate) async fn api_room_translate(
     }
 }
 
-// ── Live WASAPI Audio Start / Stop / Telemetry ──
+// ── Live WASAPI Audio Start / Pause / Resume / Stop / Telemetry ──
 
 #[derive(Deserialize)]
 pub(crate) struct LiveStartReq {
@@ -296,6 +296,252 @@ pub(crate) struct LiveStartReq {
     pub(crate) target_app: Option<String>,
 }
 
+fn capture_has_streams(cap: &LiveCaptureHandles) -> bool {
+    cap.loopback.is_some() || cap.mic.is_some() || {
+        #[cfg(windows)]
+        { cap.process_loopback.is_some() }
+        #[cfg(not(windows))]
+        { false }
+    }
+}
+
+fn set_streams_paused(cap: &LiveCaptureHandles, paused: bool) {
+    if let Some(ref lb) = cap.loopback {
+        lb.set_paused(paused);
+    }
+    #[cfg(windows)]
+    if let Some(ref pl) = cap.process_loopback {
+        pl.set_paused(paused);
+    }
+    if let Some(ref mic) = cap.mic {
+        mic.set_paused(paused);
+    }
+}
+
+struct TakenCaptureHandles {
+    lb: Option<CaptureSession>,
+    mic: Option<CaptureSession>,
+    #[cfg(windows)]
+    pl: Option<engine_native_win::ProcessLoopbackSession>,
+}
+
+/// Take active capture handles out of the lock and signal stop immediately (<0.05ms),
+/// returning the handles so thread teardown happens OUTSIDE `st.capture.lock()`.
+fn take_and_signal_handles(cap: &mut LiveCaptureHandles) -> TakenCaptureHandles {
+    let lb = cap.loopback.take();
+    if let Some(ref s) = lb {
+        s.signal_stop();
+    }
+    let mic = cap.mic.take();
+    if let Some(ref s) = mic {
+        s.signal_stop();
+    }
+    #[cfg(windows)]
+    let pl = {
+        let p = cap.process_loopback.take();
+        if let Some(ref s) = p {
+            s.signal_stop();
+        }
+        p
+    };
+    TakenCaptureHandles {
+        lb,
+        mic,
+        #[cfg(windows)]
+        pl,
+    }
+}
+
+fn stop_taken_handles_blocking(mut handles: TakenCaptureHandles) {
+    if let Some(ref mut old) = handles.lb {
+        old.stop();
+    }
+    #[cfg(windows)]
+    if let Some(ref mut old) = handles.pl {
+        old.stop();
+    }
+    if let Some(ref mut old) = handles.mic {
+        old.stop();
+    }
+}
+
+struct OpenedCaptureStreams {
+    lb: Option<CaptureSession>,
+    mic: Option<CaptureSession>,
+    capture_mode: String,
+    #[cfg(windows)]
+    pl: Option<engine_native_win::ProcessLoopbackSession>,
+}
+
+pub(crate) async fn reopen_capture_from_saved(st: &Arc<DaemonState>) -> bool {
+    let (lb_dev, mic_dev, include_mic, thresh, vad_mode_str, target_app_clean) = {
+        let cap = st.capture.lock();
+        (
+            cap.last_loopback_device.clone(),
+            cap.last_mic_device.clone(),
+            cap.last_include_mic,
+            cap.last_energy_threshold,
+            cap.last_vad_mode.clone(),
+            cap.target_app.clone(),
+        )
+    };
+    let vad_mode = if vad_mode_str == "fixed" {
+        MaxSpeechMode::Fixed
+    } else {
+        MaxSpeechMode::Auto
+    };
+    let mut warnings = Vec::new();
+    let opened = open_capture_streams(
+        st,
+        lb_dev,
+        mic_dev,
+        include_mic,
+        thresh,
+        vad_mode,
+        target_app_clean,
+        &mut warnings,
+    )
+    .await;
+    let ok = opened.lb.is_some() || opened.mic.is_some() || {
+        #[cfg(windows)]
+        { opened.pl.is_some() }
+        #[cfg(not(windows))]
+        { false }
+    };
+    let old = {
+        let mut cap = st.capture.lock();
+        let taken = take_and_signal_handles(&mut cap);
+        cap.loopback = opened.lb;
+        cap.mic = opened.mic;
+        #[cfg(windows)]
+        { cap.process_loopback = opened.pl; }
+        cap.paused = false;
+        cap.capture_mode = if ok { opened.capture_mode } else { "idle".into() };
+        taken
+    };
+    tokio::task::spawn_blocking(move || {
+        stop_taken_handles_blocking(old);
+    });
+    ok
+}
+
+async fn open_capture_streams(
+    st: &Arc<DaemonState>,
+    loopback_device: Option<String>,
+    mic_device: Option<String>,
+    include_mic: bool,
+    thresh: f32,
+    vad_mode: MaxSpeechMode,
+    target_app_clean: Option<String>,
+    warnings: &mut Vec<String>,
+) -> OpenedCaptureStreams {
+    let tel_tx = st.telemetry_tx.clone();
+    let seg_tx = st.segment_tx.clone();
+    let lb_dev = loopback_device.clone();
+    let mic_dev = mic_device.clone();
+    let target_c = target_app_clean.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let mut capture_mode = "wasapi-loopback".to_string();
+        let mut lb_out: Option<CaptureSession> = None;
+        let mut mic_out: Option<CaptureSession> = None;
+        let mut local_warnings = Vec::new();
+
+        #[cfg(windows)]
+        let mut pl_out: Option<engine_native_win::ProcessLoopbackSession> = None;
+
+        #[cfg(windows)]
+        if let Some(ref app_name) = target_c {
+            if let Some(pid) = engine_native_win::find_audio_app_pid(app_name) {
+                let mut seg = engine_audio::SpeechSegmenter::new(SpeakerChannel::Them, thresh, vad_mode);
+                seg.device_name = format!("{app_name} (PID {pid})");
+                let tel_tx_p = tel_tx.clone();
+                let seg_tx_p = seg_tx.clone();
+                match engine_native_win::ProcessLoopbackSession::start(pid, move |pcm16k| {
+                    let (tel, maybe_seg) = seg.push_16k(pcm16k);
+                    let _ = tel_tx_p.send(tel);
+                    if let Some(captured) = maybe_seg {
+                        let _ = seg_tx_p.send(captured);
+                    }
+                }) {
+                    Ok(sess) => {
+                        pl_out = Some(sess);
+                        capture_mode = "process-loopback".into();
+                    }
+                    Err(e) => {
+                        local_warnings.push(format!("process-loopback fallback ({app_name}): {e}"));
+                    }
+                }
+            }
+        }
+
+        let has_pl = {
+            #[cfg(windows)]
+            { pl_out.is_some() }
+            #[cfg(not(windows))]
+            { false }
+        };
+        if !has_pl {
+            match CaptureSession::start(
+                lb_dev,
+                SpeakerChannel::Them,
+                thresh,
+                vad_mode,
+                tel_tx.clone(),
+                seg_tx.clone(),
+            ) {
+                Ok(sess) => {
+                    lb_out = Some(sess);
+                    if target_c.is_some() {
+                        capture_mode = "wasapi-gated".into();
+                    }
+                }
+                Err(e) => local_warnings.push(format!("loopback: {e}")),
+            }
+        }
+
+        if include_mic {
+            match CaptureSession::start(
+                mic_dev,
+                SpeakerChannel::You,
+                thresh,
+                vad_mode,
+                tel_tx,
+                seg_tx,
+            ) {
+                Ok(sess) => mic_out = Some(sess),
+                Err(e) => local_warnings.push(format!("mic: {e}")),
+            }
+        }
+
+        (
+            OpenedCaptureStreams {
+                lb: lb_out,
+                mic: mic_out,
+                capture_mode,
+                #[cfg(windows)]
+                pl: pl_out,
+            },
+            local_warnings,
+        )
+    })
+    .await
+    .map(|(opened, ws)| {
+        warnings.extend(ws);
+        opened
+    })
+    .unwrap_or_else(|e| {
+        warnings.push(format!("audio open failed: {e}"));
+        OpenedCaptureStreams {
+            lb: None,
+            mic: None,
+            capture_mode: "idle".into(),
+            #[cfg(windows)]
+            pl: None,
+        }
+    })
+}
+
 pub(crate) async fn api_live_start(
     State(st): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -304,147 +550,297 @@ pub(crate) async fn api_live_start(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    let mut cap = st.capture.lock();
-    if let Some(mut old) = cap.loopback.take() {
-        old.stop();
-    }
-    #[cfg(windows)]
-    if let Some(mut old) = cap.process_loopback.take() {
-        old.stop();
-    }
-    if let Some(mut old) = cap.mic.take() {
-        old.stop();
-    }
-
     let thresh = engine_audio::sanitize_energy_threshold(req.energy_threshold.unwrap_or(0.006));
-    let vad_mode = if req.vad_mode.as_deref() == Some("fixed") {
+    let vad_mode_str = if req.vad_mode.as_deref() == Some("fixed") {
+        "fixed".to_string()
+    } else {
+        "auto".to_string()
+    };
+    let vad_mode = if vad_mode_str == "fixed" {
         MaxSpeechMode::Fixed
     } else {
         MaxSpeechMode::Auto
     };
-
     let target_app_clean = req
         .target_app
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s != "all");
-    let mut warnings = Vec::new();
-    let mut capture_mode = "wasapi-loopback".to_string();
+    let include_mic = req.include_mic.unwrap_or(false);
 
-    // Try true per-PID Windows Process Loopback first when user targets a specific app!
-    #[cfg(windows)]
-    if let Some(ref app_name) = target_app_clean {
-        if let Some(pid) = engine_native_win::find_audio_app_pid(app_name) {
-            let mut seg = engine_audio::SpeechSegmenter::new(SpeakerChannel::Them, thresh, vad_mode);
-            seg.device_name = format!("{app_name} (PID {pid})");
-            let tel_tx = st.telemetry_tx.clone();
-            let seg_tx = st.segment_tx.clone();
-            match engine_native_win::ProcessLoopbackSession::start(pid, move |pcm16k| {
-                let (tel, maybe_seg) = seg.push_16k(pcm16k);
-                let _ = tel_tx.send(tel);
-                if let Some(captured) = maybe_seg {
-                    let _ = seg_tx.send(captured);
-                }
-            }) {
-                Ok(sess) => {
-                    cap.process_loopback = Some(sess);
-                    capture_mode = "process-loopback".into();
-                }
-                Err(e) => {
-                    warnings.push(format!("process-loopback fallback ({app_name}): {e}"));
-                }
+    // Fast path: if a warm session is already open & paused with matching target/device, resume in <1ms!
+    {
+        let mut cap = st.capture.lock();
+        if capture_has_streams(&cap)
+            && cap.target_app == target_app_clean
+            && cap.last_loopback_device == req.loopback_device
+            && cap.last_include_mic == include_mic
+        {
+            if cap.paused {
+                set_streams_paused(&cap, false);
+                cap.paused = false;
+                let seq = st.live_state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                let sid = cap.active_session_id;
+                let cm = cap.capture_mode.clone();
+                let lb_active = cap.loopback.is_some() || {
+                    #[cfg(windows)]
+                    { cap.process_loopback.is_some() }
+                    #[cfg(not(windows))]
+                    { false }
+                };
+                let mic_active = cap.mic.is_some();
+                let target_app = cap.target_app.clone();
+                drop(cap);
+                st.watchdog.heartbeat("audio_loopback", "healthy");
+                return Json(json!({
+                    "running": true,
+                    "paused": false,
+                    "resumed": true,
+                    "loopback_active": lb_active,
+                    "capture_mode": cm,
+                    "mic_active": mic_active,
+                    "session_id": sid,
+                    "target_app": target_app,
+                    "state_seq": seq,
+                    "warnings": [],
+                }))
+                .into_response();
             }
         }
     }
+
+    // Take & signal any old streams OUTSIDE opening the new ones (never hold `st.capture.lock()` across `join()`!).
+    let old_handles = {
+        let mut cap = st.capture.lock();
+        take_and_signal_handles(&mut cap)
+    };
+    tokio::task::spawn_blocking(move || {
+        stop_taken_handles_blocking(old_handles);
+    })
+    .await
+    .ok();
+
+    let mut warnings = Vec::new();
+    let opened = open_capture_streams(
+        &st,
+        req.loopback_device.clone(),
+        req.mic_device.clone(),
+        include_mic,
+        thresh,
+        vad_mode,
+        target_app_clean.clone(),
+        &mut warnings,
+    )
+    .await;
 
     let has_proc_loop = {
         #[cfg(windows)]
-        { cap.process_loopback.is_some() }
+        { opened.pl.is_some() }
         #[cfg(not(windows))]
         { false }
     };
-    if !has_proc_loop {
-        let loopback_res = CaptureSession::start(
-            req.loopback_device,
-            SpeakerChannel::Them,
-            thresh,
-            vad_mode,
-            st.telemetry_tx.clone(),
-            st.segment_tx.clone(),
-        );
-        match loopback_res {
-            Ok(sess) => {
-                cap.loopback = Some(sess);
-                if target_app_clean.is_some() {
-                    capture_mode = "wasapi-gated".into();
-                }
-            }
-            Err(e) => warnings.push(format!("loopback: {e}")),
-        }
-    }
-
-    if req.include_mic.unwrap_or(false) {
-        match CaptureSession::start(
-            req.mic_device,
-            SpeakerChannel::You,
-            thresh,
-            vad_mode,
-            st.telemetry_tx.clone(),
-            st.segment_tx.clone(),
-        ) {
-            Ok(sess) => cap.mic = Some(sess),
-            Err(e) => warnings.push(format!("mic: {e}")),
-        }
-    }
-
+    let running = opened.lb.is_some() || opened.mic.is_some() || has_proc_loop;
+    let lb_active = opened.lb.is_some() || has_proc_loop;
+    let mic_active = opened.mic.is_some();
+    let capture_mode = opened.capture_mode;
     let mode = req.mode.unwrap_or_else(|| "live".into());
-    if let Ok(sid) = st.store.lock().new_session("Live Session", &mode, unix_now()) {
-        cap.active_session_id = Some(sid);
-    }
-    cap.target_app = target_app_clean;
-    cap.capture_mode = capture_mode.clone();
 
-    let running = cap.loopback.is_some() || cap.mic.is_some() || has_proc_loop;
+    let (sid, seq) = {
+        let mut cap = st.capture.lock();
+        // Preserve existing session_id if user switched device/app mid-session; create one if none active.
+        if running && cap.active_session_id.is_none() {
+            if let Ok(new_sid) = st.store.lock().new_session("Live Session", &mode, unix_now()) {
+                cap.active_session_id = Some(new_sid);
+            }
+        }
+        cap.loopback = opened.lb;
+        cap.mic = opened.mic;
+        #[cfg(windows)]
+        { cap.process_loopback = opened.pl; }
+        cap.paused = false;
+        cap.target_app = target_app_clean.clone();
+        cap.capture_mode = if running { capture_mode.clone() } else { "idle".into() };
+        cap.last_loopback_device = req.loopback_device;
+        cap.last_mic_device = req.mic_device;
+        cap.last_include_mic = include_mic;
+        cap.last_vad_mode = vad_mode_str;
+        cap.last_mode = mode;
+        cap.last_energy_threshold = thresh;
+        let seq = st.live_state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        (cap.active_session_id, seq)
+    };
+    if running {
+        st.watchdog.heartbeat("audio_loopback", "healthy");
+    }
+
     Json(json!({
         "running": running,
-        "loopback_active": cap.loopback.is_some() || has_proc_loop,
+        "paused": false,
+        "loopback_active": lb_active,
         "capture_mode": capture_mode,
-        "mic_active": cap.mic.is_some(),
-        "session_id": cap.active_session_id,
-        "target_app": cap.target_app,
+        "mic_active": mic_active,
+        "session_id": sid,
+        "target_app": target_app_clean,
+        "state_seq": seq,
         "warnings": warnings,
     }))
     .into_response()
 }
 
+/// Instant (<1ms) Pause: keeps the active translation session, target app, device,
+/// warm audio streams, and loaded models alive while halting speech capture & partials.
+pub(crate) async fn api_live_pause(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let (has_session, sid, target_app, capture_mode, seq) = {
+        let mut cap = st.capture.lock();
+        let has_streams = capture_has_streams(&cap);
+        if has_streams {
+            set_streams_paused(&cap, true);
+            cap.paused = true;
+        }
+        let seq = st.live_state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        (
+            has_streams,
+            cap.active_session_id,
+            cap.target_app.clone(),
+            cap.capture_mode.clone(),
+            seq,
+        )
+    };
+    finalize_recent_partials(&st);
+    if has_session {
+        st.watchdog.heartbeat("audio_loopback", "paused");
+    }
+    Json(json!({
+        "ok": true,
+        "running": has_session,
+        "paused": has_session,
+        "session_id": sid,
+        "target_app": target_app,
+        "capture_mode": capture_mode,
+        "state_seq": seq,
+    }))
+    .into_response()
+}
+
+/// Instant (<1ms) Resume: re-enables the warm capture streams without reopening WASAPI or reloading models.
+/// If the stream died while paused, transparently reopens using the saved device/app settings.
+pub(crate) async fn api_live_resume(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let (alive, need_reopen) = {
+        let cap = st.capture.lock();
+        let has_streams = capture_has_streams(&cap);
+        let dead = (cap.loopback.as_ref().map(|s| !s.is_alive()).unwrap_or(false))
+            || ({
+                #[cfg(windows)]
+                { cap.process_loopback.as_ref().map(|s| !s.is_alive()).unwrap_or(false) }
+                #[cfg(not(windows))]
+                { false }
+            });
+        (has_streams, !has_streams || dead)
+    };
+
+    if alive && !need_reopen {
+        let (sid, target_app, capture_mode, seq) = {
+            let mut cap = st.capture.lock();
+            set_streams_paused(&cap, false);
+            cap.paused = false;
+            let seq = st.live_state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            (cap.active_session_id, cap.target_app.clone(), cap.capture_mode.clone(), seq)
+        };
+        st.watchdog.heartbeat("audio_loopback", "healthy");
+        return Json(json!({
+            "ok": true,
+            "running": true,
+            "paused": false,
+            "resumed_fast": true,
+            "session_id": sid,
+            "target_app": target_app,
+            "capture_mode": capture_mode,
+            "state_seq": seq,
+        }))
+        .into_response();
+    }
+
+    let ok = reopen_capture_from_saved(&st).await;
+    let (sid, target_app, capture_mode, seq) = {
+        let cap = st.capture.lock();
+        let seq = st.live_state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        (cap.active_session_id, cap.target_app.clone(), cap.capture_mode.clone(), seq)
+    };
+    if ok {
+        st.watchdog.heartbeat("audio_loopback", "healthy");
+    }
+    Json(json!({
+        "ok": ok,
+        "running": ok,
+        "paused": false,
+        "resumed_fast": false,
+        "session_id": sid,
+        "target_app": target_app,
+        "capture_mode": capture_mode,
+        "state_seq": seq,
+    }))
+    .into_response()
+}
+
+/// End the live translation session cleanly (stops capture threads off-lock, saves transcript bundle).
+/// Loaded ASR & LLM models remain warm so starting the next session is instant!
 pub(crate) async fn api_live_stop(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    {
+    let (old_handles, ended_sid, seq) = {
         let mut cap = st.capture.lock();
-        if let Some(mut old) = cap.loopback.take() {
-            old.stop();
-        }
-        #[cfg(windows)]
-        if let Some(mut old) = cap.process_loopback.take() {
-            old.stop();
-        }
-        if let Some(mut old) = cap.mic.take() {
-            old.stop();
-        }
+        let taken = take_and_signal_handles(&mut cap);
+        cap.paused = false;
         cap.capture_mode = "idle".into();
         cap.target_app = None;
-        if let Some(sid) = cap.active_session_id.take() {
-            let _ = st.store.lock().end_session(sid, unix_now());
-        }
-    }
-    let saved_path = if !st.pipeline_cfg.lock().privacy_mode {
-        let lines = st.recent.lock().clone();
-        live_pro::save_live_session_bundle(&st.data_dir, &lines)
-    } else {
-        None
+        let sid = cap.active_session_id.take();
+        let seq = st.live_state_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        (taken, sid, seq)
     };
-    Json(json!({ "running": false, "transcript_saved": saved_path })).into_response()
+
+    // Finalize UI partials immediately before joining threads off-thread.
+    finalize_recent_partials(&st);
+    st.watchdog.heartbeat("audio_loopback", "idle");
+
+    let saved_path = tokio::task::spawn_blocking({
+        let st_c = st.clone();
+        move || {
+            stop_taken_handles_blocking(old_handles);
+            if let Some(sid) = ended_sid {
+                let _ = st_c.store.lock().end_session(sid, unix_now());
+            }
+            if !st_c.pipeline_cfg.lock().privacy_mode {
+                let lines = st_c.recent.lock().clone();
+                live_pro::save_live_session_bundle(&st_c.data_dir, &lines)
+            } else {
+                None
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+
+    Json(json!({
+        "running": false,
+        "paused": false,
+        "session_id": Value::Null,
+        "state_seq": seq,
+        "transcript_saved": saved_path,
+    }))
+    .into_response()
 }
 
 pub(crate) async fn api_live_status(
@@ -461,13 +857,23 @@ pub(crate) async fn api_live_status(
         #[cfg(not(windows))]
         { false }
     };
+    let running = capture_has_streams(&cap);
+    let paused = running && cap.paused;
+    let eng = st.transcribe.status();
     Json(json!({
-        "running": cap.loopback.is_some() || cap.mic.is_some() || has_proc_loop,
+        "running": running,
+        "paused": paused,
+        "listening": running && !paused,
         "loopback_active": cap.loopback.is_some() || has_proc_loop,
         "capture_mode": cap.capture_mode,
         "mic_active": cap.mic.is_some(),
         "session_id": cap.active_session_id,
         "target_app": cap.target_app,
+        "state_seq": st.live_state_seq.load(Ordering::Relaxed),
+        "asr_loaded": eng.loaded,
+        "asr_model": eng.model_id,
+        "asr_inferring": eng.inferring,
+        "bootstrap_in_progress": st.bootstrap_in_progress.load(Ordering::Relaxed),
     }))
     .into_response()
 }
@@ -494,7 +900,30 @@ pub(crate) async fn api_state(State(st): State<Arc<DaemonState>>, headers: Heade
         return code.into_response();
     }
     let lines = st.recent.lock().clone();
-    Json(json!({ "lines": lines })).into_response()
+    let reset_gen = st.live_reset_gen.load(Ordering::Relaxed);
+    let state_seq = st.live_state_seq.load(Ordering::Relaxed);
+    let (running, paused, session_id, target_app) = {
+        let cap = st.capture.lock();
+        let r = capture_has_streams(&cap);
+        (r, r && cap.paused, cap.active_session_id, cap.target_app.clone())
+    };
+    let eng = st.transcribe.status();
+    Json(json!({
+        "lines": lines,
+        "reset_gen": reset_gen,
+        "state_seq": state_seq,
+        "running": running,
+        "paused": paused,
+        "listening": running && !paused,
+        "session_id": session_id,
+        "target_app": target_app,
+        "asr_loaded": eng.loaded,
+        "asr_model": eng.model_id,
+        "asr_inferring": eng.inferring,
+        "bootstrap_in_progress": st.bootstrap_in_progress.load(Ordering::Relaxed),
+        "watchdog_panic_count": st.watchdog.panic_count.load(Ordering::Relaxed),
+    }))
+    .into_response()
 }
 
 pub(crate) const MAX_SUBTITLE_TEXT_CHARS: usize = 2_000;

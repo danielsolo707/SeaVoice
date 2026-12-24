@@ -988,30 +988,51 @@ pub const VULKAN_SDK_LATEST_JSON: &str = "https://vulkan.lunarg.com/sdk/latest/w
 pub const VULKAN_SDK_DOWNLOAD_URL: &str =
     "https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe";
 
+fn has_glslc_in_dir(dir: &Path) -> bool {
+    dir.join("Bin").join("glslc.exe").is_file() || dir.join("bin").join("glslc.exe").is_file()
+}
+
 fn find_vulkan_sdk_install() -> Option<String> {
     if let Ok(sdk) = std::env::var("VULKAN_SDK") {
         let p = Path::new(&sdk);
-        if p.join("Bin").join("glslc.exe").is_file() || p.join("bin").join("glslc.exe").is_file() {
+        if has_glslc_in_dir(p) {
             return Some(sdk);
         }
     }
-    if let Ok(entries) = std::fs::read_dir(r"C:\VulkanSDK") {
-        let mut versions: Vec<std::path::PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.join("Bin").join("glslc.exe").is_file()
-                    || p.join("bin").join("glslc.exe").is_file()
-            })
-            .collect();
-        versions.sort();
-        if let Some(last) = versions.pop() {
-            return Some(last.to_string_lossy().into_owned());
+    for root in [r"C:\VulkanSDK", r"C:\Program Files\VulkanSDK"] {
+        if let Ok(entries) = std::fs::read_dir(root) {
+            let mut versions: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| has_glslc_in_dir(p))
+                .collect();
+            versions.sort();
+            if let Some(last) = versions.pop() {
+                return Some(last.to_string_lossy().into_owned());
+            }
         }
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        // Check LunarG registry key so freshly installed SDKs are detected immediately
+        // even before env vars propagate to a running desktop process.
+        if let Ok(out) = std::process::Command::new("reg")
+            .args(["query", r"HKLM\SOFTWARE\LunarG\VulkanSDK", "/s", "/v", "InstallDir"])
+            .creation_flags(0x0800_0000)
+            .output()
+        {
+            if out.status.success() {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    if let Some((_, rest)) = line.split_once("REG_SZ") {
+                        let candidate = rest.trim();
+                        if has_glslc_in_dir(Path::new(candidate)) {
+                            return Some(candidate.to_string());
+                        }
+                    }
+                }
+            }
+        }
         if let Ok(out) = std::process::Command::new("where")
             .arg("glslc.exe")
             .creation_flags(0x0800_0000)
@@ -1031,6 +1052,52 @@ fn find_vulkan_sdk_install() -> Option<String> {
         }
     }
     None
+}
+
+fn check_build_tools_available() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let has_cmake = std::process::Command::new("where")
+            .arg("cmake.exe")
+            .creation_flags(0x0800_0000)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !has_cmake {
+            return false;
+        }
+        let vswhere = Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+        if vswhere.is_file() {
+            if let Ok(out) = std::process::Command::new(vswhere)
+                .args([
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "installationPath",
+                ])
+                .creation_flags(0x0800_0000)
+                .output()
+            {
+                if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+                    return true;
+                }
+            }
+        }
+        std::process::Command::new("where")
+            .arg("cl.exe")
+            .creation_flags(0x0800_0000)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 fn check_winget_available() -> bool {
@@ -1057,29 +1124,44 @@ pub fn detect_system_prereqs(data_dir: &Path) -> Value {
     let sdk_path = find_vulkan_sdk_install();
     let sdk_installed = sdk_path.is_some();
     let vulkan_build_enabled = engine_transcribe::is_vulkan_compiled();
+    let build_tools_available = check_build_tools_available();
     let winget_available = check_winget_available();
     let installer = vulkan_installer_path(data_dir);
-    let installer_ready = installer
-        .is_file()
-        .then(|| std::fs::metadata(&installer).ok().map(|m| m.len()).unwrap_or(0))
-        .filter(|&len| len > 10_000_000)
-        .is_some();
+    let installer_size_bytes = std::fs::metadata(&installer).map(|m| m.len()).unwrap_or(0);
+    let installer_ready = installer.is_file() && installer_size_bytes > 10_000_000;
     let partial_bytes = std::fs::metadata(format!("{}.partial", installer.display()))
         .map(|m| m.len())
         .unwrap_or(0);
 
+    let vad_path = engine_transcribe::resolve_silero_vad_path(data_dir);
+    let vad_installed = vad_path.is_some();
+    let asr_verified_count = verify_asr_models(data_dir)
+        .iter()
+        .filter(|m| m.status == "verified")
+        .count();
+    let llama_path = crate::worker_supervisor::discover_llama_server(data_dir);
+    let llama_server_installed = llama_path.is_some();
+    let lmstudio_cli_available = crate::discover_lms_cli().is_some();
+
     let has_gpu = hw.has_cuda || hw.has_vulkan;
-    let gpu_acceleration_ready = sdk_installed && vulkan_build_enabled;
-    let warning_message = if has_gpu && !sdk_installed {
+    // At runtime a Vulkan-compiled binary only needs vulkan-1.dll (GPU driver);
+    // the LunarG Vulkan SDK (glslc.exe) is strictly a build-time dependency.
+    let gpu_acceleration_ready = hw.has_vulkan && vulkan_build_enabled;
+    let rebuild_command = "cargo build --release -p seavoice-desktop --features vulkan";
+    let warning_message = if gpu_acceleration_ready {
+        None
+    } else if has_gpu && !vulkan_build_enabled && !sdk_installed {
         Some(format!(
-            "Vulkan SDK (glslc.exe) is not installed — speech recognition is running on CPU instead of your {}. Download & install Vulkan SDK to enable GPU acceleration.",
+            "Speech recognition is currently running on CPU. Your {} already has the Vulkan runtime driver; the Vulkan SDK is only needed if you want to rebuild SeaVoice with GPU acceleration.",
             hw.gpu_name
         ))
-    } else if has_gpu && sdk_installed && !vulkan_build_enabled {
+    } else if has_gpu && !vulkan_build_enabled && sdk_installed {
         Some(format!(
-            "Vulkan SDK is installed, but this SeaVoice build was compiled for CPU. Rebuild with `--features engine-transcribe/vulkan` to unlock {} acceleration.",
+            "Vulkan SDK is installed, but this SeaVoice binary was built for CPU. Rebuild with `{rebuild_command}` to enable {} acceleration.",
             hw.gpu_name
         ))
+    } else if !has_gpu {
+        Some("No Vulkan/CUDA GPU driver detected — speech recognition runs on CPU.".into())
     } else {
         None
     };
@@ -1087,14 +1169,24 @@ pub fn detect_system_prereqs(data_dir: &Path) -> Value {
     json!({
         "ok": true,
         "gpu_name": hw.gpu_name,
+        "vram_total_mb": hw.vram_total_mb,
         "has_gpu": has_gpu,
         "vulkan_dll_present": hw.has_vulkan,
         "vulkan_sdk_installed": sdk_installed,
         "vulkan_sdk_path": sdk_path,
         "vulkan_build_enabled": vulkan_build_enabled,
         "gpu_acceleration_ready": gpu_acceleration_ready,
+        "build_tools_available": build_tools_available,
+        "rebuild_command": rebuild_command,
+        "vad_installed": vad_installed,
+        "vad_path": vad_path.map(|p| p.to_string_lossy().into_owned()),
+        "asr_verified_count": asr_verified_count,
+        "llama_server_installed": llama_server_installed,
+        "llama_server_path": llama_path.map(|p| p.to_string_lossy().into_owned()),
+        "lmstudio_cli_available": lmstudio_cli_available,
         "winget_available": winget_available,
         "installer_downloaded": installer_ready,
+        "installer_size_bytes": if installer_ready { installer_size_bytes } else { 0 },
         "installer_path": installer_ready.then(|| installer.to_string_lossy().into_owned()),
         "partial_bytes": partial_bytes,
         "official_url": VULKAN_SDK_OFFICIAL_PAGE,
@@ -1313,9 +1405,9 @@ pub async fn download_vulkan_sdk_native(
         Some("Click 'Run Installer' to complete setup with Windows UAC.".into()),
     );
     emit(
-        "installed",
+        "downloaded",
         done,
         done,
-        format!("Vulkan SDK {latest_ver} downloaded — click Run Installer!"),
+        format!("Vulkan SDK {latest_ver} installer ready — click Run Installer!"),
     );
 }

@@ -9,6 +9,8 @@ description.workspace = true
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+vulkan = ["engine-daemon/vulkan"]
+cuda = ["engine-daemon/cuda"]
 
 [lib]
 name = "seavoice_desktop_lib"

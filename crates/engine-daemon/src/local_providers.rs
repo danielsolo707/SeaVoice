@@ -31,6 +31,14 @@ pub(crate) struct DiscoveredLocalProvider {
     pub(crate) hint: String,
 }
 
+static LMS_CLI_CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Option<PathBuf>)>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) const LMS_LS_TIMEOUT: Duration = Duration::from_secs(8);
+pub(crate) const LMS_SERVER_TIMEOUT: Duration = Duration::from_secs(12);
+pub(crate) const LMS_LOAD_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const LMS_UNLOAD_TIMEOUT: Duration = Duration::from_secs(8);
+
 pub(crate) fn discover_lms_cli() -> Option<PathBuf> {
     if let Ok(env_p) = std::env::var("SEAVOICE_LMS_CLI") {
         let p = PathBuf::from(env_p);
@@ -38,6 +46,29 @@ pub(crate) fn discover_lms_cli() -> Option<PathBuf> {
             return Some(p);
         }
     }
+    let cache = LMS_CLI_CACHE.get_or_init(|| Mutex::new(None));
+    if let Some((at, cached)) = cache.lock().as_ref() {
+        let ttl = if cached.is_some() {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(30)
+        };
+        if at.elapsed() < ttl {
+            if let Some(p) = cached {
+                if p.is_file() || p.components().count() == 1 {
+                    return Some(p.clone());
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+    let found = discover_lms_cli_uncached();
+    *cache.lock() = Some((Instant::now(), found.clone()));
+    found
+}
+
+fn discover_lms_cli_uncached() -> Option<PathBuf> {
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         let p = PathBuf::from(home).join(".lmstudio").join("bin").join("lms.exe");
         if p.is_file() {
@@ -73,21 +104,96 @@ pub(crate) fn discover_lms_cli() -> Option<PathBuf> {
     None
 }
 
-pub(crate) fn run_lms_hidden(lms: &PathBuf, args: &[&str]) -> Result<String, String> {
+/// Run an `lms` CLI command with stdout capture and a hard timeout so a stalled Node CLI never hangs SeaVoice.
+pub(crate) fn run_lms_hidden_capture_timeout(
+    lms: &PathBuf,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    use std::io::Read;
     let mut cmd = std::process::Command::new(lms);
-    cmd.args(args);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().map_err(|e| format!("lms exec failed: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    if out.status.success() {
-        Ok(stdout)
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        Err(format!("lms {:?} failed: {}", args, stderr.trim()))
+    let mut child = cmd.spawn().map_err(|e| format!("lms spawn failed: {e}"))?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = out_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = err_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                let stdout = out_reader.join().unwrap_or_default();
+                let stderr = err_reader.join().unwrap_or_default();
+                if st.success() {
+                    return Ok(stdout);
+                }
+                return Err(format!("lms {:?} failed: {}", args, stderr.trim()));
+            }
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("lms {:?} timed out after {:?}", args, timeout));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("lms wait failed: {e}")),
+        }
+    }
+}
+
+/// Run an `lms` command with a hard timeout so shutdown cleanup never hangs indefinitely.
+pub(crate) fn run_lms_hidden_timeout(
+    lms: &PathBuf,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(lms);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("lms spawn failed: {e}"))?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => return Ok(String::new()),
+            Ok(Some(st)) => return Err(format!("lms {:?} exited with {st}", args)),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("lms {:?} timed out after {:?}", args, timeout));
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => return Err(format!("lms wait failed: {e}")),
+        }
     }
 }
 
@@ -130,44 +236,138 @@ pub(crate) fn parse_lms_ls_json(raw: &str) -> Vec<DiscoveredLocalModel> {
     out
 }
 
+/// Fast LM Studio REST API unload (`POST /api/v1/models/unload`).
+/// Returns `Ok(true)` if handled via HTTP, `Ok(false)` if endpoint unsupported (404/405/501) so caller falls back to CLI.
+pub(crate) async fn lmstudio_rest_unload(
+    client: &reqwest::Client,
+    origin: &str,
+    instance_id: &str,
+) -> Result<bool, String> {
+    let url = format!("{origin}/api/v1/models/unload");
+    let resp = client
+        .post(&url)
+        .timeout(Duration::from_secs(10))
+        .json(&json!({ "instance_id": instance_id }))
+        .send()
+        .await
+        .map_err(|e| format!("LM Studio REST unload failed: {e}"))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(true);
+    }
+    if matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+    ) {
+        return Ok(false);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(format!("LM Studio REST unload HTTP {status}: {}", body.trim()))
+}
+
+/// Fast LM Studio REST API load (`POST /api/v1/models/load`).
+/// Returns `Ok(true)` if loaded via HTTP (~10x faster than spawning Node `lms.exe`),
+/// `Ok(false)` if server doesn't expose v1 load API (caller falls back to `lms.exe`).
+pub(crate) async fn lmstudio_rest_load(
+    client: &reqwest::Client,
+    origin: &str,
+    model_id: &str,
+) -> Result<bool, String> {
+    let url = format!("{origin}/api/v1/models/load");
+    let resp = client
+        .post(&url)
+        .timeout(LMS_LOAD_TIMEOUT)
+        .json(&json!({
+            "model": model_id,
+            "context_length": 4096,
+            "flash_attention": true,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("LM Studio REST load failed: {e}"))?;
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(true);
+    }
+    if matches!(
+        status,
+        StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED
+    ) {
+        return Ok(false);
+    }
+    let body = resp.text().await.unwrap_or_default();
+    Err(format!("LM Studio REST load HTTP {status}: {}", body.trim()))
+}
+
+/// Query currently loaded LM Studio model instance IDs via `/api/v0/models`.
+/// Returns `Some(ids)` when HTTP succeeded, `None` when unreachable/timed out.
+async fn lmstudio_loaded_ids(client: &reqwest::Client, origin: &str) -> Option<Vec<String>> {
+    let resp = client
+        .get(format!("{origin}/api/v0/models"))
+        .timeout(Duration::from_millis(1200))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let val = resp.json::<Value>().await.ok()?;
+    let arr = val["data"].as_array()?;
+    let ids = arr
+        .iter()
+        .filter(|item| item["state"].as_str() == Some("loaded"))
+        .filter_map(|item| item["id"].as_str().map(String::from))
+        .collect();
+    Some(ids)
+}
+
 pub(crate) async fn ensure_lmstudio_ready_and_loaded(
     st: &DaemonState,
     base_url: &str,
     model_id: &str,
 ) -> Result<bool, String> {
+    // Serialize concurrent LM Studio load/unload calls so they never unload each other or double-spawn `lms`.
+    let _op_guard = st.lmstudio_op_lock.lock().await;
     let base = base_url.trim().trim_end_matches('/');
     let origin = origin_from_base_url(base);
 
-    // 1. Check if LM Studio server is already listening
+    // 1. Check if LM Studio server is already listening (fast HTTP probe)
     let mut online = st
         .local_http
         .get(format!("{base}/models"))
-        .timeout(Duration::from_millis(600))
+        .timeout(Duration::from_millis(900))
         .send()
         .await
         .map(|r| r.status().is_success())
         .unwrap_or(false);
 
-    // 2. If offline, auto-start LM Studio headless server via `lms server start`
+    // 2. If offline, auto-start LM Studio headless server via `lms server start` (bounded timeout)
     if !online {
         let Some(lms) = discover_lms_cli() else {
             return Err("LM Studio CLI (`lms.exe`) not found and server is offline on port 1234".into());
         };
         let lms_clone = lms.clone();
-        let _ = tokio::task::spawn_blocking(move || run_lms_hidden(&lms_clone, &["server", "start"]))
-            .await;
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+        let started_ok = tokio::task::spawn_blocking(move || {
+            run_lms_hidden_capture_timeout(&lms_clone, &["server", "start"], LMS_SERVER_TIMEOUT)
+        })
+        .await
+        .map(|r| r.is_ok())
+        .unwrap_or(false);
+        for _ in 0..24 {
+            tokio::time::sleep(Duration::from_millis(200)).await;
             if st
                 .local_http
                 .get(format!("{base}/models"))
-                .timeout(Duration::from_millis(500))
+                .timeout(Duration::from_millis(700))
                 .send()
                 .await
                 .map(|r| r.status().is_success())
                 .unwrap_or(false)
             {
                 online = true;
+                if started_ok {
+                    st.lmstudio_server_started_by_us.store(true, Ordering::SeqCst);
+                }
                 break;
             }
         }
@@ -176,31 +376,77 @@ pub(crate) async fn ensure_lmstudio_ready_and_loaded(
     if !online {
         return Err("LM Studio server did not respond on 127.0.0.1:1234 after `lms server start`".into());
     }
+    st.watchdog.heartbeat("lmstudio", "healthy");
 
-    // 3. Check if requested model is already loaded in VRAM via `/api/v0/models`
-    let mut is_loaded = false;
-    if let Ok(resp) = st
-        .local_http
-        .get(format!("{origin}/api/v0/models"))
-        .timeout(Duration::from_millis(700))
-        .send()
-        .await
+    // 3. Check currently loaded models in VRAM via `/api/v0/models`
+    let loaded_ids = lmstudio_loaded_ids(&st.local_http, &origin).await;
+    if loaded_ids.is_none()
+        && online
+        && st.lmstudio_model_loaded_by_us.lock().as_deref() == Some(model_id)
     {
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(arr) = val["data"].as_array() {
-                    is_loaded = arr.iter().any(|item| {
-                        item["id"].as_str() == Some(model_id)
-                            && item["state"].as_str() == Some("loaded")
-                    });
+        // Server is online & likely busy serving inference — do NOT falsely reload an active model!
+        return Ok(true);
+    }
+    let is_loaded = loaded_ids
+        .as_ref()
+        .map(|ids| ids.iter().any(|id| id == model_id))
+        .unwrap_or(false);
+
+    if is_loaded || model_id.trim().is_empty() {
+        return Ok(is_loaded);
+    }
+
+    // 4. Unload ONLY other currently loaded models (never waste a slow CLI call when VRAM is already empty!)
+    let other_loaded: Vec<String> = loaded_ids
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| id != model_id)
+        .collect();
+    if !other_loaded.is_empty() {
+        let mut unloaded_via_rest = true;
+        for other_id in &other_loaded {
+            match lmstudio_rest_unload(&st.local_http, &origin, other_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    unloaded_via_rest = false;
+                    break;
                 }
+                Err(e) => {
+                    tracing::debug!("LM Studio REST unload warning for '{other_id}': {e}");
+                    unloaded_via_rest = false;
+                    break;
+                }
+            }
+        }
+        if !unloaded_via_rest {
+            if let Some(lms) = discover_lms_cli() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    run_lms_hidden_timeout(&lms, &["unload", "--all"], LMS_UNLOAD_TIMEOUT)
+                })
+                .await;
             }
         }
     }
 
-    // 4. If not loaded yet, unload any other model first (prevents 8GB VRAM OOM/leaks),
-    // then load headlessly with 15-minute idle TTL (`--ttl 900`)
-    if !is_loaded && !model_id.trim().is_empty() {
+    // 5. Try native REST API load first (~10x lower overhead than spawning `lms.exe`), fall back to CLI with timeout.
+    st.log_event(
+        "info",
+        "lmstudio",
+        format!("Loading '{model_id}' into LM Studio GPU memory..."),
+        None,
+        None,
+    );
+    let t0 = Instant::now();
+    let rest_loaded = match lmstudio_rest_load(&st.local_http, &origin, model_id).await {
+        Ok(true) => true,
+        Ok(false) => false,
+        Err(e) => {
+            tracing::debug!("LM Studio REST load unavailable/failed, trying CLI fallback: {e}");
+            false
+        }
+    };
+
+    if !rest_loaded {
         let Some(lms) = discover_lms_cli() else {
             let msg = format!(
                 "Model '{model_id}' is not loaded in LM Studio and `lms.exe` CLI was not found"
@@ -215,17 +461,12 @@ pub(crate) async fn ensure_lmstudio_ready_and_loaded(
             return Err(msg);
         };
         let mid = model_id.to_string();
-        st.log_event(
-            "info",
-            "lmstudio",
-            format!("Loading '{mid}' into LM Studio GPU memory..."),
-            None,
-            None,
-        );
         let load_res = tokio::task::spawn_blocking(move || {
-            // Free previously loaded models so VRAM never stacks/leaks
-            let _ = run_lms_hidden(&lms, &["unload", "--all"]);
-            run_lms_hidden(&lms, &["load", &mid, "--yes", "--ttl", "900"])
+            run_lms_hidden_capture_timeout(
+                &lms,
+                &["load", &mid, "--yes", "--ttl", "900"],
+                LMS_LOAD_TIMEOUT,
+            )
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -239,17 +480,22 @@ pub(crate) async fn ensure_lmstudio_ready_and_loaded(
             );
             return Err(err);
         }
-        is_loaded = true;
-        st.log_event(
-            "info",
-            "lmstudio",
-            format!("LM Studio loaded '{model_id}' (idle auto-unload TTL: 15m)"),
-            None,
-            None,
-        );
     }
 
-    Ok(is_loaded)
+    let elapsed_ms = t0.elapsed().as_millis();
+    *st.lmstudio_model_loaded_by_us.lock() = Some(model_id.to_string());
+    st.watchdog.heartbeat("lmstudio", "healthy");
+    st.log_event(
+        "info",
+        "lmstudio",
+        format!(
+            "LM Studio loaded '{model_id}' via {} ({elapsed_ms}ms)",
+            if rest_loaded { "REST API" } else { "lms CLI" }
+        ),
+        None,
+        None,
+    );
+    Ok(true)
 }
 
 pub(crate) fn origin_from_base_url(base_url: &str) -> String {
@@ -272,7 +518,11 @@ pub(crate) async fn get_cached_lms_disk_models(st: &DaemonState, force: bool) ->
     let Some(lms) = discover_lms_cli() else {
         return Vec::new();
     };
-    let parsed = match tokio::task::spawn_blocking(move || run_lms_hidden(&lms, &["ls", "--json"])).await {
+    let parsed = match tokio::task::spawn_blocking(move || {
+        run_lms_hidden_capture_timeout(&lms, &["ls", "--json"], LMS_LS_TIMEOUT)
+    })
+    .await
+    {
         Ok(Ok(raw)) => parse_lms_ls_json(&raw),
         Ok(Err(e)) => {
             st.log_event("warn", "lmstudio", "lms ls --json returned an error", Some(e), None);
@@ -344,7 +594,7 @@ pub(crate) async fn probe_local_provider(
         let origin = origin_from_base_url(&base);
         if let Ok(resp) = client
             .get(format!("{origin}/api/v0/models"))
-            .timeout(Duration::from_millis(550))
+            .timeout(Duration::from_millis(1200))
             .send()
             .await
         {
@@ -532,20 +782,9 @@ pub(crate) async fn api_local_providers(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| custom_cred.as_ref().and_then(|c| c.base_url.clone()));
 
-    let disk_models = get_cached_lms_disk_models(&st, q.force.unwrap_or(false)).await;
-
-    let (p_lm, p_ol, p_llama) = tokio::join!(
-        probe_local_provider(
-            &st.local_http,
-            "lmstudio",
-            "LM Studio",
-            &lm_url,
-            lm_cred.as_ref().map(|c| c.api_key.as_str()),
-            "LM Studio → Developer → Start Server (default port 1234)",
-            &pipe.translation_provider_id,
-            &pipe.translation_model,
-            Some(&disk_models),
-        ),
+    // Probe disk models & live HTTP endpoints concurrently so discovery finishes in max(t) instead of sum(t).
+    let (disk_models, p_ol, p_llama) = tokio::join!(
+        get_cached_lms_disk_models(&st, q.force.unwrap_or(false)),
         probe_local_provider(
             &st.local_http,
             "ollama",
@@ -569,6 +808,18 @@ pub(crate) async fn api_local_providers(
             None,
         ),
     );
+    let p_lm = probe_local_provider(
+        &st.local_http,
+        "lmstudio",
+        "LM Studio",
+        &lm_url,
+        lm_cred.as_ref().map(|c| c.api_key.as_str()),
+        "LM Studio → Developer → Start Server (default port 1234)",
+        &pipe.translation_provider_id,
+        &pipe.translation_model,
+        Some(&disk_models),
+    )
+    .await;
 
     let mut providers = vec![p_lm, p_ol, p_llama];
     if let Some(curl) = custom_url_opt {
@@ -615,23 +866,63 @@ pub(crate) async fn api_local_provider_unload(
         return code.into_response();
     }
     if req.provider_id == "lmstudio" {
-        let Some(lms) = discover_lms_cli() else {
-            let err = "LM Studio CLI (`lms.exe`) not found — unload the model inside LM Studio.".to_string();
-            st.log_event("error", "lmstudio", err.clone(), None, None);
-            return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response();
-        };
+        let _op_guard = st.lmstudio_op_lock.lock().await;
+        let lm_base = st
+            .vault
+            .get_provider("lmstudio")
+            .ok()
+            .flatten()
+            .and_then(|c| c.base_url)
+            .unwrap_or_else(|| "http://127.0.0.1:1234/v1".into());
+        let origin = origin_from_base_url(&lm_base);
         let target = req.model.clone().filter(|s| !s.trim().is_empty());
-        let res = tokio::task::spawn_blocking(move || {
-            if let Some(m) = target {
-                run_lms_hidden(&lms, &["unload", &m])
+
+        // Fast path: native LM Studio REST API unload (no slow Node CLI startup!).
+        let rest_res = if let Some(ref m) = target {
+            lmstudio_rest_unload(&st.local_http, &origin, m).await
+        } else if let Some(ids) = lmstudio_loaded_ids(&st.local_http, &origin).await {
+            if ids.is_empty() {
+                Ok(true) // Nothing loaded — instant no-op!
             } else {
-                run_lms_hidden(&lms, &["unload", "--all"])
+                let mut all_ok = true;
+                for id in &ids {
+                    match lmstudio_rest_unload(&st.local_http, &origin, id).await {
+                        Ok(true) => {}
+                        _ => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                Ok(all_ok)
             }
-        })
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()));
+        } else {
+            Ok(false)
+        };
+
+        let res: Result<String, String> = match rest_res {
+            Ok(true) => Ok("rest".into()),
+            _ => {
+                let Some(lms) = discover_lms_cli() else {
+                    let err = "LM Studio CLI (`lms.exe`) not found — unload the model inside LM Studio.".to_string();
+                    st.log_event("error", "lmstudio", err.clone(), None, None);
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response();
+                };
+                let t_cli = target.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Some(m) = t_cli {
+                        run_lms_hidden_timeout(&lms, &["unload", &m], LMS_UNLOAD_TIMEOUT)
+                    } else {
+                        run_lms_hidden_timeout(&lms, &["unload", "--all"], LMS_UNLOAD_TIMEOUT)
+                    }
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()))
+            }
+        };
         return match res {
             Ok(_) => {
+                *st.lmstudio_model_loaded_by_us.lock() = None;
                 st.log_event(
                     "info",
                     "lmstudio",
@@ -677,9 +968,8 @@ pub(crate) async fn api_asr_load(
         return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "model_id required" })))
             .into_response();
     }
-    // Integrity Gate — reject incomplete/partial downloads before touching ggml
-    let verified_list = live_pro::verify_asr_models(&st.data_dir);
-    if let Some(entry) = verified_list.iter().find(|m| m.id == model_id) {
+    // Fast single-model integrity gate — avoids scanning all 21 catalog models on every load!
+    if let Some(entry) = engine_transcribe::check_single_catalog_model_status(&st.data_dir, &model_id) {
         if entry.status == "incomplete" {
             let err = format!(
                 "Model '{}' has an incomplete download ({}). Resume or clean it first.",
@@ -773,17 +1063,28 @@ pub(crate) async fn api_asr_load(
 pub(crate) struct AsrUnloadReq {
     #[allow(dead_code)]
     pub(crate) model_id: Option<String>,
+    #[serde(default)]
+    pub(crate) sync: bool,
 }
 
 pub(crate) async fn api_asr_unload(
     State(st): State<Arc<DaemonState>>,
     headers: HeaderMap,
-    _body: Option<Json<AsrUnloadReq>>,
+    body: Option<Json<AsrUnloadReq>>,
 ) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    let unloaded = st.transcribe.unload();
+    let sync = body.map(|b| b.0.sync).unwrap_or(false);
+    let unloaded = if sync {
+        let eng = st.transcribe.clone();
+        tokio::task::spawn_blocking(move || eng.unload_sync())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        st.transcribe.unload()
+    };
     st.log_event(
         "info",
         "asr",
@@ -951,18 +1252,19 @@ pub(crate) async fn api_local_bootstrap(
     let want_lm = req.start_lmstudio.unwrap_or(true);
     let mut warnings: Vec<String> = Vec::new();
 
-    // 1. Pure-Rust Native Speech Engine (transcribe.cpp + Silero VAD v6.2 — ZERO Python!)
-    let mut worker_health: Option<Value> = None;
-    if want_worker {
+    // Run ASR + Silero VAD load and LM Studio server/model startup IN PARALLEL for near-2x faster boot!
+    let asr_task = async {
+        if !want_worker {
+            return (None, None);
+        }
         let verified_list = live_pro::verify_asr_models(&st.data_dir);
         let chosen_asr = {
             let mut pipe = st.pipeline_cfg.lock();
             pipe.asr_tier = "local".into();
             pipe.asr_provider_id = "transcribe-cpp".into();
-            if let Some(am) = req.asr_model.filter(|s| !s.trim().is_empty()) {
+            if let Some(am) = req.asr_model.clone().filter(|s| !s.trim().is_empty()) {
                 pipe.asr_model = am;
             }
-            // Pick best verified GGUF if configured model isn't available yet (e.g. old Python ID like sensevoice-small)
             let is_verified = verified_list
                 .iter()
                 .any(|m| m.id == pipe.asr_model && m.status == "verified");
@@ -993,7 +1295,6 @@ pub(crate) async fn api_local_bootstrap(
             pipe.asr_model.clone()
         };
 
-        // Ensure Silero VAD v6.2 GGUF exists (downloads 1.2 MB once if missing)
         if engine_transcribe::resolve_silero_vad_path(&st.data_dir).is_none() {
             let cancel = Arc::new(AtomicBool::new(false));
             let _ = engine_transcribe::download_silero_vad(&st.data_dir, &cancel, |_| {}).await;
@@ -1010,7 +1311,7 @@ pub(crate) async fn api_local_bootstrap(
         {
             Ok(status) => {
                 let hw = probe_local_hardware();
-                worker_health = Some(json!({
+                let wh = json!({
                     "ok": true,
                     "engine": "transcribe.cpp (pure Rust)",
                     "gpu_name": status.device_name,
@@ -1022,7 +1323,8 @@ pub(crate) async fn api_local_bootstrap(
                     "asr_backends": ["transcribe-cpp", "silero-vad-v6.2"],
                     "loaded_models": status.model_id.into_iter().collect::<Vec<_>>(),
                     "load_ms": status.load_ms,
-                }));
+                });
+                st.watchdog.heartbeat("asr", "healthy");
                 st.log_event(
                     "info",
                     "asr",
@@ -1030,29 +1332,38 @@ pub(crate) async fn api_local_bootstrap(
                     None,
                     None,
                 );
+                (Some(wh), None)
             }
             Err(e) => {
-                st.log_event("warn", "asr", format!("Could not auto-load '{chosen_asr}'"), Some(e.clone()), Some("Open Speech Model Picker to download or select a verified GGUF model.".into()));
-                warnings.push(format!("Speech engine: {e}"));
+                st.watchdog.mark_error("asr", "degraded", e.clone());
+                st.log_event(
+                    "warn",
+                    "asr",
+                    format!("Could not auto-load '{chosen_asr}'"),
+                    Some(e.clone()),
+                    Some("Open Speech Model Picker to download or select a verified GGUF model.".into()),
+                );
+                (None, Some(format!("Speech engine: {e}")))
             }
         }
-    }
+    };
 
-    // 2. Ensure LM Studio server is running & model is loaded headlessly via `lms`
-    let mut lm_online = false;
-    let mut lm_model_used = req
-        .llm_model
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            let cur = st.pipeline_cfg.lock().translation_model.clone();
-            if cur.is_empty() || cur == "deepseek-flash" {
-                String::new()
-            } else {
-                cur
-            }
-        });
-
-    if want_lm {
+    let lm_task = async {
+        let mut lm_model_used = req
+            .llm_model
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let cur = st.pipeline_cfg.lock().translation_model.clone();
+                if cur.is_empty() || cur == "deepseek-flash" {
+                    String::new()
+                } else {
+                    cur
+                }
+            });
+        if !want_lm {
+            return (false, lm_model_used, None);
+        }
         let lm_base = st
             .vault
             .get_provider("lmstudio")
@@ -1061,12 +1372,12 @@ pub(crate) async fn api_local_bootstrap(
             .and_then(|c| c.base_url)
             .unwrap_or_else(|| "http://127.0.0.1:1234/v1".into());
 
-        // If no model specified yet, pick the first downloaded LLM from `lms ls --json`
         if lm_model_used.is_empty() {
             if let Some(lms) = discover_lms_cli() {
-                if let Ok(Ok(raw)) =
-                    tokio::task::spawn_blocking(move || run_lms_hidden(&lms, &["ls", "--json"]))
-                        .await
+                if let Ok(Ok(raw)) = tokio::task::spawn_blocking(move || {
+                    run_lms_hidden_capture_timeout(&lms, &["ls", "--json"], LMS_LS_TIMEOUT)
+                })
+                .await
                 {
                     if let Some(first) = parse_lms_ls_json(&raw).into_iter().next() {
                         lm_model_used = first.id;
@@ -1077,7 +1388,6 @@ pub(crate) async fn api_local_bootstrap(
 
         match ensure_lmstudio_ready_and_loaded(&st, &lm_base, &lm_model_used).await {
             Ok(_) => {
-                lm_online = true;
                 let _ = st.vault.set_provider(&ProviderCredential {
                     provider_id: "lmstudio".into(),
                     api_key: "lm-studio".into(),
@@ -1090,9 +1400,19 @@ pub(crate) async fn api_local_bootstrap(
                 if !lm_model_used.is_empty() {
                     pipe.translation_model = lm_model_used.clone();
                 }
+                (true, lm_model_used, None)
             }
-            Err(e) => warnings.push(format!("LM Studio: {e}")),
+            Err(e) => (false, lm_model_used, Some(format!("LM Studio: {e}"))),
         }
+    };
+
+    let ((worker_health, asr_warn), (lm_online, lm_model_used, lm_warn)) =
+        tokio::join!(asr_task, lm_task);
+    if let Some(w) = asr_warn {
+        warnings.push(w);
+    }
+    if let Some(w) = lm_warn {
+        warnings.push(w);
     }
 
     *st.last_pipeline_error.lock() = None;
@@ -1126,6 +1446,13 @@ pub(crate) async fn api_models_install_runtime(
     }
     match req.runtime.as_str() {
         "llama-server" => {
+            if let Some(prev) = st.download_cancels.lock().remove("llama-server") {
+                prev.store(true, Ordering::SeqCst);
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            st.download_cancels
+                .lock()
+                .insert("llama-server".into(), cancel.clone());
             // Query official GitHub ggml-org/llama.cpp latest release for Windows Vulkan x64 zip
             let st_c = st.clone();
             tokio::spawn(async move {
@@ -1168,6 +1495,7 @@ pub(crate) async fn api_models_install_runtime(
                     _ => None,
                 };
                 let Some((url, expected_sha256)) = asset_url else {
+                    st_c.download_cancels.lock().remove("llama-server");
                     let _ = st_c.download_tx.send(DownloadProgress {
                         model_id: "llama-server".into(),
                         stage: "error".into(),
@@ -1187,12 +1515,27 @@ pub(crate) async fn api_models_install_runtime(
                         Some(&expected_sha256),
                         None,
                         Some(&st_c.download_tx),
-                        None,
+                        Some(&cancel),
                     )
                     .await;
+                st_c.download_cancels.lock().remove("llama-server");
                 if let Ok((zip_path, _, _)) = zip_res {
                     let bin_dir = st_c.data_dir.join("bin");
                     let _ = std::fs::create_dir_all(&bin_dir);
+                    #[cfg(windows)]
+                    let extracted = {
+                        use std::os::windows::process::CommandExt;
+                        std::process::Command::new("tar")
+                            .args([
+                                "-xf",
+                                &zip_path.to_string_lossy(),
+                                "-C",
+                                &bin_dir.to_string_lossy(),
+                            ])
+                            .creation_flags(0x0800_0000)
+                            .status()
+                    };
+                    #[cfg(not(windows))]
                     let extracted = std::process::Command::new("tar")
                         .args([
                             "-xf",

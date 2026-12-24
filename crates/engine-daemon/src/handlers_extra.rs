@@ -624,13 +624,34 @@ pub(crate) async fn api_system_install_vulkan(
                     .into_response();
             }
             #[cfg(windows)]
-            let launched = std::process::Command::new("cmd")
-                .args(["/c", "start", "", &installer.to_string_lossy()])
-                .spawn()
-                .is_ok();
+            let launched = {
+                use std::os::windows::process::CommandExt;
+                let escaped = installer.to_string_lossy().replace('\'', "''");
+                let ps_cmd = format!("Start-Process -FilePath '{escaped}' -Verb RunAs");
+                std::process::Command::new("powershell")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+                    .creation_flags(0x0800_0000)
+                    .spawn()
+                    .is_ok()
+            };
             #[cfg(not(windows))]
             let launched = false;
-            Json(json!({ "ok": launched, "launched": installer.to_string_lossy() })).into_response()
+            if launched {
+                st.log_event(
+                    "info",
+                    "vulkan-sdk",
+                    "Launched Vulkan SDK installer (awaiting Windows UAC approval)",
+                    Some(installer.to_string_lossy().into_owned()),
+                    Some("Complete the setup wizard, then return to Local AI and click Rescan.".into()),
+                );
+                Json(json!({ "ok": true, "launched": installer.to_string_lossy() })).into_response()
+            } else {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": "Could not launch Vulkan SDK installer." })),
+                )
+                    .into_response()
+            }
         }
         _ => {
             if let Some(prev) = st.download_cancels.lock().remove("vulkan-sdk") {
@@ -648,6 +669,56 @@ pub(crate) async fn api_system_install_vulkan(
             Json(json!({ "ok": true, "downloading": true, "model_id": "vulkan-sdk" })).into_response()
         }
     }
+}
+
+pub(crate) async fn api_system_install_vad(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    if engine_transcribe::resolve_silero_vad_path(&st.data_dir).is_some() {
+        let _ = st.transcribe.ensure_vad(&st.data_dir);
+        return Json(json!({ "ok": true, "already_installed": true })).into_response();
+    }
+    if let Some(prev) = st.download_cancels.lock().remove("silero-vad") {
+        prev.store(true, Ordering::SeqCst);
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.download_cancels
+        .lock()
+        .insert("silero-vad".into(), cancel.clone());
+    let st_bg = st.clone();
+    tokio::spawn(async move {
+        let dl_tx = st_bg.download_tx.clone();
+        let res = engine_transcribe::download_silero_vad(&st_bg.data_dir, &cancel, |ev| {
+            let stage = match ev.stage {
+                engine_transcribe::DownloadStage::Downloading => "downloading",
+                engine_transcribe::DownloadStage::Verifying => "verifying",
+                engine_transcribe::DownloadStage::Installed => "installed",
+                engine_transcribe::DownloadStage::Cancelled => "cancelled",
+                engine_transcribe::DownloadStage::Error => "error",
+            };
+            let _ = dl_tx.send(DownloadProgress {
+                model_id: "silero-vad".into(),
+                stage: stage.into(),
+                bytes_done: ev.bytes_done,
+                bytes_total: ev.bytes_total,
+                percent: ev.percent,
+                message: ev.message,
+            });
+        })
+        .await;
+        if res.is_ok() {
+            let _ = st_bg.transcribe.ensure_vad(&st_bg.data_dir);
+            st_bg.log_event("info", "vad", "Installed & verified Silero VAD v6.2 GGUF", None, None);
+        } else if let Err(e) = res {
+            st_bg.log_event("error", "vad", format!("Silero VAD download failed: {e}"), None, None);
+        }
+        st_bg.download_cancels.lock().remove("silero-vad");
+    });
+    Json(json!({ "ok": true, "downloading": true, "model_id": "silero-vad" })).into_response()
 }
 
 pub(crate) async fn api_models_found(
@@ -767,7 +838,8 @@ pub(crate) async fn api_worker_restart(
         None,
     );
     st.translation_cache.lock().clear();
-    let prev = st.transcribe.unload();
+    let prev = st.transcribe.unload_sync();
+    st.watchdog.asr_breaker.lock().reset();
     let target = prev.or_else(|| {
         let m = st.pipeline_cfg.lock().asr_model.clone();
         (!m.is_empty()).then_some(m)
@@ -779,6 +851,7 @@ pub(crate) async fn api_worker_restart(
         if let Ok(Ok(status)) =
             tokio::task::spawn_blocking(move || eng.load_model(&ddir, &mid)).await
         {
+            st.watchdog.heartbeat("asr", "healthy");
             reloaded = Some(status);
         }
     }

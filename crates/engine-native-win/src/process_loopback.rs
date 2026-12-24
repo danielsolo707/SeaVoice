@@ -84,8 +84,11 @@ pub fn find_audio_app_pid(app_name: &str) -> Option<u32> {
 }
 
 /// Running handle for a per-PID Windows process-loopback audio capture thread.
+/// Supports instant (<1ms) Pause/Resume without tearing down the Windows audio client.
 pub struct ProcessLoopbackSession {
     stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
+    alive_flag: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
     pub target_pid: u32,
 }
@@ -100,12 +103,23 @@ impl ProcessLoopbackSession {
             return Err(NativeError::Os("target_pid must be > 0".into()));
         }
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let paused_flag = Arc::new(AtomicBool::new(false));
+        let alive_flag = Arc::new(AtomicBool::new(true));
         let stop_thread = stop_flag.clone();
+        let paused_thread = paused_flag.clone();
+        let alive_thread = alive_flag.clone();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
 
         let join = std::thread::Builder::new()
             .name(format!("seavoice-procloop-{target_pid}"))
             .spawn(move || unsafe {
+                struct AliveGuard(Arc<AtomicBool>);
+                impl Drop for AliveGuard {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _alive = AliveGuard(alive_thread);
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
                 let init_res = activate_and_initialize(target_pid);
@@ -131,9 +145,10 @@ impl ProcessLoopbackSession {
                         Err(_) => break,
                     };
                     if pkt_frames == 0 {
-                        std::thread::sleep(Duration::from_millis(10));
+                        std::thread::sleep(Duration::from_millis(8));
                         continue;
                     }
+                    let is_paused = paused_thread.load(Ordering::Relaxed);
                     while pkt_frames > 0 && !stop_thread.load(Ordering::Relaxed) {
                         let mut data_ptr = std::ptr::null_mut();
                         let mut frames_read = 0u32;
@@ -144,7 +159,7 @@ impl ProcessLoopbackSession {
                         {
                             break;
                         }
-                        if frames_read > 0 {
+                        if frames_read > 0 && !is_paused {
                             scratch.clear();
                             if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
                                 scratch.resize(frames_read as usize, 0.0);
@@ -164,11 +179,13 @@ impl ProcessLoopbackSession {
                                 }
                             }
                             let _ = capture.ReleaseBuffer(frames_read);
-                            if !scratch.is_empty() {
-                                on_pcm_16k(&scratch);
+                            if !scratch.is_empty() && !is_paused {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    on_pcm_16k(&scratch);
+                                }));
                             }
                         } else {
-                            let _ = capture.ReleaseBuffer(0);
+                            let _ = capture.ReleaseBuffer(frames_read);
                         }
                         pkt_frames = capture.GetNextPacketSize().unwrap_or(0);
                     }
@@ -182,6 +199,8 @@ impl ProcessLoopbackSession {
         match ready_rx.recv_timeout(Duration::from_secs(4)) {
             Ok(Ok(())) => Ok(Self {
                 stop_flag,
+                paused_flag,
+                alive_flag,
                 join: Some(join),
                 target_pid,
             }),
@@ -198,6 +217,22 @@ impl ProcessLoopbackSession {
                 ))
             }
         }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused_flag.store(paused, Ordering::Release);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_flag.load(Ordering::Acquire)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive_flag.load(Ordering::Acquire)
+    }
+
+    pub fn signal_stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
     }
 
     pub fn stop(&mut self) {

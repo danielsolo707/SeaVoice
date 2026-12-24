@@ -36,15 +36,25 @@ async function authHeaders(): Promise<Record<string, string>> {
 export interface SystemPrereqs {
   ok: boolean
   gpu_name: string
+  vram_total_mb?: number
   has_gpu: boolean
   vulkan_dll_present: boolean
   vulkan_sdk_installed: boolean
   vulkan_sdk_path?: string | null
   vulkan_build_enabled: boolean
   gpu_acceleration_ready: boolean
+  build_tools_available?: boolean
+  rebuild_command?: string
+  vad_installed?: boolean
+  vad_path?: string | null
+  asr_verified_count?: number
+  llama_server_installed?: boolean
+  llama_server_path?: string | null
+  lmstudio_cli_available?: boolean
   winget_available: boolean
   installer_downloaded: boolean
   installer_path?: string | null
+  installer_size_bytes?: number
   partial_bytes: number
   official_url: string
   warning_message?: string | null
@@ -236,7 +246,7 @@ export interface BenchmarkReport {
 
 export interface DownloadProgress {
   model_id: string
-  stage: "downloading" | "verifying" | "installed" | "cancelled" | "error"
+  stage: "downloading" | "verifying" | "downloaded" | "installed" | "cancelled" | "error"
   bytes_done: number
   bytes_total: number
   percent: number
@@ -418,10 +428,17 @@ export const daemon = {
   liveStatus: () =>
     getJson<{
       running: boolean
+      paused?: boolean
+      listening?: boolean
       loopback_active: boolean
       mic_active: boolean
-      session_id?: number
+      session_id?: number | null
       target_app?: string | null
+      state_seq?: number
+      asr_loaded?: boolean
+      asr_model?: string | null
+      asr_inferring?: boolean
+      bootstrap_in_progress?: boolean
     }>("/api/live/status"),
   liveStart: (opts: {
     loopback_device?: string
@@ -430,8 +447,78 @@ export const daemon = {
     vad_mode?: string
     mode?: string
     target_app?: string
-  }) => postJson<{ running: boolean; warnings?: string[]; session_id?: number; target_app?: string | null }>("/api/live/start", opts),
-  liveStop: () => postJson<{ running: boolean; transcript_saved?: string | null }>("/api/live/stop", {}),
+  }) =>
+    postJson<{
+      running: boolean
+      paused?: boolean
+      resumed?: boolean
+      warnings?: string[]
+      session_id?: number
+      target_app?: string | null
+      state_seq?: number
+    }>("/api/live/start", opts),
+  livePause: () =>
+    postJson<{
+      ok: boolean
+      running: boolean
+      paused: boolean
+      session_id?: number | null
+      target_app?: string | null
+      state_seq?: number
+    }>("/api/live/pause", {}),
+  liveResume: () =>
+    postJson<{
+      ok: boolean
+      running: boolean
+      paused: boolean
+      resumed_fast?: boolean
+      session_id?: number | null
+      target_app?: string | null
+      state_seq?: number
+    }>("/api/live/resume", {}),
+  liveStop: () =>
+    postJson<{
+      running: boolean
+      paused?: boolean
+      session_id?: number | null
+      state_seq?: number
+      transcript_saved?: string | null
+    }>("/api/live/stop", {}),
+  systemWatchdog: () =>
+    getJson<{
+      ok: boolean
+      healthy: boolean
+      panic_count: number
+      stall_count: number
+      recovery_count: number
+      unclean_exit_detected: boolean
+      asr_inferring: boolean
+      asr_infer_age_ms: number
+      breakers: { pipeline: string; asr: string }
+      components: Array<{
+        name: string
+        state: string
+        age_ms: number
+        panic_count: number
+        stall_count: number
+        recovery_count: number
+        last_error?: string | null
+      }>
+      recent_crashes: Array<{
+        seq: number
+        ts_ms: number
+        thread: string
+        location: string
+        message: string
+      }>
+    }>("/api/system/watchdog"),
+  systemRecover: (hard = false) =>
+    postJson<{
+      ok: boolean
+      hard: boolean
+      actions: string[]
+      reloaded_model?: string | null
+    }>("/api/system/recover", { hard }),
   liveSummarize: (target_lang?: string) =>
     postJson<{ ok: boolean; line_count?: number; model?: string; summary?: string; error?: string }>(
       "/api/live/summarize",
@@ -444,7 +531,22 @@ export const daemon = {
       entries: Array<{ id: number; ts: number; speaker: string; lang: string; original: string; translation: string }>
     }>(`/api/sessions/${id}/entries`),
   publishCue: (cue: LiveCue) => postJson<unknown>("/api/publish", cue),
-  state: () => getJson<{ lines: LiveCue[] }>("/api/state"),
+  state: () =>
+    getJson<{
+      lines: LiveCue[]
+      reset_gen?: number
+      state_seq?: number
+      running?: boolean
+      paused?: boolean
+      listening?: boolean
+      session_id?: number | null
+      target_app?: string | null
+      asr_loaded?: boolean
+      asr_model?: string | null
+      asr_inferring?: boolean
+      bootstrap_in_progress?: boolean
+      watchdog_panic_count?: number
+    }>("/api/state"),
   sessions: () => getJson<{ sessions: SessionSummary[] }>("/api/sessions"),
   exportSession: (id: number, format: "srt" | "md") =>
     getJson<{ content: string }>(`/api/sessions/${id}/export?format=${format}`),
@@ -500,6 +602,10 @@ export const daemon = {
     getJson<{
       ok: boolean
       asr_ready: boolean
+      asr_loaded?: boolean
+      asr_model?: string | null
+      asr_inferring?: boolean
+      bootstrap_in_progress?: boolean
       translation_ready: boolean
       local_worker_running: boolean
       llm_running: boolean
@@ -511,6 +617,10 @@ export const daemon = {
       last_translate_ttft_ms?: number
       translate_cache_hits?: number
       translate_cache_misses?: number
+      panic_count?: number
+      stall_count?: number
+      recovery_count?: number
+      unclean_exit_detected?: boolean
     }>("/api/pipeline/diagnostics"),
   localProviders: (opts?: { lmstudio_url?: string; ollama_url?: string; custom_url?: string; force?: boolean }) => {
     const qs = new URLSearchParams()
@@ -588,6 +698,11 @@ export const daemon = {
     postJson<BenchmarkReport>("/api/translate/benchmark", target_lang ? { target_lang } : {}),
   systemMemory: () => getJson<MemorySnapshot>("/api/system/memory"),
   systemPrereqs: () => getJson<SystemPrereqs>("/api/system/prereqs"),
+  installVad: () =>
+    postJson<{ ok: boolean; downloading?: boolean; already_installed?: boolean; model_id?: string; error?: string }>(
+      "/api/system/install-vad",
+      {},
+    ),
   installVulkan: (action: "download" | "launch" | "winget" | "open_url" = "download") =>
     postJson<{ ok: boolean; downloading?: boolean; launched?: string; opened?: string; mode?: string; error?: string }>(
       "/api/system/install-vulkan",
@@ -696,4 +811,90 @@ export async function resetTauriOverlayPosition(): Promise<boolean> {
     return Boolean(await win.__TAURI_INTERNALS__.invoke("reset_overlay_position"))
   }
   return true
+}
+
+export interface OverlayBounds {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+export interface ShutdownSummary {
+  listening: boolean
+  overlay_visible: boolean
+  active_downloads: number
+  asr_model?: string | null
+  vad_loaded: boolean
+  llama_server_running: boolean
+  lmstudio_model_loaded_by_us?: string | null
+  lmstudio_server_started_by_us: boolean
+}
+
+export async function markExitHandlerReady(): Promise<void> {
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+  }
+  if (!win.__TAURI_INTERNALS__?.invoke) return
+  try {
+    await win.__TAURI_INTERNALS__.invoke("mark_exit_handler_ready")
+  } catch {
+    /* ignore in standalone preview */
+  }
+}
+
+export async function getShutdownSummary(): Promise<ShutdownSummary | null> {
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+  }
+  if (!win.__TAURI_INTERNALS__?.invoke) return null
+  try {
+    return (await win.__TAURI_INTERNALS__.invoke("get_shutdown_summary")) as ShutdownSummary
+  } catch {
+    return null
+  }
+}
+
+export async function quitAppCompletely(): Promise<boolean> {
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+  }
+  if (!win.__TAURI_INTERNALS__?.invoke) return false
+  try {
+    return Boolean(await win.__TAURI_INTERNALS__.invoke("quit_app_completely"))
+  } catch {
+    return false
+  }
+}
+
+export async function getTauriOverlayBounds(): Promise<OverlayBounds | null> {
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+  }
+  if (!win.__TAURI_INTERNALS__?.invoke) return null
+  try {
+    return (await win.__TAURI_INTERNALS__.invoke("get_overlay_bounds")) as OverlayBounds
+  } catch {
+    return null
+  }
+}
+
+export async function setTauriOverlayBounds(bounds: OverlayBounds, save = false): Promise<boolean> {
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+  }
+  if (!win.__TAURI_INTERNALS__?.invoke) return false
+  try {
+    return Boolean(
+      await win.__TAURI_INTERNALS__.invoke("set_overlay_bounds", {
+        x: bounds.x,
+        y: bounds.y,
+        w: bounds.w,
+        h: bounds.h,
+        save,
+      }),
+    )
+  } catch {
+    return false
+  }
 }

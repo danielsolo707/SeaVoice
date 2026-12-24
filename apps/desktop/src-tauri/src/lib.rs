@@ -9,7 +9,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -18,9 +18,139 @@ use tauri::{
 
 struct OverlayLockState {
     locked: Arc<AtomicBool>,
+    is_shutting_down: Arc<AtomicBool>,
+    frontend_ready: Arc<AtomicBool>,
+    exit_prompt_native_open: Arc<AtomicBool>,
     daemon: Mutex<Option<Arc<DaemonState>>>,
-    last_geom_save: Mutex<Instant>,
     _movie_hotkeys: Mutex<Option<LiveMovieHotkeysHandle>>,
+}
+
+fn trigger_exit_confirmation(app: &tauri::AppHandle) {
+    let Some(lock_st) = app.try_state::<OverlayLockState>() else {
+        app.exit(0);
+        return;
+    };
+    if lock_st.is_shutting_down.load(Ordering::SeqCst) {
+        return;
+    }
+    if lock_st.frontend_ready.load(Ordering::SeqCst) {
+        if let Some(main_win) = app.get_webview_window("main") {
+            let _ = main_win.show();
+            let _ = main_win.unminimize();
+            let _ = main_win.set_focus();
+            if main_win
+                .eval("window.dispatchEvent(new CustomEvent('seavoice-close-requested'))")
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+    // Fallback when frontend isn't mounted yet or eval failed: native Win32 Yes/No dialog.
+    if lock_st
+        .exit_prompt_native_open
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let app_c = app.clone();
+    let flag = lock_st.exit_prompt_native_open.clone();
+    std::thread::spawn(move || {
+        let confirmed = engine_native_win::confirm_exit_dialog(
+            "Exit SeaVoice?",
+            "Close SeaVoice and stop all background processes, audio capture, downloads, overlay, and loaded local models?",
+        );
+        flag.store(false, Ordering::SeqCst);
+        if confirmed {
+            perform_full_shutdown_and_exit(app_c);
+        }
+    });
+}
+
+fn shutdown_daemon_resources_sync(app: &tauri::AppHandle) {
+    let daemon_opt = if let Some(lock_st) = app.try_state::<OverlayLockState>() {
+        lock_st.is_shutting_down.store(true, Ordering::SeqCst);
+        // Drop global Windows hotkeys immediately so Ctrl+Alt+* are unregistered right away.
+        if let Ok(mut hk) = lock_st._movie_hotkeys.lock() {
+            let _ = hk.take();
+        }
+        lock_st.daemon.lock().ok().and_then(|g| g.clone())
+    } else {
+        None
+    };
+
+    if let Some(ov) = app.get_webview_window("overlay") {
+        let _ = ov.hide();
+        let _ = ov.close();
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.hide();
+    }
+    if let Some(d) = daemon_opt {
+        d.shutdown_all();
+    }
+}
+
+fn perform_full_shutdown_and_exit(app: tauri::AppHandle) {
+    if let Some(lock_st) = app.try_state::<OverlayLockState>() {
+        if lock_st
+            .is_shutting_down
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+    }
+    // Hide both windows immediately so closing feels instant while cleanup completes.
+    if let Some(ov) = app.get_webview_window("overlay") {
+        let _ = ov.hide();
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.hide();
+    }
+    std::thread::spawn(move || {
+        shutdown_daemon_resources_sync(&app);
+        app.exit(0);
+    });
+}
+
+#[tauri::command]
+fn mark_exit_handler_ready(state: tauri::State<'_, OverlayLockState>) {
+    state.frontend_ready.store(true, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn get_shutdown_summary(app: tauri::AppHandle) -> serde_json::Value {
+    let overlay_visible = app
+        .get_webview_window("overlay")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    let mut summary = app
+        .try_state::<OverlayLockState>()
+        .and_then(|st| st.daemon.lock().ok().and_then(|g| g.clone()))
+        .map(|d| d.shutdown_summary())
+        .unwrap_or_else(|| {
+            serde_json::json!({
+                "listening": false,
+                "active_downloads": 0,
+                "asr_model": serde_json::Value::Null,
+                "vad_loaded": false,
+                "llama_server_running": false,
+                "lmstudio_model_loaded_by_us": serde_json::Value::Null,
+                "lmstudio_server_started_by_us": false,
+            })
+        });
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert("overlay_visible".into(), serde_json::json!(overlay_visible));
+    }
+    summary
+}
+
+#[tauri::command]
+fn quit_app_completely(app: tauri::AppHandle) -> Result<bool, String> {
+    perform_full_shutdown_and_exit(app);
+    Ok(true)
 }
 
 #[tauri::command]
@@ -79,8 +209,8 @@ fn restore_overlay_geometry(win: &tauri::WebviewWindow, state: &DaemonState) {
             let mh = mon.size().height as f64 / scale;
             let mx = mon.position().x as f64 / scale;
             let my = mon.position().y as f64 / scale;
-            cw = cw.min(mw - 16.0);
-            ch = ch.min(mh - 32.0);
+            cw = cw.min((mw - 16.0).max(360.0));
+            ch = ch.min((mh - 32.0).max(110.0));
             cx = cx.clamp(mx, mx + (mw - cw).max(0.0));
             cy = cy.clamp(my, my + (mh - ch).max(0.0));
         }
@@ -88,6 +218,35 @@ fn restore_overlay_geometry(win: &tauri::WebviewWindow, state: &DaemonState) {
         let _ = win.set_position(LogicalPosition::new(cx, cy));
     } else {
         position_overlay_for_style(win, &prefs.overlay_style);
+    }
+}
+
+fn persist_overlay_window_geometry(win: &tauri::WebviewWindow, lock_st: &OverlayLockState) {
+    if !win.is_visible().unwrap_or(false) {
+        return;
+    }
+    if let (Ok(pos), Ok(sz), Ok(scale)) = (
+        win.outer_position(),
+        win.outer_size(),
+        win.scale_factor(),
+    ) {
+        if let Ok(guard) = lock_st.daemon.lock() {
+            if let Some(d) = guard.as_ref() {
+                let lw = (sz.width as f64 / scale).round() as u32;
+                let lh = (sz.height as f64 / scale).round() as u32;
+                if lw < 200 || lh < 64 {
+                    return;
+                }
+                {
+                    let mut p = d.overlay_prefs.lock();
+                    p.overlay_x = Some((pos.x as f64 / scale).round() as i32);
+                    p.overlay_y = Some((pos.y as f64 / scale).round() as i32);
+                    p.overlay_w = Some(lw);
+                    p.overlay_h = Some(lh);
+                }
+                save_persisted_settings(d);
+            }
+        }
     }
 }
 
@@ -127,6 +286,73 @@ fn set_overlay_style_geometry(app: tauri::AppHandle, style: String) -> Result<bo
         .get_webview_window("overlay")
         .ok_or_else(|| "overlay window missing".to_string())?;
     position_overlay_for_style(&win, &style);
+    if let Some(lock_st) = app.try_state::<OverlayLockState>() {
+        persist_overlay_window_geometry(&win, &lock_st);
+    }
+    Ok(true)
+}
+
+#[tauri::command]
+fn get_overlay_bounds(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    let win = app
+        .get_webview_window("overlay")
+        .ok_or_else(|| "overlay window missing".to_string())?;
+    let pos = win.outer_position().map_err(|e| e.to_string())?;
+    let sz = win.outer_size().map_err(|e| e.to_string())?;
+    let scale = win.scale_factor().map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
+        "x": (pos.x as f64 / scale).round(),
+        "y": (pos.y as f64 / scale).round(),
+        "w": (sz.width as f64 / scale).round(),
+        "h": (sz.height as f64 / scale).round(),
+    }))
+}
+
+#[tauri::command]
+fn set_overlay_bounds(
+    app: tauri::AppHandle,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    save: Option<bool>,
+) -> Result<bool, String> {
+    let win = app
+        .get_webview_window("overlay")
+        .ok_or_else(|| "overlay window missing".to_string())?;
+    let mut cw = w.clamp(360.0, 1800.0);
+    let mut ch = h.clamp(110.0, 1000.0);
+    let mut cx = x;
+    let mut cy = y;
+    if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
+        let scale = mon.scale_factor();
+        let mw = mon.size().width as f64 / scale;
+        let mh = mon.size().height as f64 / scale;
+        let mx = mon.position().x as f64 / scale;
+        let my = mon.position().y as f64 / scale;
+        cw = cw.min((mw - 12.0).max(360.0));
+        ch = ch.min((mh - 24.0).max(110.0));
+        cx = cx.clamp(mx - cw + 120.0, mx + mw - 120.0);
+        cy = cy.clamp(my, my + (mh - 48.0).max(0.0));
+    }
+    let _ = win.set_size(LogicalSize::new(cw, ch));
+    let _ = win.set_position(LogicalPosition::new(cx, cy));
+    if save.unwrap_or(false) {
+        if let Some(lock_st) = app.try_state::<OverlayLockState>() {
+            if let Ok(guard) = lock_st.daemon.lock() {
+                if let Some(d) = guard.as_ref() {
+                    {
+                        let mut p = d.overlay_prefs.lock();
+                        p.overlay_x = Some(cx.round() as i32);
+                        p.overlay_y = Some(cy.round() as i32);
+                        p.overlay_w = Some(cw.round() as u32);
+                        p.overlay_h = Some(ch.round() as u32);
+                    }
+                    save_persisted_settings(d);
+                }
+            }
+        }
+    }
     Ok(true)
 }
 
@@ -185,12 +411,15 @@ pub fn run() {
     };
 
     let lock_flag = Arc::new(AtomicBool::new(false));
+    let shutting_down_flag = Arc::new(AtomicBool::new(false));
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(OverlayLockState {
             locked: lock_flag.clone(),
+            is_shutting_down: shutting_down_flag.clone(),
+            frontend_ready: Arc::new(AtomicBool::new(false)),
+            exit_prompt_native_open: Arc::new(AtomicBool::new(false)),
             daemon: Mutex::new(None),
-            last_geom_save: Mutex::new(Instant::now() - Duration::from_secs(10)),
             _movie_hotkeys: Mutex::new(None),
         })
         .setup(move |app| {
@@ -217,7 +446,17 @@ pub fn run() {
                         }
                         let addr: SocketAddr = "127.0.0.1:8787".parse().unwrap();
                         tracing::info!(%addr, "SeaVoice embedded daemon starting");
-                        let _ = serve(addr, state).await;
+                        engine_daemon::install_panic_hook(&state);
+                        if let Err(e) = serve(addr, state.clone()).await {
+                            state.log_event(
+                                "error",
+                                "daemon",
+                                format!("Embedded daemon server stopped: {e}"),
+                                None,
+                                Some("Check if another SeaVoice process is using port 8787.".into()),
+                            );
+                            tracing::error!("Embedded SeaVoice daemon exited with error: {e}");
+                        }
                     }
                     Err(e) => {
                         tracing::error!("Failed to initialize embedded SeaVoice daemon: {e}");
@@ -225,48 +464,48 @@ pub fn run() {
                 }
             });
 
+            // Intercept main window Close (×): ask for confirmation, then shut down every
+            // background process, capture, overlay, download, and model cleanly.
+            if let Some(main_win) = app.get_webview_window("main") {
+                let app_for_close = app.handle().clone();
+                let sd_for_close = shutting_down_flag.clone();
+                main_win.on_window_event(move |ev| {
+                    if let WindowEvent::CloseRequested { api, .. } = ev {
+                        if sd_for_close.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        api.prevent_close();
+                        trigger_exit_confirmation(&app_for_close);
+                    }
+                });
+            }
+
             // Position overlay cleanly at bottom-center on startup & persist user drag/resize
+            // with trailing save so the final move/resize position is never lost.
             if let Some(ov) = app.get_webview_window("overlay") {
                 position_overlay_for_style(&ov, "cinema");
                 let app_for_geom = app.handle().clone();
+                let save_scheduled = Arc::new(AtomicBool::new(false));
                 ov.on_window_event(move |ev| {
                     if matches!(ev, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
-                        let Some(lock_st) = app_for_geom.try_state::<OverlayLockState>() else {
-                            return;
-                        };
+                        if save_scheduled
+                            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_err()
                         {
-                            let Ok(mut last) = lock_st.last_geom_save.lock() else {
-                                return;
-                            };
-                            if last.elapsed() < Duration::from_millis(650) {
-                                return;
-                            }
-                            *last = Instant::now();
-                        }
-                        let Some(win) = app_for_geom.get_webview_window("overlay") else {
-                            return;
-                        };
-                        if !win.is_visible().unwrap_or(false) {
                             return;
                         }
-                        if let (Ok(pos), Ok(sz), Ok(scale)) = (
-                            win.outer_position(),
-                            win.outer_size(),
-                            win.scale_factor(),
-                        ) {
-                            if let Ok(guard) = lock_st.daemon.lock() {
-                                if let Some(d) = guard.as_ref() {
-                                    {
-                                        let mut p = d.overlay_prefs.lock();
-                                        p.overlay_x = Some((pos.x as f64 / scale).round() as i32);
-                                        p.overlay_y = Some((pos.y as f64 / scale).round() as i32);
-                                        p.overlay_w = Some((sz.width as f64 / scale).round() as u32);
-                                        p.overlay_h = Some((sz.height as f64 / scale).round() as u32);
-                                    }
-                                    save_persisted_settings(d);
-                                }
+                        let app_t = app_for_geom.clone();
+                        let flag = save_scheduled.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(320)).await;
+                            flag.store(false, Ordering::SeqCst);
+                            if let (Some(win), Some(lock_st)) = (
+                                app_t.get_webview_window("overlay"),
+                                app_t.try_state::<OverlayLockState>(),
+                            ) {
+                                persist_overlay_window_geometry(&win, &lock_st);
                             }
-                        }
+                        });
                     }
                 });
             }
@@ -335,10 +574,14 @@ pub fn run() {
             // while hovering the top control strip (~44px) temporarily allows clicking "Locked" to unlock!
             let app_for_watch = app.handle().clone();
             let watch_lock = lock_flag.clone();
+            let watch_sd = shutting_down_flag.clone();
             tauri::async_runtime::spawn(async move {
                 let mut currently_ignoring = false;
                 loop {
                     tokio::time::sleep(Duration::from_millis(70)).await;
+                    if watch_sd.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let is_locked = watch_lock.load(Ordering::Relaxed);
                     let Some(win) = app_for_watch.get_webview_window("overlay") else {
                         continue;
@@ -360,7 +603,7 @@ pub fn run() {
                         win.outer_size(),
                         win.scale_factor(),
                     ) {
-                        let bar_h = 46.0 * scale;
+                        let bar_h = 54.0 * scale;
                         let x0 = pos.x as f64;
                         let y0 = pos.y as f64;
                         let x1 = x0 + size.width as f64;
@@ -404,7 +647,7 @@ pub fn run() {
                         let _ = reset_overlay_position(app.clone());
                     }
                     "quit" => {
-                        app.exit(0);
+                        trigger_exit_confirmation(app);
                     }
                     _ => {}
                 })
@@ -436,9 +679,21 @@ pub fn run() {
             toggle_overlay,
             set_overlay_visible,
             set_overlay_style_geometry,
+            get_overlay_bounds,
+            set_overlay_bounds,
             reset_overlay_position,
-            set_overlay_clickthrough
+            set_overlay_clickthrough,
+            mark_exit_handler_ready,
+            get_shutdown_summary,
+            quit_app_completely
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running SeaVoice Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building SeaVoice Tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            // Final idempotent safety net for OS shutdown / Alt+F4 / external exit.
+            shutdown_daemon_resources_sync(app_handle);
+        }
+    });
 }

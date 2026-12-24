@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+vulkan = ["engine-transcribe/vulkan"]
+cuda = ["engine-transcribe/cuda"]
+
 [dependencies]
 axum.workspace = true
 base64.workspace = true

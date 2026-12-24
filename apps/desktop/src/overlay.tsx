@@ -13,16 +13,22 @@ import {
   type ModeId,
   type ThemeId,
 } from "@seavoice/sea-glass-kit"
-import { pruneExpiredCues, wrapCueText } from "@seavoice/protocol"
+import { closeStalePartials, pruneExpiredCues, wrapCueText } from "@seavoice/protocol"
 import {
   DAEMON_BASE,
   DEFAULT_OVERLAY_PREFS,
   daemon,
+  getTauriOverlayBounds,
+  setTauriOverlayBounds,
   setTauriOverlayClickthrough,
   setTauriOverlayGeometry,
   setTauriOverlayVisible,
   type OverlayPrefs,
 } from "./lib/daemon.js"
+
+type ResizeDir = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw"
+const STREAM_HISTORY_CAP = 30
+const CINEMA_HISTORY_CAP = 6
 
 interface LiveLine {
   id: number
@@ -31,7 +37,7 @@ interface LiveLine {
   translation: string
   lang: string
   partial?: boolean
-  /** Client-side last-upsert time; drives silence-close and display cap. */
+  /** Client-side last-upsert time; drives silence-close and Cinema display cap. */
   updated_at: number
 }
 
@@ -41,11 +47,24 @@ function FloatingOverlay() {
   const [editMode, setEditMode] = createSignal(false)
   const [silentHidden, setSilentHidden] = createSignal(false)
   const [listening, setListening] = createSignal(false)
+  const [paused, setPaused] = createSignal(false)
+  let lastStateSeq = -1
   const [lines, setLines] = createSignal<LiveLine[]>([])
 
+  let streamEl: HTMLDivElement | undefined
+  let pinnedToBottom = true
+  let prefMutSeq = 0
+  let lastResetGen: number | null = null
   let lastTheme: ThemeId | null = null
   let lastMode: ModeId | null = null
   let autoHideTimer: ReturnType<typeof setTimeout> | null = null
+
+  const scrollStreamToBottomIfPinned = () => {
+    if (!streamEl || !pinnedToBottom) return
+    requestAnimationFrame(() => {
+      if (streamEl) streamEl.scrollTop = streamEl.scrollHeight
+    })
+  }
 
   const resetAutoHide = () => {
     setSilentHidden(false)
@@ -90,6 +109,7 @@ function FloatingOverlay() {
   }
 
   const updatePrefs = async (patch: Partial<OverlayPrefs>) => {
+    const seq = ++prefMutSeq
     const next = { ...prefs(), ...patch }
     setPrefs(next)
     applyThemeIfChanged(next.theme, next.mode)
@@ -98,15 +118,116 @@ function FloatingOverlay() {
     }
     if (patch.overlay_style !== undefined) {
       await setTauriOverlayGeometry(patch.overlay_style)
+      if (patch.overlay_style === "stream") {
+        pinnedToBottom = true
+        scrollStreamToBottomIfPinned()
+      }
     }
     await daemon.overlayPrefsSet(next)
+    if (seq === prefMutSeq) {
+      /* keep latest local state */
+    }
+  }
+
+  const toggleEditMode = async () => {
+    const next = !editMode()
+    setEditMode(next)
+    // Never leave click-through locked when the user explicitly enters Edit/Resize mode.
+    if (next && prefs().click_through) {
+      await updatePrefs({ click_through: false })
+    }
+  }
+
+  const adjustFontSize = (delta: number) => {
+    const p = prefs()
+    const nextMain = Math.max(12, Math.min(44, p.font_size + delta))
+    const patch: Partial<OverlayPrefs> = { font_size: nextMain }
+    // Also step independent track overrides if the user customized them in Settings,
+    // otherwise A-/A+ would appear completely broken.
+    if (p.translation_font_size != null) {
+      patch.translation_font_size = Math.max(12, Math.min(56, p.translation_font_size + delta))
+    }
+    if (p.original_font_size != null) {
+      patch.original_font_size = Math.max(10, Math.min(48, p.original_font_size + delta))
+    }
+    void updatePrefs(patch)
+  }
+
+  const syncStateFromDaemon = async () => {
+    const stateRes = await daemon.state()
+    if (!stateRes) return
+    const seq = typeof stateRes.state_seq === "number" ? stateRes.state_seq : null
+    if (seq === null || seq >= lastStateSeq) {
+      if (seq !== null) lastStateSeq = seq
+      if (typeof stateRes.running === "boolean") {
+        setListening(stateRes.running)
+      }
+      if (typeof stateRes.paused === "boolean") {
+        setPaused(stateRes.paused)
+      }
+    }
+    const serverLines = (stateRes.lines ?? []).filter((l) => !(l.id === 0 && l.lang === "clear"))
+    const serverGen = typeof stateRes.reset_gen === "number" ? stateRes.reset_gen : null
+    const now = Date.now()
+    const cap = prefs().overlay_style === "stream" ? STREAM_HISTORY_CAP : CINEMA_HISTORY_CAP
+    const sliced = serverLines.slice(-cap)
+
+    if (serverGen !== null && lastResetGen !== null && serverGen !== lastResetGen) {
+      lastResetGen = serverGen
+      setLines(sliced.map((l) => ({ ...l, updated_at: now })))
+      scrollStreamToBottomIfPinned()
+      return
+    }
+    if (serverGen !== null && lastResetGen === null) {
+      lastResetGen = serverGen
+      setLines(sliced.map((l) => ({ ...l, updated_at: now })))
+      scrollStreamToBottomIfPinned()
+      return
+    }
+    if (sliced.length === 0) {
+      if (lines().length > 0) setLines([])
+      return
+    }
+    // Reconcile missing/updated cues cleanly without resetting unchanged Cinema expiry timers.
+    setLines((prev) => {
+      const prevMap = new Map(prev.map((l) => [l.id, l]))
+      let changed = prev.length !== sliced.length
+      const merged = sliced.map((srv) => {
+        const cur = prevMap.get(srv.id)
+        if (!cur) {
+          changed = true
+          return { ...srv, updated_at: now }
+        }
+        if (
+          cur.original !== srv.original ||
+          cur.translation !== srv.translation ||
+          cur.partial !== srv.partial ||
+          cur.lang !== srv.lang
+        ) {
+          changed = true
+          return { ...srv, updated_at: now }
+        }
+        return cur
+      })
+      return changed ? merged : prev
+    })
+    scrollStreamToBottomIfPinned()
   }
 
   const syncPrefs = async () => {
     if (document.hidden) return
+    const reqSeq = prefMutSeq
     const [p, st] = await Promise.all([daemon.overlayPrefsGet(), daemon.liveStatus()])
-    if (st) setListening(Boolean(st.running))
-    if (!p) return
+    if (st) {
+      const seq = typeof st.state_seq === "number" ? st.state_seq : null
+      if (seq === null || seq >= lastStateSeq) {
+        if (seq !== null) lastStateSeq = seq
+        setListening(Boolean(st.running))
+        setPaused(Boolean(st.paused))
+      }
+    }
+    void syncStateFromDaemon()
+    if (!p || reqSeq !== prefMutSeq) return
     const merged: OverlayPrefs = { ...DEFAULT_OVERLAY_PREFS, ...p }
     const prevStyle = prefs().overlay_style
     const prevCt = prefs().click_through
@@ -117,7 +238,88 @@ function FloatingOverlay() {
     }
     if (merged.overlay_style !== prevStyle) {
       void setTauriOverlayGeometry(merged.overlay_style)
+      if (merged.overlay_style === "stream") {
+        pinnedToBottom = true
+        scrollStreamToBottomIfPinned()
+      }
     }
+  }
+
+  // Smooth direct pointer-based window resize for transparent borderless WebView2 windows.
+  const beginResize = async (dir: ResizeDir, e: PointerEvent) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    const target = e.currentTarget as HTMLElement
+    const startBounds = await getTauriOverlayBounds()
+    if (!startBounds) return
+
+    try {
+      target.setPointerCapture(e.pointerId)
+    } catch {
+      /* fallback to window listeners */
+    }
+    const startX = e.screenX
+    const startY = e.screenY
+    let rafId: number | null = null
+    let latest = startBounds
+
+    const computeBounds = (screenX: number, screenY: number) => {
+      const dx = screenX - startX
+      const dy = screenY - startY
+      let { x, y, w, h } = startBounds
+      const minW = 360
+      const minH = 110
+      const maxW = 1800
+      const maxH = 1000
+
+      if (dir.includes("e")) {
+        w = Math.max(minW, Math.min(maxW, startBounds.w + dx))
+      }
+      if (dir.includes("s")) {
+        h = Math.max(minH, Math.min(maxH, startBounds.h + dy))
+      }
+      if (dir.includes("w")) {
+        const nextW = Math.max(minW, Math.min(maxW, startBounds.w - dx))
+        x = startBounds.x + (startBounds.w - nextW)
+        w = nextW
+      }
+      if (dir.includes("n")) {
+        const nextH = Math.max(minH, Math.min(maxH, startBounds.h - dy))
+        y = startBounds.y + (startBounds.h - nextH)
+        h = nextH
+      }
+      return { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) }
+    }
+
+    const onMove = (ev: PointerEvent) => {
+      latest = computeBounds(ev.screenX, ev.screenY)
+      if (rafId !== null) return
+      rafId = requestAnimationFrame(() => {
+        rafId = null
+        void setTauriOverlayBounds(latest, false)
+      })
+    }
+
+    const onUp = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId)
+        rafId = null
+      }
+      try {
+        target.releasePointerCapture(e.pointerId)
+      } catch {
+        /* ignore */
+      }
+      window.removeEventListener("pointermove", onMove)
+      window.removeEventListener("pointerup", onUp)
+      window.removeEventListener("pointercancel", onUp)
+      void setTauriOverlayBounds(latest, true)
+    }
+
+    window.addEventListener("pointermove", onMove)
+    window.addEventListener("pointerup", onUp)
+    window.addEventListener("pointercancel", onUp)
   }
 
   onMount(() => {
@@ -135,13 +337,17 @@ function FloatingOverlay() {
       void syncPrefs()
       if (!prefTimer) prefTimer = setInterval(() => void syncPrefs(), 2500)
       if (!pruneTimer) {
-        // Silence-close + display cap: a cue that stops updating must not
-        // stick on screen (46s stuck subtitle in the Chinese stress test).
+        // Stream mode (and Cinema when auto_hide_sec === 0) keeps translated subtitles
+        // on screen until manually cleared — only finalizing stale partials after silence.
+        // Cinema mode with auto_hide_sec > 0 drops expired cues to prevent stuck captions.
         pruneTimer = setInterval(() => {
+          const keepSubtitles = prefs().overlay_style === "stream" || prefs().auto_hide_sec === 0
           setLines((prev) => {
-            const next = pruneExpiredCues(prev, Date.now())
-            return next.length === prev.length &&
-              next.every((l, i) => l.partial === prev[i].partial)
+            if (prev.length === 0) return prev
+            const now = Date.now()
+            const next = keepSubtitles ? closeStalePartials(prev, now) : pruneExpiredCues(prev, now)
+            return next === prev ||
+              (next.length === prev.length && next.every((l, i) => l.partial === prev[i].partial))
               ? prev
               : next
           })
@@ -150,6 +356,9 @@ function FloatingOverlay() {
       if (!es) {
         try {
           es = new EventSource(`${DAEMON_BASE}/api/events`)
+          es.onopen = () => {
+            void syncStateFromDaemon()
+          }
           es.onmessage = (ev) => {
             let parsed: LiveLine
             try {
@@ -162,15 +371,17 @@ function FloatingOverlay() {
               setLines([])
               return
             }
+            const cap = prefs().overlay_style === "stream" ? STREAM_HISTORY_CAP : CINEMA_HISTORY_CAP
             setLines((prev) => {
               const i = prev.findIndex((x) => x.id === next.id)
               if (i >= 0) {
                 const copy = [...prev]
                 copy[i] = next
-                return copy.slice(-6)
+                return copy.slice(-cap)
               }
-              return [...prev, next].slice(-6)
+              return [...prev, next].slice(-cap)
             })
+            scrollStreamToBottomIfPinned()
             resetAutoHide()
           }
         } catch {
@@ -227,15 +438,27 @@ function FloatingOverlay() {
   })
 
   const latestLine = () => lines()[lines().length - 1]
-  const visibleStreamLines = () => (prefs().layout_mode === "rollup" ? lines().slice(-3) : lines().slice(-4))
+  // Keep translated lines in Stream mode instead of dropping them after a few cues.
+  const visibleStreamLines = () => lines()
 
   const toggleListen = async () => {
-    if (listening()) {
-      await daemon.liveStop()
-      setListening(false)
+    if (listening() && !paused()) {
+      setPaused(true)
+      const r = await daemon.livePause()
+      if (r.data?.state_seq !== undefined) lastStateSeq = Math.max(lastStateSeq, r.data.state_seq)
+      setListening(Boolean(r.data?.running ?? true))
+      setPaused(Boolean(r.data?.paused ?? true))
+    } else if (listening() && paused()) {
+      setPaused(false)
+      const r = await daemon.liveResume()
+      if (r.data?.state_seq !== undefined) lastStateSeq = Math.max(lastStateSeq, r.data.state_seq)
+      setListening(Boolean(r.data?.running ?? true))
+      setPaused(Boolean(r.data?.paused ?? false))
     } else {
       const r = await daemon.liveStart({ mode: "live" })
+      if (r.data?.state_seq !== undefined) lastStateSeq = Math.max(lastStateSeq, r.data.state_seq)
       setListening(Boolean(r.data?.running))
+      setPaused(Boolean(r.data?.paused))
     }
   }
 
@@ -299,28 +522,28 @@ function FloatingOverlay() {
       }}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      onDblClick={() => setEditMode((v) => !v)}
+      onDblClick={() => void toggleEditMode()}
     >
-      {/* Whisper-quiet hover toolbar (hidden completely while watching movies unless hovered or editing) */}
+      {/* Whisper-quiet hover toolbar (always visible in Stream mode, edit mode, or on hover) */}
       <div
         class={`sv-movie-bar ${hovered() || editMode() || prefs().overlay_style === "stream" ? "is-shown" : ""}`}
         data-tauri-drag-region
       >
         <div class="sv-movie-bar__drag" data-tauri-drag-region>
-          <span class={`sv-status-dot ${listening() ? "is-live" : ""}`} />
+          <span class={`sv-status-dot ${listening() && paused() ? "is-paused" : listening() ? "is-live" : ""}`} />
           <span class="sv-movie-bar__title" data-tauri-drag-region>
-            {editMode() ? "Drag to move · Double-click / Esc to finish" : "SeaVoice"}
+            {editMode() ? "Drag bar to move · Pull edges to resize · Esc" : "SeaVoice"}
           </span>
         </div>
 
-        <div class="sv-movie-bar__actions">
+        <div class="sv-movie-bar__actions" onDblClick={(e) => e.stopPropagation()}>
           <button
             type="button"
             class="sv-ov-pill"
-            title={listening() ? "Pause listening" : "Start listening"}
+            title={listening() && !paused() ? "Pause listening (keeps session & models warm)" : listening() && paused() ? "Resume listening" : "Start listening"}
             onClick={() => void toggleListen()}
           >
-            {listening() ? "❚❚" : "▶"}
+            {listening() && !paused() ? "❚❚" : "▶"}
           </button>
           <button
             type="button"
@@ -334,7 +557,7 @@ function FloatingOverlay() {
             type="button"
             class="sv-ov-pill"
             title="Decrease font size"
-            onClick={() => void updatePrefs({ font_size: Math.max(13, prefs().font_size - 2) })}
+            onClick={() => adjustFontSize(-2)}
           >
             A-
           </button>
@@ -342,9 +565,18 @@ function FloatingOverlay() {
             type="button"
             class="sv-ov-pill"
             title="Increase font size"
-            onClick={() => void updatePrefs({ font_size: Math.min(36, prefs().font_size + 2) })}
+            onClick={() => adjustFontSize(2)}
           >
             A+
+          </button>
+          <button
+            type="button"
+            class={`sv-ov-pill ${editMode() ? "is-active" : ""}`}
+            title="Move & resize overlay"
+            aria-pressed={editMode()}
+            onClick={() => void toggleEditMode()}
+          >
+            {editMode() ? "Done" : "Edit"}
           </button>
           <button
             type="button"
@@ -408,38 +640,89 @@ function FloatingOverlay() {
         </div>
       </Show>
 
-      {/* STREAM MODE: Translucent frosted Sea Glass card feed (shows movie/desktop behind glass) */}
+      {/* STREAM MODE: Translucent frosted Sea Glass card feed (keeps translated cues until cleared) */}
       <Show when={prefs().overlay_style === "stream"}>
         <div class="sv-stream-glass">
-          <div class="sv-stream-list sv-selectable">
-            <For each={visibleStreamLines()}>
-              {(line, idx) => {
-                const isLatest = () => idx() === visibleStreamLines().length - 1
-                return (
-                  <article class={`sv-stream-card ${isLatest() ? "is-latest" : ""} ${prefs().swap_order ? "is-swapped" : ""}`}>
-                    <Show when={showOriginal() && line.original}>
-                      <div class="sv-stream-meta">
-                        <span class="sv-stream-lang">{(line.lang || "AUTO").toUpperCase()}</span>
-                        <span class="sv-stream-orig sv-bidi" dir="auto" style={lineTextStyle(line, false)}>
-                          <For each={wrapped(line.original)}>
-                            {(part) => <span class="sv-cue-line">{part}</span>}
-                          </For>
-                        </span>
-                      </div>
-                    </Show>
-                    <Show when={showTranslation()}>
-                      <div class="sv-stream-trans sv-bidi" dir="auto" style={lineTextStyle(line, true)}>
-                        <For each={wrapped(line.translation || line.original)}>
-                          {(part) => <span class="sv-cue-line">{part}</span>}
-                        </For>
-                      </div>
-                    </Show>
-                  </article>
-                )
-              }}
-            </For>
+          <div
+            ref={streamEl}
+            class="sv-stream-scroll"
+            onScroll={(e) => {
+              const el = e.currentTarget
+              pinnedToBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48
+            }}
+          >
+            <Show
+              when={visibleStreamLines().length > 0}
+              fallback={
+                <div class="sv-stream-empty">
+                  {listening() && paused()
+                    ? "Paused · Press ▶ to resume instantly"
+                    : listening()
+                      ? "Listening for speech…"
+                      : "Ready · Press ▶ to start live subtitles"}
+                </div>
+              }
+            >
+              <div class="sv-stream-list sv-selectable">
+                <For each={visibleStreamLines()}>
+                  {(line, idx) => {
+                    const isLatest = () => idx() === visibleStreamLines().length - 1
+                    return (
+                      <article class={`sv-stream-card ${isLatest() ? "is-latest" : ""} ${prefs().swap_order ? "is-swapped" : ""}`}>
+                        <Show when={showOriginal() && line.original}>
+                          <div class="sv-stream-meta">
+                            <span class="sv-stream-lang">{(line.lang || "AUTO").toUpperCase()}</span>
+                            <span class="sv-stream-orig sv-bidi" dir="auto" style={lineTextStyle(line, false)}>
+                              <For each={wrapped(line.original)}>
+                                {(part) => <span class="sv-cue-line">{part}</span>}
+                              </For>
+                            </span>
+                          </div>
+                        </Show>
+                        <Show when={showTranslation()}>
+                          <div class="sv-stream-trans sv-bidi" dir="auto" style={lineTextStyle(line, true)}>
+                            <For each={wrapped(line.translation || line.original)}>
+                              {(part) => <span class="sv-cue-line">{part}</span>}
+                            </For>
+                          </div>
+                        </Show>
+                      </article>
+                    )
+                  }}
+                </For>
+              </div>
+            </Show>
           </div>
+          <Show when={editMode()}>
+            <div
+              class="sv-rz-grip is-edit"
+              title="Drag to resize overlay"
+              onPointerDown={(e) => void beginResize("se", e)}
+              onDblClick={(e) => e.stopPropagation()}
+            />
+          </Show>
         </div>
+      </Show>
+
+      {/* Explicit resize edges & corner grips (active in Edit mode; Cinema mode keeps SE grip) */}
+      <Show when={editMode()}>
+        <>
+          <div class="sv-rz sv-rz--n" onPointerDown={(e) => void beginResize("n", e)} />
+          <div class="sv-rz sv-rz--s" onPointerDown={(e) => void beginResize("s", e)} />
+          <div class="sv-rz sv-rz--e" onPointerDown={(e) => void beginResize("e", e)} />
+          <div class="sv-rz sv-rz--w" onPointerDown={(e) => void beginResize("w", e)} />
+          <div class="sv-rz sv-rz--nw" onPointerDown={(e) => void beginResize("nw", e)} />
+          <div class="sv-rz sv-rz--ne" onPointerDown={(e) => void beginResize("ne", e)} />
+          <div class="sv-rz sv-rz--sw" onPointerDown={(e) => void beginResize("sw", e)} />
+        </>
+      </Show>
+      <Show when={prefs().overlay_style === "cinema" && editMode()}>
+        <div
+          class="sv-rz-grip is-edit"
+          title="Drag to resize overlay"
+          onPointerDown={(e) => void beginResize("se", e)}
+          onDblClick={(e) => e.stopPropagation()}
+        />
       </Show>
     </div>
   )

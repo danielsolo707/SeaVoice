@@ -1023,99 +1023,149 @@ pub struct ModelStatusReport {
     pub issues: Vec<String>,
 }
 
+fn recommended_langs_map() -> &'static std::collections::HashMap<&'static str, Vec<String>> {
+    static MAP: std::sync::OnceLock<std::collections::HashMap<&'static str, Vec<String>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map: std::collections::HashMap<&'static str, Vec<String>> =
+            std::collections::HashMap::new();
+        for &(code, _) in LANGUAGES {
+            for rec in choices_for_language(code) {
+                map.entry(rec.model.id).or_default().push(code.to_string());
+            }
+        }
+        map
+    })
+}
+
+/// Fast single-model status check (avoids scanning all 21 catalog models on `api_asr_load`).
+pub fn check_single_catalog_model_status(
+    data_dir: &Path,
+    model_id: &str,
+) -> Option<ModelStatusReport> {
+    let m = find_catalog_model(model_id)?;
+    let root = models_root(data_dir);
+    let hex_dir = hex_shared_models_dir();
+    Some(build_single_report(m, &root, hex_dir.as_deref(), recommended_langs_map()))
+}
+
+fn build_single_report(
+    m: &CatalogModel,
+    root: &Path,
+    hex_dir: Option<&Path>,
+    rec_map: &std::collections::HashMap<&'static str, Vec<String>>,
+) -> ModelStatusReport {
+    let mut status = "missing";
+    let mut source = "none";
+    let mut size_on_disk = 0u64;
+    let mut local_path: Option<String> = None;
+    let mut incomplete_files = Vec::new();
+    let mut issues = Vec::new();
+
+    let primary = root.join(m.artifact.local_name());
+    if primary.is_file() && fs::metadata(&primary).map(|x| x.len()).ok() == Some(m.artifact.bytes) {
+        status = "verified";
+        source = "seavoice";
+        size_on_disk = m.artifact.bytes;
+        local_path = Some(primary.to_string_lossy().into_owned());
+    } else if m.artifact.stored_as.is_none()
+        && root.join(m.artifact.filename).is_file()
+        && fs::metadata(root.join(m.artifact.filename)).map(|x| x.len()).ok() == Some(m.artifact.bytes)
+    {
+        status = "verified";
+        source = "seavoice";
+        size_on_disk = m.artifact.bytes;
+        local_path = Some(root.join(m.artifact.filename).to_string_lossy().into_owned());
+    } else if let Some(hd) = hex_dir {
+        let hp = hd.join(m.artifact.local_name());
+        if hp.is_file() && fs::metadata(&hp).map(|x| x.len()).ok() == Some(m.artifact.bytes) {
+            status = "verified";
+            source = "hex_shared";
+            size_on_disk = m.artifact.bytes;
+            local_path = Some(hp.to_string_lossy().into_owned());
+        } else {
+            let hp_alt = hd.join(m.artifact.filename);
+            if hp_alt.is_file() && receipt_matches(&hp_alt, m.artifact.bytes, m.artifact.sha256) {
+                status = "verified";
+                source = "hex_shared";
+                size_on_disk = m.artifact.bytes;
+                local_path = Some(hp_alt.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    if status == "missing" {
+        let part = root.join(format!("{}.partial", m.artifact.local_name()));
+        if part.is_file() {
+            let plen = fs::metadata(&part).map(|x| x.len()).unwrap_or(0);
+            if plen > 0 {
+                status = "incomplete";
+                source = "seavoice";
+                size_on_disk = plen;
+                incomplete_files.push(format!(
+                    "{}.partial ({:.1} MB)",
+                    m.artifact.local_name(),
+                    plen as f64 / (1024.0 * 1024.0)
+                ));
+                issues.push(format!(
+                    "Partial download ({:.1} / {:.1} MB) ready to resume.",
+                    plen as f64 / (1024.0 * 1024.0),
+                    m.artifact.bytes as f64 / (1024.0 * 1024.0)
+                ));
+            }
+        } else if let Some(hd) = hex_dir {
+            let hpart = hd.join(format!("{}.partial", m.artifact.local_name()));
+            if hpart.is_file() {
+                let plen = fs::metadata(&hpart).map(|x| x.len()).unwrap_or(0);
+                if plen > 0 {
+                    issues.push(format!(
+                        "Hex has a {:.1} MB partial file (SeaVoice downloads cleanly to its own folder).",
+                        plen as f64 / (1024.0 * 1024.0)
+                    ));
+                }
+            }
+        }
+    }
+
+    ModelStatusReport {
+        id: m.id.into(),
+        name: m.name.into(),
+        description: m.description.into(),
+        architecture: m.artifact.architecture.into(),
+        hf_repo: m.artifact.repository.into(),
+        revision: m.artifact.revision.into(),
+        filename: m.artifact.filename.into(),
+        wait_label: m.realtime.into(),
+        accuracy_label: m.wrong_words_label(),
+        word_error_rate: m.word_error_rate,
+        languages_label: m.languages_label(),
+        languages: m.languages.iter().map(|s| s.to_string()).collect(),
+        supports_language_detection: m.supports_language_detection,
+        accepts_language_hint: m.accepts_language_hint,
+        supports_vocabulary: m.vocabulary_use != VocabularyUse::None,
+        streams: m.streams,
+        expected_bytes: m.artifact.bytes,
+        size_bytes_on_disk: size_on_disk,
+        vram_gb: ((m.artifact.bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 10.0).round()
+            as f32
+            / 10.0,
+        license: m.license.into(),
+        status: status.into(),
+        source: source.into(),
+        local_path,
+        is_custom: false,
+        recommended_for: rec_map.get(m.id).cloned().unwrap_or_default(),
+        incomplete_files,
+        issues,
+    }
+}
+
 pub fn build_catalog_status_reports(data_dir: &Path) -> Vec<ModelStatusReport> {
     let root = models_root(data_dir);
     let hex_dir = hex_shared_models_dir();
+    let rec_map = recommended_langs_map();
     CATALOG_MODELS
         .iter()
-        .map(|m| {
-            let mut status = "missing";
-            let mut source = "none";
-            let mut size_on_disk = 0u64;
-            let mut local_path: Option<String> = None;
-            let mut incomplete_files = Vec::new();
-            let mut issues = Vec::new();
-
-            if let Some((path, src)) = resolve_artifact_path(data_dir, &m.artifact) {
-                status = "verified";
-                source = src;
-                size_on_disk = m.artifact.bytes;
-                local_path = Some(path.to_string_lossy().into_owned());
-            } else {
-                // Check for .gguf.partial in SeaVoice dir (or read-only in Hex dir)
-                let part = root.join(format!("{}.partial", m.artifact.local_name()));
-                if part.is_file() {
-                    let plen = fs::metadata(&part).map(|x| x.len()).unwrap_or(0);
-                    if plen > 0 {
-                        status = "incomplete";
-                        source = "seavoice";
-                        size_on_disk = plen;
-                        incomplete_files.push(format!(
-                            "{}.partial ({:.1} MB)",
-                            m.artifact.local_name(),
-                            plen as f64 / (1024.0 * 1024.0)
-                        ));
-                        issues.push(format!(
-                            "Partial download ({:.1} / {:.1} MB) ready to resume.",
-                            plen as f64 / (1024.0 * 1024.0),
-                            m.artifact.bytes as f64 / (1024.0 * 1024.0)
-                        ));
-                    }
-                } else if let Some(ref hd) = hex_dir {
-                    let hpart = hd.join(format!("{}.partial", m.artifact.local_name()));
-                    if hpart.is_file() {
-                        let plen = fs::metadata(&hpart).map(|x| x.len()).unwrap_or(0);
-                        if plen > 0 {
-                            issues.push(format!(
-                                "Hex has a {:.1} MB partial file (SeaVoice downloads cleanly to its own folder).",
-                                plen as f64 / (1024.0 * 1024.0)
-                            ));
-                        }
-                    }
-                }
-            }
-
-            let mut rec_langs = Vec::new();
-            for &(code, _) in LANGUAGES {
-                if choices_for_language(code)
-                    .iter()
-                    .any(|c| c.model.id == m.id)
-                {
-                    rec_langs.push(code.to_string());
-                }
-            }
-
-            ModelStatusReport {
-                id: m.id.into(),
-                name: m.name.into(),
-                description: m.description.into(),
-                architecture: m.artifact.architecture.into(),
-                hf_repo: m.artifact.repository.into(),
-                revision: m.artifact.revision.into(),
-                filename: m.artifact.filename.into(),
-                wait_label: m.realtime.into(),
-                accuracy_label: m.wrong_words_label(),
-                word_error_rate: m.word_error_rate,
-                languages_label: m.languages_label(),
-                languages: m.languages.iter().map(|s| s.to_string()).collect(),
-                supports_language_detection: m.supports_language_detection,
-                accepts_language_hint: m.accepts_language_hint,
-                supports_vocabulary: m.vocabulary_use != VocabularyUse::None,
-                streams: m.streams,
-                expected_bytes: m.artifact.bytes,
-                size_bytes_on_disk: size_on_disk,
-                vram_gb: ((m.artifact.bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 10.0).round()
-                    as f32
-                    / 10.0,
-                license: m.license.into(),
-                status: status.into(),
-                source: source.into(),
-                local_path,
-                is_custom: false,
-                recommended_for: rec_langs,
-                incomplete_files,
-                issues,
-            }
-        })
+        .map(|m| build_single_report(m, &root, hex_dir.as_deref(), rec_map))
         .collect()
 }

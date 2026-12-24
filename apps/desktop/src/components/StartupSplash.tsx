@@ -90,7 +90,15 @@ export function StartupSplash(props: Props) {
         </Show>
 
         <div class="sv-row sv-space">
-          <button type="button" class="sv-link-btn" onClick={props.onSkip}>
+          <button
+            type="button"
+            class={
+              props.error
+                ? `${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`
+                : "sv-link-btn"
+            }
+            onClick={props.onSkip}
+          >
             {props.t("splash_skip")}
           </button>
           <Show when={props.error}>

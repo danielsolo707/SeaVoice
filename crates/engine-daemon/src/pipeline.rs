@@ -400,6 +400,10 @@ pub async fn process_captured_segment(
         return;
     }
     let asr = if cfg.asr_tier == "local" {
+        // Check ASR circuit breaker before hammering a repeatedly failing model.
+        if !state.watchdog.asr_breaker.lock().allow() {
+            return;
+        }
         // Pure-Rust in-process transcribe.cpp + Silero VAD v6.2 (zero Python, zero WAV encode, zero HTTP!)
         // Adaptive CPU partial gating: allow live partials on GPU or fast CPU models (<750ms last run),
         // skipping only when a heavy CPU model is falling behind real time.
@@ -413,13 +417,16 @@ pub async fn process_captured_segment(
         let lang_opt = (!cfg.asr_language.is_empty() && cfg.asr_language != "auto")
             .then(|| cfg.asr_language.clone());
         let vocab = cfg.vocabulary.clone();
+        state.watchdog.record_asr_infer_start();
         let res = tokio::task::spawn_blocking(move || {
             eng.transcribe_pcm(&pcm, lang_opt.as_deref(), &vocab, None)
         })
         .await
         .unwrap_or_else(|e| Err(format!("ASR thread error: {e}")));
+        state.watchdog.record_asr_infer_end();
         match res {
             Ok(out) if !out.text.trim().is_empty() => {
+                state.watchdog.asr_breaker.lock().record_success();
                 if !seg.partial && out.elapsed_ms > 0 {
                     state
                         .last_asr_elapsed_ms
@@ -432,9 +439,14 @@ pub async fn process_captured_segment(
                     language: out.language,
                 }
             }
-            Ok(_) => return,
+            Ok(_) => {
+                state.watchdog.asr_breaker.lock().record_success();
+                return;
+            }
             Err(e) => {
+                let bstate = state.watchdog.asr_breaker.lock().record_failure();
                 let msg = format!("Rust ASR (transcribe.cpp/{}) error: {e}", cfg.asr_model);
+                state.watchdog.mark_error("asr", if bstate == crate::BreakerState::Open { "degraded" } else { "healthy" }, &msg);
                 *state.last_pipeline_error.lock() = Some(msg.clone());
                 state.log_event(
                     "error",
