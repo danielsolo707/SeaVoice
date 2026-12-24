@@ -2,7 +2,7 @@
 
 All notable changes to **SeaVoice** are documented in this file.
 
-## [0.2.0] - 2026-12-23 — Pure-Rust `transcribe.cpp`, Focused Live Translate & Vulkan Prerequisite UX
+## [0.2.0] - 2026-12-24 — Pure-Rust `transcribe.cpp`, Cloud Provider Engine, Focused Live Translate & Vulkan Prerequisite UX
 
 ### Highlights
 - **Switched Speech Recognition & VAD from Python to Pure Rust (`crates/engine-transcribe`)**:
@@ -15,8 +15,24 @@ All notable changes to **SeaVoice** are documented in this file.
 - **Focused Live Translate Experience & Sea Glass UI Polish**:
   - Streamlined the app strictly to **Live** + **Compute & Models** + clean 5-tab **Settings** (`Ctrl+K` search) — removed incomplete Dictate/Meetings/OCR/Dubbing/Cloud GPU workspaces.
   - Wrapped every modal (`SettingsModal`, `SpeechModelPickerModal`, `StartupSplash`, `History`, `AI Summary`) in SolidJS `<Portal>` so full-viewport frosted blur uniformly blurs the entire window without panel clipping.
-  - Physically deleted the dead Dictate/Dubbing/Meetings/OCR/Colab code paths: 19 daemon endpoints, the OCR/dubbing/meeting/TTS engines in `features.rs`, the Python `workers/gpu-worker`, the `@seavoice/cloud-bridge` package, and the removed-workspace screenshots. The product now contains zero Python files, so the "zero Python" claim is literal, and every manifest reports version `0.2.0`.
+  - Physically deleted the dead Dictate/Dubbing/Meetings/OCR/Colab code paths: 19 daemon endpoints, the OCR/dubbing/meeting/TTS engines in `features.rs`, the Python `workers/gpu-worker`, the `@seavoice/cloud-bridge` package, and the removed-workspace screenshots. The product runtime now contains zero Python code—the only Python file in the repository is the developer-only icon utility `scripts/gen_app_icon.py`—and every manifest reports version `0.2.0`.
   - Fixed `SpeechModelPickerModal` header alignment (`align-items: stretch`), language switch race condition (`refreshSeq`), comparison footer height parity, and widened topbar status chip (`320px`).
+
+### Cloud Provider Engine (`crates/engine-providers`)
+- **Embedded models.dev v2 Catalog**: Bundled **341 providers**, **11,957 models**, **15,253 API endpoints**, and a voice-provider overlay in `crates/engine-providers/assets/models-dev.v2.json.gz` with SHA-256 metadata (`meta.json`); runtime ETag/SHA-256 refresh and search routes (`/api/catalog/*`) plus **334** validated monochrome SVG provider logos in `apps/desktop/public/provider-logos/`.
+- **Multi-Protocol Request/SSE Engine**: Provider/model/alias resolution, variants and reasoning-effort mapping, OpenAI Chat Completions & Responses, Anthropic Messages, Gemini, Cohere, and Bedrock Converse protocols, AWS SigV4 and Google ADC signing, remote model discovery, error classification (`429`/`402`/timeouts), retry policies, and automatic fallback routing.
+- **Multi-Account DPAPI Vault v2**: Lossless one-time migration from legacy `vault.json` to `vault.v2.json` with backup (`vault.v1.bak.json`) and atomic writes; multiple accounts per provider with active-account selection, automatic failover on delete, per-account cooldown rotation after `429`/`402`, and environment-variable key detection.
+- **OAuth 2.0 Presets & Hardening**: OpenRouter PKCE key exchange, OpenAI ChatGPT browser PKCE + device-code, GitHub Copilot, GitLab, xAI, Poe, and DigitalOcean flows with loopback callback landing page, redirect-URL paste fallback, fail-closed PKCE S256, HTTPS enforcement, cancel/abort and terminal-state guards (no stale-tab false success), provider event emission, expired-attempt pruning, and a per-credential token refresh concurrency lock.
+- **Custom Providers & Verification**: Add/edit/delete OpenAI- and Anthropic-compatible custom providers and models with SSRF/metadata-address blocking on base URLs, stored keys never sent to caller-supplied override URLs, sensitive-header detection and URL/error redaction (`is_sensitive_header`, `redact_url`, `redact_text`), live connection verification, and model discovery.
+- **Usage, Budgets & Privacy**: SQLite `usage_events` ledger with per-provider/session token, audio and USD cost summaries (`/api/usage/summary`, `/api/usage/events`), session/daily budget caps with `warn` / `fallback-local` / `pause-cloud` actions, per-role model preferences (`/api/models/prefs*`), and Privacy Mode that blocks all cloud calls and hides environment-key detection.
+- **Provider Events & Stream Multiplexing**: Provider SSE (`/api/providers/events`) and a single-socket multiplexed SSE endpoint (`/api/stream`) fanning out `subtitle`, `telemetry`, `progress`, and `provider` events to avoid WebView2's 6-socket HTTP/1.1 limit.
+
+### Provider UI, CLI & Security Hardening
+- **Provider Connect & Model Management UI**: New `apps/desktop/src/components/providers/` dialogs (`ProviderConnectDialog`, `CustomProviderModal`, `CloudModelPickerModal`, `ManageModelsModal`, global `Ctrl+K` `QuickSwitcherModal`, `ProviderLogo`, formatting helpers) and Portal scroll locking (`lib/scrollLock.ts`), wired into **Compute & Models** for catalog browsing, multi-account vault management, OAuth/API-key/custom-endpoint onboarding, and usage/budget/privacy controls.
+- **CLI & MCP Additions**: `seavoice` now exposes `auth` (list/login/logout/switch), `catalog` (providers/search/refresh), and `usage` subcommands; the read-only MCP server adds `list_providers`, `search_models`, and `get_usage_summary` tools alongside transcript tools.
+- **Daemon Auth & Transport Hardening**: Every mutating route requires the per-install daemon token (`X-SeaVoice-Token` / Bearer), sensitive read endpoints require the same token, `--allow-lan` restricts unauthenticated traffic to `/`, `/api/health`, and QR-room-token companion paths, CORS uses an exact origin allowlist, cross-site requests without an allowed Origin are rejected, and exported provider configs are sanitized/redacted.
+- **Latest Audit & Security Fixes**: Closed the latest audit findings across provider secret redaction (sensitive headers, URLs, and error bodies), SSRF guards on custom-provider test/discovery, OAuth terminal-state cancellation/pruning, sensitive-read token gating, and sanitized config export.
+- **Tooling & CI**: Added `scripts/sync-models-dev.mjs` (reproducible catalog + SVG logo allowlist sanitizer with CLI/env paths), `scripts/gen_app_icon.py` (developer-only multi-size icon generator), `scripts/eval-golden.ts` golden evaluation harness, release packaging with version consistency checks, VC++ runtime DLL bundling and complete SHA-256 checksums, and CI steps that install UI dependencies, build the desktop UI, check `seavoice-desktop`, and run the full Rust workspace test suite.
 
 ## [0.1.0] - 2026-12-23 — Initial Public Release
 

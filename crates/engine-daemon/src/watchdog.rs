@@ -278,7 +278,12 @@ impl WatchdogState {
         self.heartbeat("asr", "healthy");
     }
 
-    pub fn write_crash_report(&self, thread: String, location: String, raw_message: String) -> CrashReport {
+    pub fn write_crash_report(
+        &self,
+        thread: String,
+        location: String,
+        raw_message: String,
+    ) -> CrashReport {
         let seq = self.crash_seq.fetch_add(1, Ordering::Relaxed);
         let ts_ms = now_ms();
         let report = CrashReport {
@@ -324,7 +329,10 @@ impl WatchdogState {
                     "watchdog",
                     format!("Cancelled stalled ASR inference after {}s", elapsed / 1000),
                     None,
-                    Some("Consider switching to a smaller/faster speech model if stalls repeat.".into()),
+                    Some(
+                        "Consider switching to a smaller/faster speech model if stalls repeat."
+                            .into(),
+                    ),
                 );
             }
             self.asr_infer_started_ms.store(0, Ordering::Release);
@@ -336,13 +344,20 @@ impl WatchdogState {
             if cap.paused {
                 (false, false)
             } else {
-                let dl = cap.loopback.as_ref().map(|s| !s.is_alive()).unwrap_or(false);
+                let dl = cap
+                    .loopback
+                    .as_ref()
+                    .map(|s| !s.is_alive())
+                    .unwrap_or(false);
                 let dm = cap.mic.as_ref().map(|s| !s.is_alive()).unwrap_or(false);
                 (dl, dm)
             }
         };
         if dead_loopback {
-            self.record_stall("audio_loopback", "Loopback audio capture thread exited unexpectedly");
+            self.record_stall(
+                "audio_loopback",
+                "Loopback audio capture thread exited unexpectedly",
+            );
             actions.push("audio_loopback thread exited unexpectedly".into());
             st.log_event(
                 "error",
@@ -553,7 +568,11 @@ pub async fn perform_recovery(st: &Arc<DaemonState>, hard: bool) -> Value {
     let need_reopen = {
         let cap = st.capture.lock();
         let has_session = cap.active_session_id.is_some();
-        let dead_lb = cap.loopback.as_ref().map(|s| !s.is_alive()).unwrap_or(false);
+        let dead_lb = cap
+            .loopback
+            .as_ref()
+            .map(|s| !s.is_alive())
+            .unwrap_or(false);
         has_session && !cap.paused && dead_lb
     };
     if need_reopen {
@@ -564,7 +583,9 @@ pub async fn perform_recovery(st: &Arc<DaemonState>, hard: bool) -> Value {
         }
     }
 
-    st.watchdog.unclean_exit_detected.store(false, Ordering::Relaxed);
+    st.watchdog
+        .unclean_exit_detected
+        .store(false, Ordering::Relaxed);
     st.watchdog.heartbeat("pipeline", "healthy");
     st.watchdog.heartbeat("asr", "healthy");
     st.log_event(

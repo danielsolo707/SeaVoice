@@ -1,18 +1,20 @@
-import { createSignal, Show } from "solid-js"
+import { createSignal, onCleanup, onMount, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
-import { daemon, type PipelineConfig } from "../lib/daemon.js"
+import { daemon, type CatalogProviderItem, type PipelineConfig, type VerifyReport } from "../lib/daemon.js"
+import { lockBodyScroll } from "../lib/scrollLock.js"
 import { GlassSelect } from "./GlassSelect.js"
+import { ProviderLogo } from "./providers/ProviderLogo.js"
 
 export const FIRST_RUN_KEY = "seavoice_first_run_done"
 
-const CLOUD_PROVIDERS = [
-  { id: "openai", label: "OpenAI" },
-  { id: "anthropic", label: "Anthropic" },
-  { id: "google", label: "Google Gemini" },
-  { id: "deepseek", label: "DeepSeek" },
-  { id: "openrouter", label: "OpenRouter" },
-  { id: "groq", label: "Groq" },
+const FALLBACK_CLOUD_PROVIDERS = [
+  { id: "openai", label: "OpenAI", defaultModel: "gpt-4o-mini" },
+  { id: "anthropic", label: "Anthropic", defaultModel: "claude-sonnet-4-5" },
+  { id: "google", label: "Google Gemini", defaultModel: "gemini-2.5-flash" },
+  { id: "deepseek", label: "DeepSeek", defaultModel: "deepseek-chat" },
+  { id: "openrouter", label: "OpenRouter", defaultModel: "google/gemini-2.5-flash" },
+  { id: "groq", label: "Groq", defaultModel: "llama-3.3-70b-versatile" },
 ] as const
 
 type Path = "choose" | "local" | "cloud"
@@ -28,12 +30,70 @@ interface Props {
 
 export function FirstRunWizard(props: Props) {
   const [path, setPath] = createSignal<Path>("choose")
+  const [providers, setProviders] = createSignal<Array<{ id: string; label: string; defaultModel?: string }>>(
+    FALLBACK_CLOUD_PROVIDERS.map((p) => ({ ...p })),
+  )
   const [providerId, setProviderId] = createSignal<string>("openai")
   const [apiKey, setApiKey] = createSignal("")
+  const [defaultModel, setDefaultModel] = createSignal("gpt-4o-mini")
   const [busy, setBusy] = createSignal(false)
+  const [verifying, setVerifying] = createSignal(false)
+  const [verifyReport, setVerifyReport] = createSignal<VerifyReport | null>(null)
   const [error, setError] = createSignal<string | null>(null)
   const [soundState, setSoundState] = createSignal<"idle" | "played" | "failed">("idle")
   const [localState, setLocalState] = createSignal<"idle" | "checking" | "online" | "offline">("idle")
+
+  let selectSeq = 0
+  const cloudAccounts = new Map<string, string>()
+
+  const responseErrorText = (data: unknown): string => {
+    if (data && typeof data === "object") {
+      const raw = (data as { error?: unknown }).error
+      if (typeof raw === "string" && raw.trim()) return raw
+      if (raw && typeof raw === "object") {
+        const msg = (raw as { message?: unknown }).message
+        if (typeof msg === "string" && msg.trim()) return msg
+      }
+    }
+    return ""
+  }
+
+  onMount(async () => {
+    onCleanup(lockBodyScroll())
+    const cat = await daemon.catalogProviders({ modality: "chat", limit: 40 })
+    if (cat?.ok && cat.providers.length > 0) {
+      const top = [...cat.providers]
+        .filter((p: CatalogProviderItem) => !p.is_local && !p.is_subscription)
+        .sort((a, b) => (a.featured_rank ?? 99) - (b.featured_rank ?? 99))
+        .slice(0, 24)
+        .map((p) => ({ id: p.id, label: p.name }))
+      if (top.length > 0) {
+        setProviders(top)
+        // Never clobber a provider the user picked while the catalog request was in flight.
+        if (selectSeq > 0) return
+        const preferred = top.find((x) => x.id === providerId()) ?? top[0]
+        void selectProvider(preferred.id)
+      }
+    }
+  })
+
+  const selectProvider = async (pid: string) => {
+    const seq = ++selectSeq
+    setProviderId(pid)
+    setVerifyReport(null)
+    setError(null)
+    const fb = FALLBACK_CLOUD_PROVIDERS.find((p) => p.id === pid)?.defaultModel ?? ""
+    setDefaultModel(fb)
+    try {
+      const models = await daemon.catalogProviderModels(pid, { type: "chat", limit: 1 })
+      if (seq !== selectSeq) return
+      if (models?.ok && models.models?.[0]?.id) {
+        setDefaultModel(models.models[0].id)
+      }
+    } catch {
+      // Keep the fallback default model when lookup fails.
+    }
+  }
 
   const finish = (cfg: PipelineConfig | null) => {
     localStorage.setItem(FIRST_RUN_KEY, "1")
@@ -76,7 +136,33 @@ export function FirstRunWizard(props: Props) {
     setLocalState(lm?.online ? "online" : "offline")
   }
 
+  const verifyCloud = async () => {
+    const key = apiKey().trim()
+    if (!key) {
+      setError(props.t("wizard_key_required"))
+      return
+    }
+    setVerifying(true)
+    setError(null)
+    setVerifyReport(null)
+    try {
+      const res = await daemon.providerTest({
+        provider_id: providerId(),
+        model_id: defaultModel().trim() || undefined,
+        model_type: "chat",
+        api_key: key,
+      })
+      if (res.data) setVerifyReport(res.data)
+      if (!res.ok || !res.data?.ok) {
+        setError(res.data?.error?.message || props.t("wizard_cloud_failed"))
+      }
+    } finally {
+      setVerifying(false)
+    }
+  }
+
   const connectCloud = async () => {
+    if (busy()) return
     const key = apiKey().trim()
     if (!key) {
       setError(props.t("wizard_key_required"))
@@ -85,23 +171,52 @@ export function FirstRunWizard(props: Props) {
     setBusy(true)
     setError(null)
     try {
-      const res = await daemon.vaultConnect({ provider_id: providerId(), api_key: key })
-      if (!res?.ok || !res.data?.ok) {
-        setError(res?.data?.error || props.t("wizard_cloud_failed"))
+      const pid = providerId()
+      const model = defaultModel().trim()
+      let existingAccountId = cloudAccounts.get(pid)
+      if (!existingAccountId) {
+        // Reuse an existing saved account for this provider instead of creating duplicate "Default" rows.
+        const list = await daemon.vaultV2List(pid)
+        if (list?.ok) {
+          const existing = list.accounts.find((a) => a.active) ?? list.accounts[0]
+          if (existing?.id) {
+            existingAccountId = existing.id
+            cloudAccounts.set(pid, existing.id)
+          }
+        }
+      }
+      const res = await daemon.vaultV2Upsert({
+        ...(existingAccountId ? { id: existingAccountId } : {}),
+        provider_id: pid,
+        ...(existingAccountId ? {} : { label: "Default" }),
+        api_key: key,
+        default_models: model ? { translation: model } : undefined,
+        activate: true,
+      })
+      if (!res.ok || !res.data?.ok) {
+        setError(responseErrorText(res.data) || props.t("wizard_cloud_failed"))
         return
       }
-      let cfg = props.pipeSummary
-      if (cfg) {
-        const next: PipelineConfig = {
-          ...cfg,
-          translation_tier: "cloud-api",
-          translation_provider_id: providerId(),
-        }
-        const saved = await daemon.pipelineSet(next)
-        if (saved?.data?.config) cfg = saved.data.config
+      if (res.data.account?.id) cloudAccounts.set(pid, res.data.account.id)
+      const cfg = props.pipeSummary ?? (await daemon.pipelineGet())
+      if (!cfg) {
+        setError("Could not load pipeline settings — try again.")
+        return
       }
+      const next: PipelineConfig = {
+        ...cfg,
+        translation_tier: "cloud-api",
+        translation_provider_id: pid,
+        ...(model ? { translation_model: model } : {}),
+      }
+      const saved = await daemon.pipelineSet(next)
+      if (!saved.ok || !saved.data?.ok) {
+        setError(responseErrorText(saved.data) || "Could not save pipeline settings — try again.")
+        return
+      }
+      const savedCfg = saved.data.config ?? next
       props.onToast(props.t("wizard_cloud_connected"))
-      finish(cfg)
+      finish(savedCfg)
     } catch {
       setError(props.t("wizard_cloud_failed"))
     } finally {
@@ -190,20 +305,27 @@ export function FirstRunWizard(props: Props) {
           <Show when={path() === "cloud"}>
             <div class="sv-field">
               <label for="wizard-provider">{props.t("wizard_provider")}</label>
-              <GlassSelect
-                id="wizard-provider"
-                ariaLabel={props.t("wizard_provider")}
-                size="md"
-                value={providerId()}
-                options={CLOUD_PROVIDERS.map((p) => ({ value: p.id, label: p.label }))}
-                onChange={(val) => setProviderId(val)}
-              />
+              <div class="sv-row" style={{ gap: "8px" }}>
+                <ProviderLogo id={providerId()} size={20} />
+                <div style={{ flex: "1" }}>
+                  <GlassSelect
+                    id="wizard-provider"
+                    ariaLabel={props.t("wizard_provider")}
+                    size="md"
+                    searchable
+                    value={providerId()}
+                    options={providers().map((p) => ({ value: p.id, label: p.label }))}
+                    onChange={(val) => void selectProvider(val)}
+                  />
+                </div>
+              </div>
             </div>
             <div class="sv-field">
               <label for="wizard-api-key">{props.t("wizard_api_key")}</label>
               <input
                 id="wizard-api-key"
-                class="sv-input"
+                dir="ltr"
+                class="sv-input sv-mono"
                 type="password"
                 autocomplete="off"
                 placeholder={props.t("wizard_api_key_ph")}
@@ -211,6 +333,24 @@ export function FirstRunWizard(props: Props) {
                 onInput={(e) => setApiKey(e.currentTarget.value)}
               />
             </div>
+            <div class="sv-field">
+              <label for="wizard-model">{props.t("hub_default_model")}</label>
+              <input
+                id="wizard-model"
+                dir="ltr"
+                class="sv-input sv-mono"
+                value={defaultModel()}
+                onInput={(e) => setDefaultModel(e.currentTarget.value)}
+              />
+            </div>
+            <Show when={verifyReport()?.ok}>
+              <div class="sv-pmodal__report is-ok">
+                <strong>Verified · {verifyReport()!.latency_ms}ms</strong>
+                <Show when={verifyReport()!.sample_output}>
+                  <span class="sv-muted">{verifyReport()!.sample_output}</span>
+                </Show>
+              </div>
+            </Show>
             <p class="sv-muted" style={{ "font-size": "12px" }}>
               {props.t("wizard_key_privacy")}
             </p>
@@ -258,6 +398,14 @@ export function FirstRunWizard(props: Props) {
                 </button>
               </Show>
               <Show when={path() === "cloud"}>
+                <button
+                  type="button"
+                  class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
+                  disabled={verifying()}
+                  onClick={() => void verifyCloud()}
+                >
+                  {verifying() ? props.t("wizard_checking") : props.t("local_test")}
+                </button>
                 <button
                   type="button"
                   class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}

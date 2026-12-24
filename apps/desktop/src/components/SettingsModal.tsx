@@ -24,11 +24,17 @@ import {
   type MemorySnapshot,
   type OverlayPrefs,
   type PipelineConfig,
+  type UsageSummary,
+  type BudgetStatus,
   type WorkerStatus,
 } from "../lib/daemon.js"
+import { lockBodyScroll } from "../lib/scrollLock.js"
 import { LocalProvidersPanel } from "./LocalProvidersPanel.js"
 import { SpeechModelPickerModal } from "./SpeechModelPickerModal.js"
 import { GlassSelect } from "./GlassSelect.js"
+import { CloudModelPickerModal } from "./providers/CloudModelPickerModal.js"
+import { ProviderLogo } from "./providers/ProviderLogo.js"
+import { formatUsd } from "./providers/format.js"
 
 /** Only render daemon-generated QR SVG; reject anything with scripts,
  * event handlers, or external references (defense in depth with CSP). */
@@ -77,6 +83,13 @@ export function SettingsModal(props: Props) {
   const [benchReport, setBenchReport] = createSignal<BenchmarkReport | null>(null)
   const [memSnap, setMemSnap] = createSignal<MemorySnapshot | null>(null)
   const [speechPickerOpen, setSpeechPickerOpen] = createSignal(false)
+  const [cloudPickTarget, setCloudPickTarget] = createSignal<
+    "asr" | "translation" | "fallback" | "lookup" | "retranslate" | null
+  >(null)
+  const [connectedIds, setConnectedIds] = createSignal<Set<string>>(new Set())
+  const [usageSum, setUsageSum] = createSignal<UsageSummary | null>(null)
+  const [budgetInfo, setBudgetInfo] = createSignal<BudgetStatus | null>(null)
+  let pipeImportRef: HTMLInputElement | undefined
   const [devices, setDevices] = createSignal<AudioDevice[]>([])
   const [selectedDevice, setSelectedDevice] = createSignal(localStorage.getItem("seavoice_audio_device") || "default")
   const [vadMode, setVadMode] = createSignal<"auto" | "fixed">(
@@ -151,7 +164,7 @@ export function SettingsModal(props: Props) {
   }
 
   const loadAll = async () => {
-    const [ov, dev, pipe, auto, qr, wStat, logs, mem, wd] = await Promise.all([
+    const [ov, dev, pipe, auto, qr, wStat, logs, mem, wd, provs, usg] = await Promise.all([
       daemon.overlayPrefsGet(),
       daemon.devices(),
       daemon.pipelineGet(),
@@ -161,7 +174,16 @@ export function SettingsModal(props: Props) {
       daemon.diagnosticsLogs(),
       daemon.systemMemory(),
       daemon.systemWatchdog(),
+      daemon.catalogProviders({ connected: true, limit: 200 }),
+      daemon.usageSummary({ range: "today" }),
     ])
+    if (provs?.ok) {
+      setConnectedIds(new Set(provs.providers.map((p) => p.id)))
+    }
+    if (usg?.ok) {
+      setUsageSum(usg.summary)
+      setBudgetInfo(usg.budget)
+    }
     if (ov) setOverlayPrefs({ ...DEFAULT_OVERLAY_PREFS, ...ov })
     if (dev?.devices) setDevices(dev.devices)
     if (pipe) setPipeCfg(pipe)
@@ -191,10 +213,7 @@ export function SettingsModal(props: Props) {
     if (props.initialTab) setTab(props.initialTab)
     void loadAll()
     // Lock background page scroll cleanly while Settings modal is open
-    const prevHtmlOverflow = document.documentElement.style.overflow
-    const prevBodyOverflow = document.body.style.overflow
-    document.documentElement.style.overflow = "hidden"
-    document.body.style.overflow = "hidden"
+    onCleanup(lockBodyScroll())
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -207,11 +226,7 @@ export function SettingsModal(props: Props) {
       }
     }
     window.addEventListener("keydown", onKey)
-    onCleanup(() => {
-      document.documentElement.style.overflow = prevHtmlOverflow
-      document.body.style.overflow = prevBodyOverflow
-      window.removeEventListener("keydown", onKey)
-    })
+    onCleanup(() => window.removeEventListener("keydown", onKey))
   })
 
   const saveOverlay = async (patch: Partial<OverlayPrefs>) => {
@@ -227,12 +242,20 @@ export function SettingsModal(props: Props) {
   }
 
   const updatePipe = async (patch: Partial<PipelineConfig>) => {
-    const next = { ...pipeCfg(), ...patch }
+    const prev = pipeCfg()
+    const next = { ...prev, ...patch }
     setPipeCfg(next)
     const r = await daemon.pipelineSet(next)
-    props.onPipelineChanged?.(next)
-    if (r.ok) {
-      props.onToast(`Pipeline saved: ${next.translation_provider_id} (${next.translation_model})`)
+    if (r.ok && r.data?.ok) {
+      const saved = r.data.config ?? next
+      setPipeCfg(saved)
+      props.onPipelineChanged?.(saved)
+      props.onToast(`Pipeline saved: ${saved.translation_provider_id} (${saved.translation_model})`)
+    } else {
+      // Roll back the optimistic update unless a newer edit has already superseded it.
+      setPipeCfg((cur) => (cur === next ? prev : cur))
+      const detail = (r.data as { error?: string } | null)?.error
+      props.onToast(`Failed to save pipeline: ${detail || "daemon unavailable"}`)
     }
   }
 
@@ -554,7 +577,7 @@ export function SettingsModal(props: Props) {
 
               <div class="sv-settings-section">
                 <h3 class="sv-settings-section__title">{props.t("ov_style_title")}</h3>
-                <div class="g-seg" role="radiogroup">
+                <div class="g-seg" role="radiogroup" aria-label={props.t("ov_style_title")}>
                   {(
                     [
                       ["cinema", props.t("ov_style_cinema")],
@@ -579,7 +602,7 @@ export function SettingsModal(props: Props) {
 
               <div class="sv-settings-section">
                 <h3 class="sv-settings-section__title">{props.t("ov_lines_title")}</h3>
-                <div class="g-seg" role="radiogroup">
+                <div class="g-seg" role="radiogroup" aria-label={props.t("ov_lines_title")}>
                   {(
                     [
                       ["both", props.t("ov_lines_both")],
@@ -697,6 +720,7 @@ export function SettingsModal(props: Props) {
                   <button
                     type="button"
                     role="switch"
+                    aria-label={props.t("ov_outline_title")}
                     aria-checked={overlayPrefs().text_outline}
                     class={`${glassClass("gray", { button: true })} g-switch`}
                     onClick={() => void saveOverlay({ text_outline: !overlayPrefs().text_outline })}
@@ -713,6 +737,7 @@ export function SettingsModal(props: Props) {
                   <button
                     type="button"
                     role="switch"
+                    aria-label={props.t("ov_ct_title")}
                     aria-checked={overlayPrefs().click_through}
                     class={`${glassClass("gray", { button: true })} g-switch g-switch--blue`}
                     onClick={() => void saveOverlay({ click_through: !overlayPrefs().click_through })}
@@ -729,6 +754,7 @@ export function SettingsModal(props: Props) {
                   <button
                     type="button"
                     role="switch"
+                    aria-label={props.t("ov_swap_title")}
                     aria-checked={Boolean(overlayPrefs().swap_order)}
                     class={`${glassClass("gray", { button: true })} g-switch`}
                     onClick={() => void saveOverlay({ swap_order: !overlayPrefs().swap_order })}
@@ -746,7 +772,7 @@ export function SettingsModal(props: Props) {
                       id="ov-orig-color"
                       type="color"
                       class="sv-color-input"
-                      value={overlayPrefs().original_color || "#e2e8f0"}
+                      value={overlayPrefs().original_color || (props.mode === "day" ? "#3a3833" : "#e2e8f0")}
                       onInput={(e) => void saveOverlay({ original_color: e.currentTarget.value })}
                     />
                     <span class="sv-muted sv-mono" style={{ "white-space": "nowrap" }}>{overlayPrefs().original_color || props.t("ov_color_default")}</span>
@@ -759,7 +785,7 @@ export function SettingsModal(props: Props) {
                       id="ov-tr-color"
                       type="color"
                       class="sv-color-input"
-                      value={overlayPrefs().translation_color || "#fefce8"}
+                      value={overlayPrefs().translation_color || (props.mode === "day" ? "#0d5957" : "#fefce8")}
                       onInput={(e) => void saveOverlay({ translation_color: e.currentTarget.value })}
                     />
                     <span class="sv-muted sv-mono" style={{ "white-space": "nowrap" }}>{overlayPrefs().translation_color || props.t("ov_color_default")}</span>
@@ -890,38 +916,34 @@ export function SettingsModal(props: Props) {
                       <strong>{props.t("live_asr_backend")}</strong>
                       <span class="sv-muted">{props.t("pipe_asr_desc")}</span>
                     </div>
-                    <GlassSelect
-                      id="set-asr"
-                      ariaLabel={props.t("live_asr_backend")}
-                      size="sm"
-                      minMenuWidth={250}
-                      align="end"
-                      value={`${pipeCfg().asr_tier}:${pipeCfg().asr_provider_id}`}
-                      options={[
-                        { value: "local:transcribe-cpp", label: props.t("pipe_asr_local") },
-                        { value: "cloud-api:groq", label: props.t("pipe_asr_groq") },
-                        { value: "cloud-api:openai", label: props.t("pipe_asr_openai") },
-                        { value: "cloud-api:deepgram", label: props.t("pipe_asr_deepgram") },
-                        { value: "cloud-api:soniox", label: props.t("pipe_asr_soniox") },
-                      ]}
-                      onChange={(val) => {
-                        const [tier, prov] = val.split(":")
-                        void updatePipe({
-                          asr_tier: tier,
-                          asr_provider_id: prov,
-                          asr_model:
-                            prov === "deepgram"
-                              ? "nova-3"
-                              : prov === "soniox"
-                                ? "stt-rt-v6"
-                                : prov === "openai"
-                                  ? "gpt-4o-mini-transcribe"
-                                  : prov === "transcribe-cpp" || prov === "local-worker"
-                                    ? pipeCfg().asr_model || "qwen3_asr06_b"
-                                    : "whisper-large-v3-turbo",
-                        })
-                      }}
-                    />
+                    <div class="sv-row" style={{ gap: "6px" }}>
+                      <GlassSelect
+                        id="set-asr"
+                        ariaLabel={props.t("live_asr_backend")}
+                        size="sm"
+                        minMenuWidth={220}
+                        align="end"
+                        value={pipeCfg().asr_tier === "local" ? "local" : "cloud-api"}
+                        options={[
+                          { value: "local", label: props.t("pipe_asr_local") },
+                          { value: "cloud-api", label: `Cloud API (${pipeCfg().asr_provider_id})` },
+                        ]}
+                        onChange={(tier) => {
+                          if (tier === "local") {
+                            void updatePipe({ asr_tier: "local", asr_provider_id: "transcribe-cpp", asr_model: pipeCfg().asr_model || "qwen3_asr06_b" })
+                          } else {
+                            setCloudPickTarget("asr")
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={() => setCloudPickTarget("asr")}
+                      >
+                        {props.t("hub_browse_models")}
+                      </button>
+                    </div>
                   </div>
 
                   <div class="sv-list-row sv-list-row--interactive" onClick={() => setSpeechPickerOpen(true)}>
@@ -947,59 +969,276 @@ export function SettingsModal(props: Props) {
                       <strong>{props.t("live_translator")}</strong>
                       <span class="sv-muted">{props.t("pipe_mt_desc")}</span>
                     </div>
+                    <div class="sv-row" style={{ gap: "6px", "flex-wrap": "wrap" }}>
+                      <button
+                        type="button"
+                        class="sv-row-picker-trigger"
+                        onClick={() => setCloudPickTarget("translation")}
+                      >
+                        <ProviderLogo id={pipeCfg().translation_provider_id} size={15} />
+                        <span class="sv-mono" dir="ltr">
+                          {pipeCfg().translation_provider_id}/{pipeCfg().translation_model}
+                          {pipeCfg().translation_variant ? `#${pipeCfg().translation_variant}` : ""}
+                        </span>
+                        <span class="sv-chevron">›</span>
+                      </button>
+                      <button
+                        type="button"
+                        class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={() => {
+                          props.onOpenHub("local")
+                          props.onClose()
+                        }}
+                      >
+                        {props.t("tier_local")}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Group 1.5: Routing, Fallback Chain, Variant Policy, Budgets & Usage */}
+              <div class="sv-hex-section">
+                <span class="sv-hex-label">{props.t("pipe_sec_routing")}</span>
+                <div class="sv-group-card">
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>{props.t("pipe_variant_policy")}</strong>
+                      <span class="sv-muted">{props.t("pipe_variant_policy_desc")}</span>
+                    </div>
+                    <GlassSelect
+                      id="set-vpolicy"
+                      ariaLabel={props.t("pipe_variant_policy")}
+                      size="sm"
+                      minMenuWidth={180}
+                      align="end"
+                      value={pipeCfg().live_variant_policy || "fastest"}
+                      options={[
+                        { value: "fastest", label: "Fastest (min TTFT)" },
+                        { value: "balanced", label: "Balanced" },
+                        { value: "quality", label: "Quality (max reasoning)" },
+                        { value: "explicit", label: "Use Model #variant" },
+                      ]}
+                      onChange={(v) => void updatePipe({ live_variant_policy: v })}
+                    />
+                  </div>
+
+                  <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "8px" }}>
+                    <div class="sv-row sv-space">
+                      <div>
+                        <strong>{props.t("pipe_fallback_chain")}</strong>
+                        <p class="sv-muted">{props.t("pipe_fallback_chain_desc")}</p>
+                      </div>
+                      <button
+                        type="button"
+                        class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={() => setCloudPickTarget("fallback")}
+                      >
+                        + {props.t("hub_add")}
+                      </button>
+                    </div>
+                    <Show
+                      when={(pipeCfg().fallback_chain ?? []).length > 0}
+                      fallback={<span class="sv-muted" style={{ "font-size": "12px" }}>{pipeCfg().fallback_provider_id ? `Legacy fallback: ${pipeCfg().fallback_provider_id}/${pipeCfg().fallback_model || ""}` : props.t("pipe_fallback_empty")}</span>}
+                    >
+                      <For each={pipeCfg().fallback_chain ?? []}>
+                        {(hop, idx) => (
+                          <div class="sv-row sv-space" style={{ gap: "6px" }}>
+                            <span class="sv-row" style={{ gap: "6px" }}>
+                              <span class="sv-mini-tag">#{idx() + 1}</span>
+                              <ProviderLogo id={hop.provider_id} size={15} />
+                              <span class="sv-mono" dir="ltr" style={{ "font-size": "12px" }}>
+                                {hop.provider_id}/{hop.model}{hop.variant ? `#${hop.variant}` : ""}
+                              </span>
+                            </span>
+                            <div class="sv-row" style={{ gap: "4px" }}>
+                              <button
+                                type="button"
+                                class="sv-link-btn"
+                                disabled={idx() === 0}
+                                onClick={() => {
+                                  const arr = [...(pipeCfg().fallback_chain ?? [])]
+                                  const tmp = arr[idx() - 1]
+                                  arr[idx() - 1] = arr[idx()]
+                                  arr[idx()] = tmp
+                                  void updatePipe({ fallback_chain: arr })
+                                }}
+                              >
+                                ↑
+                              </button>
+                              <button
+                                type="button"
+                                class="sv-link-btn"
+                                disabled={idx() === (pipeCfg().fallback_chain ?? []).length - 1}
+                                onClick={() => {
+                                  const arr = [...(pipeCfg().fallback_chain ?? [])]
+                                  const tmp = arr[idx() + 1]
+                                  arr[idx() + 1] = arr[idx()]
+                                  arr[idx()] = tmp
+                                  void updatePipe({ fallback_chain: arr })
+                                }}
+                              >
+                                ↓
+                              </button>
+                              <button
+                                type="button"
+                                class="sv-link-btn"
+                                onClick={() => {
+                                  const arr = (pipeCfg().fallback_chain ?? []).filter((_, i) => i !== idx())
+                                  void updatePipe({ fallback_chain: arr })
+                                }}
+                              >
+                                ×
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </For>
+                    </Show>
+                  </div>
+
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>{props.t("pipe_lookup_override")}</strong>
+                      <span class="sv-muted">{pipeCfg().lookup_ref || props.t("pipe_uses_primary")}</span>
+                    </div>
                     <div class="sv-row" style={{ gap: "6px" }}>
-                      <GlassSelect
-                        id="set-mt"
-                        ariaLabel={props.t("live_translator")}
-                        size="sm"
-                        minMenuWidth={200}
-                        searchable
-                        searchPlaceholder={props.t("live_search_options")}
-                        emptyLabel={props.t("live_no_options")}
-                        value={pipeCfg().translation_provider_id}
-                        options={[
-                          { value: "lmstudio", label: "LM Studio (Local)" },
-                          { value: "ollama", label: "Ollama (Local)" },
-                          { value: "local-gguf", label: "llama-server" },
-                          { value: "openai-compatible", label: "Custom Local" },
-                          { value: "deepseek", label: "DeepSeek Flash" },
-                          { value: "openai", label: "OpenAI GPT-5 Mini" },
-                          { value: "google", label: "Gemini 2.5 Flash" },
-                          { value: "anthropic", label: "Claude Sonnet 4.5" },
-                          { value: "openrouter", label: "OpenRouter" },
-                        ]}
-                        onChange={(prov) => {
-                          const tier =
-                            prov === "lmstudio" || prov === "ollama" || prov === "local-gguf" ? "local" : "cloud-api"
-                          void updatePipe({
-                            translation_tier: tier,
-                            translation_provider_id: prov,
-                            translation_model:
-                              prov === "lmstudio"
-                                ? "qwen2.5-7b-instruct"
-                                : prov === "ollama"
-                                  ? "qwen2.5:7b"
-                                  : prov === "openai"
-                                    ? "gpt-5-mini"
-                                    : prov === "anthropic"
-                                      ? "claude-sonnet-4-5"
-                                      : prov === "google"
-                                        ? "gemini-2.5-flash"
-                                        : "deepseek-flash",
-                          })
+                      <button type="button" class="sv-link-btn" onClick={() => setCloudPickTarget("lookup")}>
+                        {props.t("hub_change")}
+                      </button>
+                      <Show when={pipeCfg().lookup_ref}>
+                        <button type="button" class="sv-link-btn" onClick={() => void updatePipe({ lookup_ref: null })}>
+                          ×
+                        </button>
+                      </Show>
+                    </div>
+                  </div>
+
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>{props.t("pipe_retranslate_override")}</strong>
+                      <span class="sv-muted">{pipeCfg().retranslate_ref || props.t("pipe_uses_primary")}</span>
+                    </div>
+                    <div class="sv-row" style={{ gap: "6px" }}>
+                      <button type="button" class="sv-link-btn" onClick={() => setCloudPickTarget("retranslate")}>
+                        {props.t("hub_change")}
+                      </button>
+                      <Show when={pipeCfg().retranslate_ref}>
+                        <button type="button" class="sv-link-btn" onClick={() => void updatePipe({ retranslate_ref: null })}>
+                          ×
+                        </button>
+                      </Show>
+                    </div>
+                  </div>
+
+                  <div class="sv-list-row" style={{ "flex-wrap": "wrap", gap: "8px" }}>
+                    <div class="sv-list-row__main">
+                      <strong>{props.t("pipe_budget_title")}</strong>
+                      <span class="sv-muted">{props.t("pipe_budget_desc")}</span>
+                    </div>
+                    <div class="sv-row" style={{ gap: "6px", "flex-wrap": "wrap" }}>
+                      <input
+                        type="number"
+                        min={0}
+                        step={0.1}
+                        class="sv-input sv-input--compact sv-mono"
+                        style={{ width: "88px" }}
+                        placeholder="Sess $"
+                        value={pipeCfg().budget_session_usd ?? ""}
+                        onChange={(e) => {
+                          const n = Number(e.currentTarget.value)
+                          void updatePipe({ budget_session_usd: e.currentTarget.value && n > 0 ? n : null })
                         }}
                       />
                       <input
-                        id="set-mt-model"
-                        dir="ltr"
-                        aria-label={props.t("pipe_mt_model_aria")}
+                        type="number"
+                        min={0}
+                        step={0.5}
                         class="sv-input sv-input--compact sv-mono"
-                        style={{ width: "160px" }}
-                        value={pipeCfg().translation_model}
-                        onChange={(e) => void updatePipe({ translation_model: e.currentTarget.value.trim() })}
+                        style={{ width: "88px" }}
+                        placeholder="Day $"
+                        value={pipeCfg().budget_daily_usd ?? ""}
+                        onChange={(e) => {
+                          const n = Number(e.currentTarget.value)
+                          void updatePipe({ budget_daily_usd: e.currentTarget.value && n > 0 ? n : null })
+                        }}
+                      />
+                      <GlassSelect
+                        id="set-budget-act"
+                        ariaLabel={props.t("pipe_budget_title")}
+                        size="sm"
+                        align="end"
+                        value={pipeCfg().budget_action || "warn"}
+                        options={[
+                          { value: "warn", label: "Warn only" },
+                          { value: "fallback-local", label: "Fallback Local" },
+                          { value: "pause-cloud", label: "Pause Cloud" },
+                        ]}
+                        onChange={(v) => void updatePipe({ budget_action: v })}
                       />
                     </div>
                   </div>
+
+                  <Show when={usageSum()}>
+                    {(u) => (
+                      <div class="sv-list-row" style={{ "flex-wrap": "wrap", gap: "8px" }}>
+                        <div class="sv-list-row__main">
+                          <div class="sv-row" style={{ gap: "6px" }}>
+                            <strong>{props.t("hub_today_cost")}: {formatUsd(u().cost_usd)}</strong>
+                            <Show when={budgetInfo()?.warning}><span class="sv-mini-tag is-amber">80%+</span></Show>
+                            <Show when={budgetInfo()?.exceeded}><span class="sv-mini-tag is-coral">CAPPED</span></Show>
+                          </div>
+                          <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11px" }}>
+                            {u().requests} req · {(u().input_tokens + u().output_tokens).toLocaleString()} tok · avg {Math.round(u().avg_latency_ms)}ms
+                          </span>
+                        </div>
+                        <div class="sv-row" style={{ gap: "6px" }}>
+                          <button
+                            type="button"
+                            class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                            onClick={async () => {
+                              const cfg = await daemon.providersExport()
+                              if (!cfg) return
+                              const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" })
+                              const url = URL.createObjectURL(blob)
+                              const a = document.createElement("a")
+                              a.href = url
+                              a.download = `seavoice-providers-${new Date().toISOString().slice(0, 10)}.json`
+                              a.click()
+                              URL.revokeObjectURL(url)
+                              props.onToast("Exported sanitized config (zero secrets)")
+                            }}
+                          >
+                            {props.t("hub_export_cfg")}
+                          </button>
+                          <button
+                            type="button"
+                            class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                            onClick={() => pipeImportRef?.click()}
+                          >
+                            {props.t("hub_import_cfg")}
+                          </button>
+                          <input
+                            ref={pipeImportRef}
+                            type="file"
+                            accept="application/json"
+                            style={{ display: "none" }}
+                            onChange={async (e) => {
+                              const f = e.currentTarget.files?.[0]
+                              if (!f) return
+                              try {
+                                const r = await daemon.providersImport(JSON.parse(await f.text()) as Record<string, unknown>)
+                                props.onToast(r.ok ? `Imported ${r.data?.imported_custom_providers ?? 0} custom providers` : `Import failed: ${r.data?.error ?? ""}`)
+                              } catch {
+                                props.onToast("Invalid JSON file")
+                              }
+                              e.currentTarget.value = ""
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </Show>
                 </div>
               </div>
 
@@ -1083,6 +1322,7 @@ export function SettingsModal(props: Props) {
                     <button
                       type="button"
                       role="switch"
+                      aria-label={props.t("pipe_stream_title")}
                       aria-checked={pipeCfg().streaming !== false}
                       class={`${glassClass("gray", { button: true })} g-switch`}
                       onClick={() => void updatePipe({ streaming: !(pipeCfg().streaming !== false) })}
@@ -1099,6 +1339,7 @@ export function SettingsModal(props: Props) {
                     <button
                       type="button"
                       role="switch"
+                      aria-label={props.t("pipe_la2_title")}
                       aria-checked={localAgreement()}
                       class={`${glassClass("gray", { button: true })} g-switch`}
                       onClick={() => {
@@ -1119,6 +1360,7 @@ export function SettingsModal(props: Props) {
                     <button
                       type="button"
                       role="switch"
+                      aria-label={props.t("pipe_vad_title")}
                       aria-checked={vadMode() === "auto"}
                       class={`${glassClass("gray", { button: true })} g-switch g-switch--blue`}
                       onClick={() => {
@@ -1139,6 +1381,7 @@ export function SettingsModal(props: Props) {
                     <button
                       type="button"
                       role="switch"
+                      aria-label={props.t("pipe_privacy_title")}
                       aria-checked={Boolean(pipeCfg().privacy_mode)}
                       class={`${glassClass("gray", { button: true })} g-switch g-switch--amber`}
                       onClick={() => void updatePipe({ privacy_mode: !pipeCfg().privacy_mode })}
@@ -1335,6 +1578,48 @@ export function SettingsModal(props: Props) {
                   onToast={props.onToast}
                 />
               </Show>
+
+              <CloudModelPickerModal
+                open={cloudPickTarget() !== null}
+                initialType={cloudPickTarget() === "asr" ? "transcription" : "chat"}
+                connectedProviderIds={connectedIds()}
+                selectedKey={
+                  cloudPickTarget() === "asr"
+                    ? `${pipeCfg().asr_provider_id}/${pipeCfg().asr_model}`
+                    : cloudPickTarget() === "translation"
+                      ? `${pipeCfg().translation_provider_id}/${pipeCfg().translation_model}`
+                      : undefined
+                }
+                t={props.t}
+                onClose={() => setCloudPickTarget(null)}
+                onSelect={(model, variant) => {
+                  const target = cloudPickTarget()
+                  if (target === "asr") {
+                    void updatePipe({ asr_tier: "cloud-api", asr_provider_id: model.provider_id, asr_model: model.id })
+                  } else if (target === "translation") {
+                    void updatePipe({
+                      translation_tier: "cloud-api",
+                      translation_provider_id: model.provider_id,
+                      translation_model: model.id,
+                      translation_variant: variant ?? null,
+                    })
+                  } else if (target === "fallback") {
+                    const chain = [...(pipeCfg().fallback_chain ?? [])]
+                    if (!chain.some((c) => c.provider_id === model.provider_id && c.model === model.id)) {
+                      chain.push({ provider_id: model.provider_id, model: model.id, variant: variant ?? null })
+                    }
+                    void updatePipe({ fallback_chain: chain })
+                  } else if (target === "lookup") {
+                    void updatePipe({ lookup_ref: `${model.provider_id}/${model.id}${variant ? `#${variant}` : ""}` })
+                  } else if (target === "retranslate") {
+                    void updatePipe({ retranslate_ref: `${model.provider_id}/${model.id}${variant ? `#${variant}` : ""}` })
+                  }
+                }}
+                onConnectProvider={() => {
+                  props.onOpenHub("cloud-api")
+                  props.onClose()
+                }}
+              />
             </Show>
 
             {/* TAB 5: SYSTEM & INTEGRATIONS (AUTOSTART, OBS/QR, ANKI, MCP) */}
@@ -1347,6 +1632,7 @@ export function SettingsModal(props: Props) {
                 <button
                   type="button"
                   role="switch"
+                  aria-label={props.t("live_autostart")}
                   aria-checked={autostart()}
                   class={`${glassClass("gray", { button: true })} g-switch`}
                   onClick={async () => {

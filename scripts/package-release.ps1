@@ -16,10 +16,84 @@ $BundleDir = Join-Path $DistRoot $BundleName
 $ZipPath = Join-Path $DistRoot "$BundleName.zip"
 $ChecksumsPath = Join-Path $DistRoot "SHA256SUMS.txt"
 
+function Assert-VersionMatch {
+  param(
+    [string]$Label,
+    [object]$Actual,
+    [string]$Expected
+  )
+  $actualText = if ($null -eq $Actual) { "" } else { [string]$Actual }
+  if ($actualText.Trim() -ne $Expected.Trim()) {
+    throw "Version mismatch: $Label is '$actualText' but expected '$Expected'."
+  }
+}
+
+function Read-JsonFile {
+  param([string]$Path)
+  if (-not (Test-Path $Path)) {
+    throw "Missing required version file: $Path"
+  }
+  try {
+    return Get-Content -Raw -Path $Path | ConvertFrom-Json
+  } catch {
+    throw "Failed to parse JSON file $Path : $($_.Exception.Message)"
+  }
+}
+
+# Ensure the release version is consistent across every manifest before touching artifacts.
+if ([string]::IsNullOrWhiteSpace($Version)) {
+  throw "Release -Version must not be empty."
+}
+$cargoTomlPath = Join-Path $Root "Cargo.toml"
+if (-not (Test-Path $cargoTomlPath)) {
+  throw "Missing required version file: $cargoTomlPath"
+}
+$cargoVersion = $null
+$inWorkspacePackage = $false
+foreach ($line in (Get-Content -Path $cargoTomlPath)) {
+  if ($line -match '^\s*\[([^\]]+)\]\s*$') {
+    $inWorkspacePackage = ($Matches[1].Trim() -eq "workspace.package")
+    continue
+  }
+  if ($inWorkspacePackage -and $line -match '^\s*version\s*=\s*"([^"]+)"') {
+    $cargoVersion = $Matches[1]
+    break
+  }
+}
+if ([string]::IsNullOrWhiteSpace($cargoVersion)) {
+  throw "Could not read [workspace.package] version from $cargoTomlPath"
+}
+Assert-VersionMatch "Cargo.toml [workspace.package].version" $cargoVersion $Version
+
+$packageJson = Read-JsonFile (Join-Path $Root "package.json")
+Assert-VersionMatch "package.json version" $packageJson.version $Version
+
+$tauriConf = Read-JsonFile (Join-Path $Root "apps\desktop\src-tauri\tauri.conf.json")
+Assert-VersionMatch "apps/desktop/src-tauri/tauri.conf.json version" $tauriConf.version $Version
+
 $DesktopExe = Join-Path $Root "target\release\seavoice-desktop.exe"
 $CliExe = Join-Path $Root "target\release\seavoice.exe"
 if (-not (Test-Path $DesktopExe) -or -not (Test-Path $CliExe)) {
   throw "Release binaries missing. Run: cargo build --release -p seavoice-cli -p seavoice-desktop"
+}
+
+if (-not (Test-Path $DistRoot)) {
+  New-Item -ItemType Directory -Force -Path $DistRoot | Out-Null
+}
+
+# Remove bundles/zips for other versions so dist-release and SHA256SUMS describe only this release.
+foreach ($item in @(Get-ChildItem -Path $DistRoot -Force -ErrorAction SilentlyContinue)) {
+  if ($item.Name -match '^SeaVoice-v(.+)-win64(\.zip)?$') {
+    $foundVersion = $Matches[1]
+    if ($foundVersion -ne $Version) {
+      if ($item.PSIsContainer) {
+        Remove-Item -Recurse -Force $item.FullName
+      } else {
+        Remove-Item -Force $item.FullName
+      }
+      Write-Host "Removed stale release artifact: $($item.Name)"
+    }
+  }
 }
 
 if (Test-Path $BundleDir) { Remove-Item -Recurse -Force $BundleDir }
@@ -32,11 +106,78 @@ $OutCli = Join-Path $BundleDir "seavoice-cli.exe"
 Copy-Item $DesktopExe $OutDesktop
 Copy-Item $CliExe $OutCli
 
+function Get-CrtDllSourceDirs {
+  $roots = New-Object System.Collections.Generic.List[string]
+  $programFiles86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+  if ($programFiles86) {
+    $vswhere = Join-Path $programFiles86 "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+      try {
+        $installs = & $vswhere -latest -products * -property installationPath 2>$null
+        foreach ($install in @($installs)) {
+          if (-not [string]::IsNullOrWhiteSpace($install)) {
+            $redistRoot = Join-Path $install "VC\Redist\MSVC"
+            if (Test-Path $redistRoot) { $roots.Add($redistRoot) }
+          }
+        }
+      } catch { }
+    }
+  }
+
+  $vsBases = @()
+  if ($env:ProgramFiles) { $vsBases += (Join-Path $env:ProgramFiles "Microsoft Visual Studio") }
+  if ($programFiles86) { $vsBases += (Join-Path $programFiles86 "Microsoft Visual Studio") }
+  foreach ($vsBase in $vsBases) {
+    if (-not (Test-Path $vsBase)) { continue }
+    foreach ($yearDir in @(Get-ChildItem -Path $vsBase -Directory -ErrorAction SilentlyContinue)) {
+      foreach ($instanceDir in @(Get-ChildItem -Path $yearDir.FullName -Directory -ErrorAction SilentlyContinue)) {
+        $candidate = Join-Path $instanceDir.FullName "VC\Redist\MSVC"
+        if (Test-Path $candidate) { $roots.Add($candidate) }
+      }
+    }
+  }
+
+  $dirs = New-Object System.Collections.Generic.List[string]
+  foreach ($root in @($roots | Select-Object -Unique)) {
+    foreach ($dir in @(Get-ChildItem -Path $root -Recurse -Directory -Filter "Microsoft.VC*.CRT" -ErrorAction SilentlyContinue)) {
+      if ($dir.FullName -match '\\x64\\') {
+        $dirs.Add($dir.FullName)
+      }
+    }
+  }
+  return @($dirs | Select-Object -Unique)
+}
+
+# Bundle the VC++ x64 runtime DLLs next to the executables so the portable zip runs on clean Windows machines.
+$crtSourceDirs = @(Get-CrtDllSourceDirs | Sort-Object -Descending)
+$crtDllNames = @("MSVCP140.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll")
+foreach ($dll in $crtDllNames) {
+  $sourceDll = $null
+  foreach ($dir in $crtSourceDirs) {
+    $candidate = Join-Path $dir $dll
+    if (Test-Path $candidate) {
+      $sourceDll = $candidate
+      break
+    }
+  }
+  if (-not $sourceDll -and $env:SystemRoot) {
+    $sysCandidate = Join-Path (Join-Path $env:SystemRoot "System32") $dll
+    if (Test-Path $sysCandidate) { $sourceDll = $sysCandidate }
+  }
+  if ($sourceDll) {
+    Copy-Item -Path $sourceDll -Destination (Join-Path $BundleDir $dll) -Force
+    Write-Host "Bundled VC++ runtime $dll"
+  } else {
+    Write-Warning "VC++ runtime DLL not found: $dll (bundle will rely on the system-installed runtime)"
+  }
+}
+
 if (-not [string]::IsNullOrWhiteSpace($SignThumbprint)) {
   $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
   if (-not $signtool) {
-    $sdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
-    if (Test-Path $sdkRoot) {
+    $programFiles86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+    $sdkRoot = if ($programFiles86) { Join-Path $programFiles86 "Windows Kits\10\bin" } else { $null }
+    if ($sdkRoot -and (Test-Path $sdkRoot)) {
       $signtool = Get-ChildItem -Path $sdkRoot -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -match '\\x64\\' } |
         Sort-Object FullName -Descending |
@@ -69,7 +210,7 @@ start "" "%~dp0SeaVoice.exe"
 1. Double-click **SeaVoice.exe** (or **Launch-SeaVoice.bat**).
    - Starts the native Sea Glass desktop UI, System Tray icon, Floating Click-Through Glass Overlay, and embedded Rust Engine Daemon automatically (`http://127.0.0.1:8787`).
 2. **Live Translation**: Open **Live**, pick source/target languages, and click **Start Listening**.
-3. **Cloud Providers (35+)**: Open **Compute & Models -> Cloud APIs** -> store API keys encrypted at rest via Windows DPAPI Vault.
+3. **Cloud Providers (341 providers / 11,957 models)**: Open **Compute & Models -> Cloud APIs** to browse the embedded models.dev v2 catalog, connect with API keys or OAuth 2.0 presets, manage multiple accounts in the Windows DPAPI Vault v2, and configure usage budgets / Privacy Mode.
 4. **Local Models**: Open **Compute & Models** to download a pinned GGUF speech model or connect LM Studio / llama-server.
 5. **OBS Studio Subtitles**: Add `http://127.0.0.1:8787/` as a Browser Source in OBS, or scan the QR code from your phone on LAN.
 6. **AI Agent MCP Integration**: Configure `seavoice-cli.exe mcp` in Claude Desktop, Cursor, or Antigravity for read-only BM25 transcript search.
@@ -77,8 +218,11 @@ start "" "%~dp0SeaVoice.exe"
 
 Compress-Archive -Path $BundleDir -DestinationPath $ZipPath -CompressionLevel Optimal
 
+$shippedFiles = @()
+$shippedFiles += @(Get-ChildItem -Path $BundleDir -Recurse -File | Sort-Object FullName | ForEach-Object { $_.FullName })
+$shippedFiles += $ZipPath
 $sumLines = @()
-foreach ($f in @($OutDesktop, $OutCli, $ZipPath)) {
+foreach ($f in $shippedFiles) {
   $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
   $rel = Split-Path -Leaf $f
   $sumLines += "$h  $rel"

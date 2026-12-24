@@ -1,7 +1,7 @@
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
-import { DAEMON_BASE, daemon, type DownloadProgress, type FoundModel, type VerifiedAsrModel } from "../lib/daemon.js"
+import { daemon, daemonEventSourceUrl, type DownloadProgress, type FoundModel, type VerifiedAsrModel } from "../lib/daemon.js"
 import { GlassSelect } from "./GlassSelect.js"
 
 interface Props {
@@ -84,40 +84,45 @@ export function SpeechModelPickerModal(props: Props) {
     window.addEventListener("keydown", onKey, true)
 
     let es: EventSource | null = null
-    try {
-      es = new EventSource(`${DAEMON_BASE}/api/models/progress`)
-      es.onmessage = (ev) => {
-        let prog: DownloadProgress
-        try {
-          prog = JSON.parse(ev.data) as DownloadProgress
-        } catch {
-          return
+    let disposed = false
+    void daemonEventSourceUrl("/api/models/progress")
+      .then((url) => {
+        if (!url || disposed) return
+        es = new EventSource(url)
+        es.onmessage = (ev) => {
+          let prog: DownloadProgress
+          try {
+            prog = JSON.parse(ev.data) as DownloadProgress
+          } catch {
+            return
+          }
+          // Ignore system prerequisite events so they never pollute ASR picker errors.
+          if (
+            prog.model_id === "vulkan-sdk" ||
+            prog.model_id === "silero-vad" ||
+            prog.model_id === "llama-server"
+          ) {
+            return
+          }
+          setDlProgress((prev) => ({ ...prev, [prog.model_id]: prog }))
+          if (prog.stage === "installed") {
+            props.onToast(prog.message || `${prog.model_id} downloaded & verified!`)
+            void refresh()
+            props.onChanged()
+          } else if (prog.stage === "cancelled") {
+            void refresh()
+          } else if (prog.stage === "error") {
+            setErrorMsg(prog.message || `Download failed for ${prog.model_id}`)
+            void refresh()
+          }
         }
-        // Ignore system prerequisite events so they never pollute ASR picker errors.
-        if (
-          prog.model_id === "vulkan-sdk" ||
-          prog.model_id === "silero-vad" ||
-          prog.model_id === "llama-server"
-        ) {
-          return
-        }
-        setDlProgress((prev) => ({ ...prev, [prog.model_id]: prog }))
-        if (prog.stage === "installed") {
-          props.onToast(prog.message || `${prog.model_id} downloaded & verified!`)
-          void refresh()
-          props.onChanged()
-        } else if (prog.stage === "cancelled") {
-          void refresh()
-        } else if (prog.stage === "error") {
-          setErrorMsg(prog.message || `Download failed for ${prog.model_id}`)
-          void refresh()
-        }
-      }
-    } catch {
-      /* daemon optional */
-    }
+      })
+      .catch(() => {
+        /* daemon optional */
+      })
 
     onCleanup(() => {
+      disposed = true
       window.removeEventListener("keydown", onKey, true)
       es?.close()
     })

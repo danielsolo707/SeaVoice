@@ -23,6 +23,7 @@ import { SettingsModal, type SettingsTab } from "./components/SettingsModal.js"
 import { StartupSplash, type BootStep } from "./components/StartupSplash.js"
 import { FirstRunWizard, FIRST_RUN_KEY } from "./components/FirstRunWizard.js"
 import { ExitConfirmModal } from "./components/ExitConfirmModal.js"
+import { QuickSwitcherModal } from "./components/providers/QuickSwitcherModal.js"
 import { LiveWorkspace } from "./workspaces/LiveWorkspace.js"
 import { ComputeHubWorkspace } from "./workspaces/ComputeHubWorkspace.js"
 
@@ -66,6 +67,7 @@ export function App() {
   const [exitOpen, setExitOpen] = createSignal(false)
   const [exitBusy, setExitBusy] = createSignal(false)
   const [exitSummary, setExitSummary] = createSignal<ShutdownSummary | null>(null)
+  const [quickSwitchOpen, setQuickSwitchOpen] = createSignal(false)
   let toastTimer: ReturnType<typeof setTimeout> | undefined
 
   if (qRoom) applyTheme(initTheme)
@@ -77,6 +79,11 @@ export function App() {
     setToast(msg)
     if (toastTimer) clearTimeout(toastTimer)
     toastTimer = setTimeout(() => setToast(null), 3600)
+  }
+
+  const applyPipelineConfig = (cfg: PipelineConfig) => {
+    setPipeSummary(cfg)
+    setActiveTier(cfg.translation_tier === "cloud-api" ? "cloud-api" : "local")
   }
 
   const openSettings = (initial: SettingsTab = "appearance") => {
@@ -126,8 +133,7 @@ export function App() {
       daemon.workerStatus(),
     ])
     if (cfg) {
-      setPipeSummary(cfg)
-      setActiveTier(cfg.translation_tier === "cloud-api" ? "cloud-api" : "local")
+      applyPipelineConfig(cfg)
     }
 
     const useLocal = (cfg?.asr_tier ?? "local") === "local" || (cfg?.translation_tier ?? "local") === "local"
@@ -173,7 +179,7 @@ export function App() {
     try {
       const boot = await daemon.localBootstrap({ start_gpu_worker: true, start_lmstudio: true })
       if (boot.ok && boot.data) {
-        if (boot.data.config) setPipeSummary(boot.data.config)
+        if (boot.data.config) applyPipelineConfig(boot.data.config)
         const wh = boot.data.worker_health
         const loadedAsr = wh?.loaded_models?.join(", ") || boot.data.config?.asr_model || "ready"
         setStep("asr", {
@@ -216,8 +222,7 @@ export function App() {
       daemon.workerStatus(),
     ])
     if (cfg) {
-      setPipeSummary(cfg)
-      setActiveTier(cfg.translation_tier === "cloud-api" ? "cloud-api" : "local")
+      applyPipelineConfig(cfg)
     }
     const pid = cfg?.translation_provider_id ?? "lmstudio"
     const activeProv = provRes?.providers?.find((p) => p.id === pid)
@@ -256,6 +261,18 @@ export function App() {
     window.addEventListener("seavoice-close-requested", closeListener)
     void markExitHandlerReady()
     onCleanup(() => window.removeEventListener("seavoice-close-requested", closeListener))
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (!((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")) return
+      if (settingsOpen() || wizardVisible() || exitOpen()) return
+      // Don't open the quick switcher over an aria-modal dialog (hub provider modals,
+      // live workspace dialogs, etc.). When the quick switcher itself is open, allow
+      // Ctrl+K to toggle it closed.
+      if (!quickSwitchOpen() && document.querySelector('[aria-modal="true"]')) return
+      e.preventDefault()
+      setQuickSwitchOpen((v) => !v)
+    }
+    window.addEventListener("keydown", onGlobalKey)
+    onCleanup(() => window.removeEventListener("keydown", onGlobalKey))
     void runStartupSequence().then(() => maybeShowFirstRunWizard())
     const statusPoll = setInterval(() => void syncLocalStatus(), 10000)
     onCleanup(() => clearInterval(statusPoll))
@@ -272,7 +289,9 @@ export function App() {
 
   const engineChipLabel = () => {
     const cfg = pipeSummary()
-    if (localStarting() && !localOnline()) return `${t("tier_local")} · ${t("status_starting")}`
+    if (localStarting() && !localOnline() && cfg?.translation_tier !== "cloud-api") {
+      return `${t("tier_local")} · ${t("status_starting")}`
+    }
     if (cfg?.translation_provider_id === "lmstudio") {
       if (!localOnline()) return `LM Studio · ${t("status_offline")}`
       return `LM Studio${cfg.translation_model ? ` · ${cfg.translation_model}` : ""}`
@@ -280,6 +299,9 @@ export function App() {
     if (cfg?.translation_provider_id === "ollama") {
       if (!localOnline()) return `Ollama · ${t("status_offline")}`
       return `Ollama${cfg.translation_model ? ` · ${cfg.translation_model}` : ""}`
+    }
+    if (cfg?.translation_provider_id && cfg?.translation_model) {
+      return `${cfg.translation_provider_id} · ${cfg.translation_model}`
     }
     return activeTier() === "local" ? t("tier_local") : t("tier_cloud_api")
   }
@@ -370,12 +392,13 @@ export function App() {
             t={t}
             activeTier={activeTier()}
             pipeSummary={pipeSummary()}
-            onPipelineChanged={setPipeSummary}
+            onPipelineChanged={applyPipelineConfig}
             onOpenSettings={openSettings}
             onOpenHub={(tier) => {
               setActiveTier(tier === "cloud-api" ? "cloud-api" : "local")
               setWorkspace("hub")
             }}
+            onOpenQuickSwitcher={() => setQuickSwitchOpen(true)}
             onToast={showToast}
           />
         </Show>
@@ -384,7 +407,8 @@ export function App() {
             t={t}
             activeTier={activeTier()}
             setActiveTier={setActiveTier}
-            onPipelineChanged={setPipeSummary}
+            pipeSummary={pipeSummary()}
+            onPipelineChanged={applyPipelineConfig}
             onLocalStatusChanged={(st) => {
               setLocalOnline(st.online)
               setLocalStarting(st.starting)
@@ -414,7 +438,7 @@ export function App() {
             setActiveTier(tier === "cloud-api" ? "cloud-api" : "local")
             setWorkspace("hub")
           }}
-          onPipelineChanged={setPipeSummary}
+          onPipelineChanged={applyPipelineConfig}
           onLocalStatusChanged={(st) => {
             setLocalOnline(st.online)
             setLocalStarting(st.starting)
@@ -428,10 +452,7 @@ export function App() {
           t={t}
           pipeSummary={pipeSummary()}
           onDone={(cfg) => {
-            if (cfg) {
-              setPipeSummary(cfg)
-              setActiveTier(cfg.translation_tier === "cloud-api" ? "cloud-api" : "local")
-            }
+            if (cfg) applyPipelineConfig(cfg)
             setWizardVisible(false)
           }}
           onSkip={() => setWizardVisible(false)}
@@ -465,6 +486,22 @@ export function App() {
             setExitBusy(true)
             void quitAppCompletely()
           }}
+        />
+      </Show>
+
+      <Show when={quickSwitchOpen()}>
+        <QuickSwitcherModal
+          open={quickSwitchOpen()}
+          pipeSummary={pipeSummary()}
+          t={t}
+          onClose={() => setQuickSwitchOpen(false)}
+          onPipelineChanged={applyPipelineConfig}
+          onOpenHub={(tier) => {
+            setActiveTier(tier)
+            setWorkspace("hub")
+          }}
+          onOpenSettings={openSettings}
+          onToast={showToast}
         />
       </Show>
 

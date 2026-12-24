@@ -70,7 +70,10 @@ pub(crate) fn discover_lms_cli() -> Option<PathBuf> {
 
 fn discover_lms_cli_uncached() -> Option<PathBuf> {
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        let p = PathBuf::from(home).join(".lmstudio").join("bin").join("lms.exe");
+        let p = PathBuf::from(home)
+            .join(".lmstudio")
+            .join("bin")
+            .join("lms.exe");
         if p.is_file() {
             return Some(p);
         }
@@ -262,7 +265,10 @@ pub(crate) async fn lmstudio_rest_unload(
         return Ok(false);
     }
     let body = resp.text().await.unwrap_or_default();
-    Err(format!("LM Studio REST unload HTTP {status}: {}", body.trim()))
+    Err(format!(
+        "LM Studio REST unload HTTP {status}: {}",
+        body.trim()
+    ))
 }
 
 /// Fast LM Studio REST API load (`POST /api/v1/models/load`).
@@ -296,7 +302,10 @@ pub(crate) async fn lmstudio_rest_load(
         return Ok(false);
     }
     let body = resp.text().await.unwrap_or_default();
-    Err(format!("LM Studio REST load HTTP {status}: {}", body.trim()))
+    Err(format!(
+        "LM Studio REST load HTTP {status}: {}",
+        body.trim()
+    ))
 }
 
 /// Query currently loaded LM Studio model instance IDs via `/api/v0/models`.
@@ -344,7 +353,9 @@ pub(crate) async fn ensure_lmstudio_ready_and_loaded(
     // 2. If offline, auto-start LM Studio headless server via `lms server start` (bounded timeout)
     if !online {
         let Some(lms) = discover_lms_cli() else {
-            return Err("LM Studio CLI (`lms.exe`) not found and server is offline on port 1234".into());
+            return Err(
+                "LM Studio CLI (`lms.exe`) not found and server is offline on port 1234".into(),
+            );
         };
         let lms_clone = lms.clone();
         let started_ok = tokio::task::spawn_blocking(move || {
@@ -366,7 +377,8 @@ pub(crate) async fn ensure_lmstudio_ready_and_loaded(
             {
                 online = true;
                 if started_ok {
-                    st.lmstudio_server_started_by_us.store(true, Ordering::SeqCst);
+                    st.lmstudio_server_started_by_us
+                        .store(true, Ordering::SeqCst);
                 }
                 break;
             }
@@ -374,7 +386,9 @@ pub(crate) async fn ensure_lmstudio_ready_and_loaded(
     }
 
     if !online {
-        return Err("LM Studio server did not respond on 127.0.0.1:1234 after `lms server start`".into());
+        return Err(
+            "LM Studio server did not respond on 127.0.0.1:1234 after `lms server start`".into(),
+        );
     }
     st.watchdog.heartbeat("lmstudio", "healthy");
 
@@ -456,7 +470,10 @@ pub(crate) async fn ensure_lmstudio_ready_and_loaded(
                 "lmstudio",
                 msg.clone(),
                 None,
-                Some("Open LM Studio and load the model manually, or install LM Studio CLI (`lms`).".into()),
+                Some(
+                    "Open LM Studio and load the model manually, or install LM Studio CLI (`lms`)."
+                        .into(),
+                ),
             );
             return Err(msg);
         };
@@ -507,7 +524,10 @@ pub(crate) fn origin_from_base_url(base_url: &str) -> String {
         .to_string()
 }
 
-pub(crate) async fn get_cached_lms_disk_models(st: &DaemonState, force: bool) -> Vec<DiscoveredLocalModel> {
+pub(crate) async fn get_cached_lms_disk_models(
+    st: &DaemonState,
+    force: bool,
+) -> Vec<DiscoveredLocalModel> {
     if !force {
         if let Some((at, cached)) = st.lms_disk_cache.lock().clone() {
             if at.elapsed() < Duration::from_secs(60) {
@@ -525,7 +545,13 @@ pub(crate) async fn get_cached_lms_disk_models(st: &DaemonState, force: bool) ->
     {
         Ok(Ok(raw)) => parse_lms_ls_json(&raw),
         Ok(Err(e)) => {
-            st.log_event("warn", "lmstudio", "lms ls --json returned an error", Some(e), None);
+            st.log_event(
+                "warn",
+                "lmstudio",
+                "lms ls --json returned an error",
+                Some(e),
+                None,
+            );
             Vec::new()
         }
         Err(_) => Vec::new(),
@@ -605,8 +631,10 @@ pub(crate) async fn probe_local_provider(
                 }
                 if let Ok(val) = resp.json::<Value>().await {
                     if let Some(arr) = val["data"].as_array() {
-                        let mut meta_map: HashMap<String, (bool, Option<String>, Option<u64>, String)> =
-                            HashMap::new();
+                        let mut meta_map: HashMap<
+                            String,
+                            (bool, Option<String>, Option<u64>, String),
+                        > = HashMap::new();
                         for item in arr {
                             let Some(mid) = item["id"].as_str() else {
                                 continue;
@@ -904,9 +932,15 @@ pub(crate) async fn api_local_provider_unload(
             Ok(true) => Ok("rest".into()),
             _ => {
                 let Some(lms) = discover_lms_cli() else {
-                    let err = "LM Studio CLI (`lms.exe`) not found — unload the model inside LM Studio.".to_string();
+                    let err =
+                        "LM Studio CLI (`lms.exe`) not found — unload the model inside LM Studio."
+                            .to_string();
                     st.log_event("error", "lmstudio", err.clone(), None, None);
-                    return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response();
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "ok": false, "error": err })),
+                    )
+                        .into_response();
                 };
                 let t_cli = target.clone();
                 tokio::task::spawn_blocking(move || {
@@ -937,14 +971,30 @@ pub(crate) async fn api_local_provider_unload(
                     .into_response()
             }
             Err(e) => {
-                st.log_event("error", "lmstudio", "LM Studio unload failed", Some(e.clone()), None);
-                (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": e }))).into_response()
+                st.log_event(
+                    "error",
+                    "lmstudio",
+                    "LM Studio unload failed",
+                    Some(e.clone()),
+                    None,
+                );
+                (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+                    .into_response()
             }
         };
     }
     if req.provider_id == "local-gguf" {
         let stopped = st.llm_mgr.lock().stop();
-        st.log_event("info", "llama-server", "Stopped local llama-server to free VRAM", None, None);
+        st.log_event(
+            "info",
+            "llama-server",
+            "Stopped local llama-server to free VRAM",
+            None,
+            None,
+        );
         return Json(json!({ "ok": true, "stopped": stopped })).into_response();
     }
     Json(json!({ "ok": true })).into_response()
@@ -965,11 +1015,16 @@ pub(crate) async fn api_asr_load(
     }
     let model_id = req.model_id.trim().to_string();
     if model_id.is_empty() {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "model_id required" })))
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "model_id required" })),
+        )
             .into_response();
     }
     // Fast single-model integrity gate — avoids scanning all 21 catalog models on every load!
-    if let Some(entry) = engine_transcribe::check_single_catalog_model_status(&st.data_dir, &model_id) {
+    if let Some(entry) =
+        engine_transcribe::check_single_catalog_model_status(&st.data_dir, &model_id)
+    {
         if entry.status == "incomplete" {
             let err = format!(
                 "Model '{}' has an incomplete download ({}). Resume or clean it first.",
@@ -1030,7 +1085,10 @@ pub(crate) async fn api_asr_load(
                     status.device_name,
                     status.load_ms.unwrap_or(0)
                 ),
-                Some(format!("Backend: {} · VAD: {}", status.backend, status.vad_loaded)),
+                Some(format!(
+                    "Backend: {} · VAD: {}",
+                    status.backend, status.vad_loaded
+                )),
                 None,
             );
             Json(json!({
@@ -1052,9 +1110,16 @@ pub(crate) async fn api_asr_load(
                 "asr",
                 format!("Failed to load '{model_id}'"),
                 Some(err.clone()),
-                Some("Ensure the GGUF model is verified on disk or imported via Add model file...".into()),
+                Some(
+                    "Ensure the GGUF model is verified on disk or imported via Add model file..."
+                        .into(),
+                ),
             );
-            (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": err }))).into_response()
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response()
         }
     }
 }
@@ -1284,7 +1349,10 @@ pub(crate) async fn api_local_bootstrap(
                         st.log_event(
                             "info",
                             "asr",
-                            format!("Auto-selected verified GGUF model '{}' (replacing '{old}')", good.name),
+                            format!(
+                                "Auto-selected verified GGUF model '{}' (replacing '{old}')",
+                                good.name
+                            ),
                             None,
                             None,
                         );
@@ -1328,7 +1396,11 @@ pub(crate) async fn api_local_bootstrap(
                 st.log_event(
                     "info",
                     "asr",
-                    format!("Native Rust engine ready: '{}' ({}ms)", chosen_asr, status.load_ms.unwrap_or(0)),
+                    format!(
+                        "Native Rust engine ready: '{}' ({}ms)",
+                        chosen_asr,
+                        status.load_ms.unwrap_or(0)
+                    ),
                     None,
                     None,
                 );
@@ -1341,7 +1413,10 @@ pub(crate) async fn api_local_bootstrap(
                     "asr",
                     format!("Could not auto-load '{chosen_asr}'"),
                     Some(e.clone()),
-                    Some("Open Speech Model Picker to download or select a verified GGUF model.".into()),
+                    Some(
+                        "Open Speech Model Picker to download or select a verified GGUF model."
+                            .into(),
+                    ),
                 );
                 (None, Some(format!("Speech engine: {e}")))
             }
@@ -1466,11 +1541,8 @@ pub(crate) async fn api_models_install_runtime(
                 });
                 let rel_url = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest";
                 let asset_url = match st_c.http.get(rel_url).send().await {
-                    Ok(r) if r.status().is_success() => r
-                        .json::<Value>()
-                        .await
-                        .ok()
-                        .and_then(|v| {
+                    Ok(r) if r.status().is_success() => {
+                        r.json::<Value>().await.ok().and_then(|v| {
                             v["assets"].as_array().and_then(|arr| {
                                 arr.iter().find_map(|a| {
                                     let name = a["name"].as_str()?;
@@ -1491,7 +1563,8 @@ pub(crate) async fn api_models_install_runtime(
                                     }
                                 })
                             })
-                        }),
+                        })
+                    }
                     _ => None,
                 };
                 let Some((url, expected_sha256)) = asset_url else {

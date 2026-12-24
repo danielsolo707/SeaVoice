@@ -33,6 +33,15 @@ async function authHeaders(): Promise<Record<string, string>> {
   return daemonToken ? { "X-SeaVoice-Token": daemonToken } : {}
 }
 
+/** EventSource cannot send the daemon-token header; authenticated stream routes accept it in the query. */
+export async function daemonEventSourceUrl(path: string): Promise<string | null> {
+  const token = (await authHeaders())["X-SeaVoice-Token"]
+  if (!token) return null
+  const url = new URL(path, DAEMON_BASE)
+  url.searchParams.set("token", token)
+  return url.toString()
+}
+
 export interface SystemPrereqs {
   ok: boolean
   gpu_name: string
@@ -147,6 +156,12 @@ export interface GlossaryPair {
   target: string
 }
 
+export interface FallbackRoute {
+  provider_id: string
+  model: string
+  variant?: string | null
+}
+
 export interface PipelineConfig {
   asr_tier: string
   asr_provider_id: string
@@ -168,6 +183,219 @@ export interface PipelineConfig {
   streaming?: boolean
   privacy_mode?: boolean
   energy_threshold?: number
+  fallback_chain?: FallbackRoute[]
+  live_variant_policy?: "fastest" | "balanced" | "quality" | "explicit" | string
+  translation_variant?: string | null
+  lookup_ref?: string | null
+  retranslate_ref?: string | null
+  budget_session_usd?: number | null
+  budget_daily_usd?: number | null
+  budget_action?: "warn" | "fallback-local" | "pause-cloud" | string
+  request_timeout_ms?: number | null
+  proxy_url?: string | null
+}
+
+export interface CatalogMeta {
+  schema_version: number
+  source_url: string
+  updated_at_epoch: number
+  sha256: string
+  etag?: string | null
+  provider_count: number
+  model_count: number
+  type_counts: Record<string, number>
+  from_cache: boolean
+  last_refresh_error?: string | null
+}
+
+export interface ProviderFormField {
+  key: string
+  label: string
+  placeholder: string
+  description: string
+  required: boolean
+  default_value?: string | null
+  options: string[]
+}
+
+export interface AccountSummary {
+  id: string
+  provider_id: string
+  label: string
+  auth_kind: "api-key" | "oauth" | "aws-sigv4" | "google-adc" | "external"
+  active: boolean
+  has_key: boolean
+  key_hint: string
+  base_url?: string | null
+  auth_header_mode?: string | null
+  setup_var_keys: string[]
+  extra_header_keys: string[]
+  default_models: { translation?: string | null; asr?: string | null; speech?: string | null }
+  status: "untested" | "ok" | "error" | "invalidated" | string
+  last_tested_at?: number | null
+  last_latency_ms?: number | null
+  last_error?: string | null
+  last_error_kind?: string | null
+  cooldown_until?: number | null
+  oauth_rejected: boolean
+  created_at: number
+  updated_at: number
+}
+
+export interface OAuthPreset {
+  method_id: string
+  label: string
+  description: string
+  flow: "pkce" | "device" | "pkce-key-exchange" | string
+  authorize_url?: string
+  token_url?: string
+  device_url?: string
+}
+
+export interface CatalogProviderItem {
+  id: string
+  name: string
+  env: string[]
+  env_detected: string[]
+  doc?: string | null
+  default_base_url?: string | null
+  primary_protocol?: string | null
+  model_types: string[]
+  model_count: number
+  has_free_models: boolean
+  is_local: boolean
+  is_custom: boolean
+  is_subscription: boolean
+  featured_rank?: number | null
+  auth_modes: string[]
+  setup_fields: ProviderFormField[]
+  connected: boolean
+  account_count: number
+  active_account?: AccountSummary | null
+}
+
+export interface VariantOption {
+  id: string
+  label: string
+  reasoning_effort?: string | null
+  thinking_type?: string | null
+  thinking_budget?: number | null
+  enable_thinking?: boolean | null
+}
+
+export interface SpeedTierInfo {
+  id: string
+  base_model_id: string
+  name: string
+  faster: boolean
+  service_tier: string
+  cost_factor: number
+}
+
+export interface CatalogModelItem {
+  id: string
+  provider_id: string
+  canonical_id?: string | null
+  model_type: "chat" | "transcription" | "speech" | "realtime" | "embedding" | "image" | "video" | "decision" | string
+  name: string
+  description?: string | null
+  family?: string | null
+  release_date: string
+  status: "active" | "alpha" | "beta" | "deprecated" | string
+  input_modalities: string[]
+  output_modalities: string[]
+  tools_supported: boolean
+  temperature?: boolean | null
+  reasoning: { supported: boolean; toggle?: boolean | null; effort?: string[] | null }
+  service_tiers: string[]
+  limit: { context: number; input?: number | null; output: number }
+  cost: {
+    input: number
+    output: number
+    reasoning?: number | null
+    audio_input?: number | null
+    audio_input_unit?: string | null
+    cache?: { read?: number | null; write?: number | null }
+    promotion?: { factor: number; until: string } | null
+  }
+  recommended_api?: string | null
+  variants: VariantOption[]
+  default_variant?: string | null
+  speeds: SpeedTierInfo[]
+  is_custom: boolean
+}
+
+export interface CustomModelDef {
+  id: string
+  name?: string | null
+  model_type: string
+  context_limit?: number | null
+  output_limit?: number | null
+  input_cost_per_million?: number | null
+  output_cost_per_million?: number | null
+  temperature?: boolean | null
+}
+
+export interface CustomProviderDef {
+  id: string
+  name: string
+  protocol: string
+  base_url: string
+  auth_header_mode: string
+  extra_headers: Record<string, string>
+  models: CustomModelDef[]
+  created_at?: number
+  updated_at?: number
+}
+
+export interface VerifyReport {
+  ok: boolean
+  provider_id: string
+  model_id?: string | null
+  protocol: string
+  latency_ms: number
+  sample_output?: string | null
+  models_count?: number | null
+  error?: {
+    kind: string
+    status?: number | null
+    code?: string | null
+    message: string
+    fix_hint: string
+    retry_after_ms?: number | null
+  } | null
+}
+
+export interface ModelPrefRow {
+  model_key: string
+  favorite: boolean
+  hidden: boolean
+  last_used_at: number
+  default_live_variant?: string | null
+  default_quality_variant?: string | null
+}
+
+export interface UsageSummary {
+  requests: number
+  errors: number
+  input_tokens: number
+  output_tokens: number
+  reasoning_tokens: number
+  cache_read_tokens: number
+  audio_seconds: number
+  cost_usd: number
+  avg_latency_ms: number
+  by_provider: Array<{ provider_id: string; requests: number; cost_usd: number; total_tokens: number }>
+}
+
+export interface BudgetStatus {
+  session_usd: number
+  daily_usd: number
+  session_cap?: number | null
+  daily_cap?: number | null
+  warning: boolean
+  exceeded: boolean
+  action: string
 }
 
 export interface VerifiedAsrModel {
@@ -418,7 +646,179 @@ async function postJson<T>(path: string, body: unknown): Promise<{ ok: boolean; 
   }
 }
 
+async function requestJson<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<{ ok: boolean; status: number; data: T | null }> {
+  try {
+    const r = await fetch(`${DAEMON_BASE}${path}`, {
+      method,
+      headers: {
+        ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(await authHeaders()),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    })
+    const data = (await r.json().catch(() => null)) as T | null
+    return { ok: r.ok, status: r.status, data }
+  } catch {
+    return { ok: false, status: 0, data: null }
+  }
+}
+
 export const daemon = {
+  // ── Complete models.dev v2 Catalog, Vault v2, Custom Providers, Prefs & Cost ──
+  catalogStatus: () => getJson<{ ok: boolean; meta: CatalogMeta; custom_provider_count: number }>("/api/catalog/status"),
+  catalogRefresh: (force = true) =>
+    postJson<{ ok: boolean; changed?: boolean; meta: CatalogMeta; error?: string }>("/api/catalog/refresh", { force }),
+  catalogProviders: (opts?: { q?: string; modality?: string; connected?: boolean; include_subscriptions?: boolean; limit?: number; offset?: number }) => {
+    const qs = new URLSearchParams()
+    if (opts?.q) qs.set("q", opts.q)
+    if (opts?.modality) qs.set("modality", opts.modality)
+    if (opts?.connected !== undefined) qs.set("connected", String(opts.connected))
+    if (opts?.include_subscriptions) qs.set("include_subscriptions", "true")
+    if (opts?.limit) qs.set("limit", String(opts.limit))
+    if (opts?.offset) qs.set("offset", String(opts.offset))
+    return getJson<{ ok: boolean; total: number; providers: CatalogProviderItem[] }>(`/api/catalog/providers?${qs.toString()}`)
+  },
+  catalogProviderDetail: (id: string) =>
+    getJson<{ ok: boolean; provider: CatalogProviderItem; env_detected?: string[]; accounts: AccountSummary[]; custom?: CustomProviderDef }>(
+      `/api/catalog/providers/${encodeURIComponent(id)}`,
+    ),
+  catalogProviderModels: (id: string, opts?: { q?: string; type?: string; free?: boolean; include_deprecated?: boolean; limit?: number; offset?: number }) => {
+    const qs = new URLSearchParams()
+    if (opts?.q) qs.set("q", opts.q)
+    if (opts?.type) qs.set("type", opts.type)
+    if (opts?.free) qs.set("free", "true")
+    if (opts?.include_deprecated) qs.set("include_deprecated", "true")
+    if (opts?.limit) qs.set("limit", String(opts.limit))
+    if (opts?.offset) qs.set("offset", String(opts.offset))
+    return getJson<{ ok: boolean; total: number; models: CatalogModelItem[] }>(
+      `/api/catalog/providers/${encodeURIComponent(id)}/models?${qs.toString()}`,
+    )
+  },
+  catalogSearchModels: (opts?: { q?: string; type?: string; connected_only?: boolean; free?: boolean; include_deprecated?: boolean; voice_default_only?: boolean; limit?: number; offset?: number }) => {
+    const qs = new URLSearchParams()
+    if (opts?.q) qs.set("q", opts.q)
+    if (opts?.type) qs.set("type", opts.type)
+    if (opts?.connected_only) qs.set("connected_only", "true")
+    if (opts?.free) qs.set("free", "true")
+    if (opts?.include_deprecated) qs.set("include_deprecated", "true")
+    if (opts?.voice_default_only !== undefined) qs.set("voice_default_only", String(opts.voice_default_only))
+    if (opts?.limit) qs.set("limit", String(opts.limit))
+    if (opts?.offset) qs.set("offset", String(opts.offset))
+    return getJson<{ ok: boolean; total: number; models: CatalogModelItem[] }>(`/api/catalog/models/search?${qs.toString()}`)
+  },
+  vaultV2List: (provider_id?: string) =>
+    getJson<{ ok: boolean; accounts: AccountSummary[] }>(
+      provider_id ? `/api/vault/v2/accounts?provider_id=${encodeURIComponent(provider_id)}` : "/api/vault/v2/accounts",
+    ),
+  vaultV2Upsert: (req: {
+    id?: string
+    provider_id: string
+    label?: string
+    auth_kind?: string
+    api_key?: string
+    clear_key?: boolean
+    base_url?: string
+    auth_header_mode?: string
+    setup_vars?: Record<string, string>
+    extra_headers?: Record<string, string>
+    default_models?: { translation?: string; asr?: string; speech?: string }
+    /** Only send for NEW accounts; omit when editing so the existing active state is preserved. */
+    activate?: boolean
+  }) =>
+    req.id
+      ? requestJson<{ ok: boolean; account?: AccountSummary; error?: string }>("PATCH", `/api/vault/v2/accounts/${encodeURIComponent(req.id)}`, req)
+      : postJson<{ ok: boolean; account?: AccountSummary; error?: string }>("/api/vault/v2/accounts", req),
+  vaultV2Delete: (id: string) =>
+    requestJson<{ ok: boolean; removed: boolean; replacement_id?: string | null; error?: string }>("DELETE", `/api/vault/v2/accounts/${encodeURIComponent(id)}`),
+  vaultV2Activate: (id: string) =>
+    postJson<{ ok: boolean; account?: AccountSummary; error?: string }>(`/api/vault/v2/accounts/${encodeURIComponent(id)}/activate`, {}),
+  customProvidersList: () => getJson<{ ok: boolean; providers: CustomProviderDef[] }>("/api/providers/custom"),
+  customProviderCreate: (def: Omit<CustomProviderDef, "created_at" | "updated_at">) =>
+    postJson<{ ok: boolean; provider?: CustomProviderDef; error?: string }>("/api/providers/custom", def),
+  customProviderUpdate: (id: string, def: Omit<CustomProviderDef, "created_at" | "updated_at">) =>
+    requestJson<{ ok: boolean; provider?: CustomProviderDef; error?: string }>("PUT", `/api/providers/custom/${encodeURIComponent(id)}`, def),
+  customProviderDelete: (id: string) =>
+    requestJson<{ ok: boolean; removed: boolean }>("DELETE", `/api/providers/custom/${encodeURIComponent(id)}`),
+  providerTest: (req: {
+    provider_id: string
+    account_id?: string
+    model_id?: string
+    model_type?: string
+    api_key?: string
+    base_url?: string
+    auth_header_mode?: string
+    setup_vars?: Record<string, string>
+    extra_headers?: Record<string, string>
+  }) => postJson<VerifyReport>("/api/providers/test", req),
+  providerDiscoverModels: (req: {
+    provider_id: string
+    account_id?: string
+    base_url?: string
+    api_key?: string
+    auth_header_mode?: string
+    extra_headers?: Record<string, string>
+  }) => postJson<{ ok: boolean; count?: number; models?: CatalogModelItem[]; error?: { message: string; fix_hint?: string } }>("/api/providers/discover-models", req),
+  providersExport: () => getJson<Record<string, unknown>>("/api/providers/config/export"),
+  providersImport: (cfg: Record<string, unknown>) =>
+    postJson<{ ok: boolean; imported_custom_providers?: number; error?: string }>("/api/providers/config/import", cfg),
+  oauthPresets: (providerId: string) =>
+    getJson<{ ok: boolean; presets?: OAuthPreset[] }>(`/api/oauth/presets?provider_id=${encodeURIComponent(providerId)}`),
+  oauthStart: (req: {
+    provider_id: string
+    method_id?: string
+    label?: string
+    authorize_url?: string
+    token_url?: string
+    client_id?: string
+    scopes?: string[]
+  }) =>
+    postJson<{
+      ok: boolean
+      status?: {
+        attempt_id: string
+        provider_id?: string
+        state: string
+        authorize_url: string
+        user_code?: string | null
+        redirect_uri?: string | null
+        error?: string | null
+        account_id?: string | null
+      }
+      error?: string
+    }>("/api/oauth/start", req),
+  oauthStatus: (attempt: string) =>
+    requestJson<{
+      ok: boolean
+      status?: {
+        attempt_id: string
+        state: string
+        authorize_url?: string | null
+        user_code?: string | null
+        redirect_uri?: string | null
+        error?: string | null
+        account_id?: string | null
+      }
+      error?: string
+    }>("GET", `/api/oauth/status/${encodeURIComponent(attempt)}`),
+  oauthPaste: (attempt_id: string, redirect_url: string) =>
+    postJson<{ ok: boolean; status?: { attempt_id: string; state: string; account_id?: string; error?: string }; error?: string }>("/api/oauth/paste", { attempt_id, redirect_url }),
+  oauthCancel: (attempt: string) =>
+    postJson<{ ok: boolean }>(`/api/oauth/cancel/${encodeURIComponent(attempt)}`, {}),
+  modelPrefsGet: () => getJson<{ ok: boolean; prefs: ModelPrefRow[] }>("/api/models/prefs"),
+  modelPrefsPut: (row: ModelPrefRow) =>
+    requestJson<{ ok: boolean; pref?: ModelPrefRow }>("PUT", "/api/models/prefs", row),
+  modelPrefsBulk: (prefs: ModelPrefRow[]) =>
+    postJson<{ ok: boolean; updated: number }>("/api/models/prefs/bulk", { prefs }),
+  usageSummary: (opts?: { session_id?: number; range?: "today" | "7d" | "30d" | "all" }) => {
+    const qs = new URLSearchParams()
+    if (opts?.session_id) qs.set("session_id", String(opts.session_id))
+    if (opts?.range) qs.set("range", opts.range)
+    return getJson<{ ok: boolean; summary: UsageSummary; budget: BudgetStatus }>(`/api/usage/summary?${qs.toString()}`)
+  },
   health: () => getJson<{ ok: boolean; version: string }>("/api/health"),
   hardware: () => getJson<HardwareInfo>("/api/hardware"),
   devices: () => getJson<{ devices: AudioDevice[] }>("/api/devices"),
@@ -759,6 +1159,32 @@ export const daemon = {
   workerStatus: () => getJson<WorkerStatus>("/api/worker/status"),
 }
 
+/**
+ * Open an external URL in the user's default browser via a Tauri command.
+ * WebView2 blocks `window.open` for external links, so prefer the native
+ * shell handler and fall back to `window.open` only in standalone preview.
+ */
+export async function openExternalUrl(url: string): Promise<boolean> {
+  if (!/^https?:\/\//i.test(url)) return false
+  const win = window as unknown as {
+    __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
+  }
+  if (win.__TAURI_INTERNALS__?.invoke) {
+    try {
+      await win.__TAURI_INTERNALS__.invoke("open_external_url", { url })
+      return true
+    } catch {
+      return false
+    }
+  }
+  try {
+    window.open(url, "_blank", "noopener,noreferrer")
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function toggleTauriOverlay(): Promise<boolean> {
   const win = window as unknown as {
     __TAURI_INTERNALS__?: { invoke: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> }
@@ -896,5 +1322,102 @@ export async function setTauriOverlayBounds(bounds: OverlayBounds, save = false)
     )
   } catch {
     return false
+  }
+}
+
+// ── Shared Single-Socket SSE Multiplexer (`/api/stream`) ──
+// Keeps EXACTLY ONE EventSource open per WebView window regardless of how many
+// workspaces/panels subscribe, preventing HTTP/1.1 6-socket pool starvation.
+export type DaemonStreamKind = "subtitle" | "telemetry" | "progress" | "provider"
+
+type StreamListener = (data: string) => void
+type OpenListener = () => void
+
+let sharedEs: EventSource | null = null
+const streamListeners: Record<DaemonStreamKind, Set<StreamListener>> = {
+  subtitle: new Set(),
+  telemetry: new Set(),
+  progress: new Set(),
+  provider: new Set(),
+}
+const openListeners = new Set<OpenListener>()
+
+function totalStreamSubscribers(): number {
+  return (
+    streamListeners.subtitle.size +
+    streamListeners.telemetry.size +
+    streamListeners.progress.size +
+    streamListeners.provider.size +
+    openListeners.size
+  )
+}
+
+let streamGeneration = 0
+let streamStarting = false
+
+function ensureSharedStream() {
+  if (sharedEs || streamStarting || totalStreamSubscribers() === 0) return
+  streamStarting = true
+  const generation = ++streamGeneration
+  void daemonEventSourceUrl("/api/stream")
+    .then((url) => {
+      if (!url || generation !== streamGeneration || totalStreamSubscribers() === 0) return
+      const es = new EventSource(url)
+      sharedEs = es
+      es.onopen = () => {
+        for (const fn of openListeners) {
+          try {
+            fn()
+          } catch {
+            /* isolate listener error */
+          }
+        }
+      }
+      for (const kind of ["subtitle", "telemetry", "progress", "provider"] as const) {
+        es.addEventListener(kind, (ev) => {
+          const msg = (ev as MessageEvent<string>).data
+          for (const fn of streamListeners[kind]) {
+            try {
+              fn(msg)
+            } catch {
+              /* isolate listener error */
+            }
+          }
+        })
+      }
+    })
+    .catch(() => {
+      /* daemon offline / preview mode */
+    })
+    .finally(() => {
+      if (generation === streamGeneration) streamStarting = false
+    })
+}
+
+function maybeCloseSharedStream() {
+  if (totalStreamSubscribers() === 0) {
+    // Invalidate a pending token lookup too, so it cannot open an orphan EventSource.
+    streamGeneration++
+    streamStarting = false
+    sharedEs?.close()
+    sharedEs = null
+  }
+}
+
+export function subscribeDaemonEvent(kind: DaemonStreamKind, listener: StreamListener): () => void {
+  streamListeners[kind].add(listener)
+  ensureSharedStream()
+  return () => {
+    streamListeners[kind].delete(listener)
+    maybeCloseSharedStream()
+  }
+}
+
+export function onDaemonStreamOpen(listener: OpenListener): () => void {
+  openListeners.add(listener)
+  ensureSharedStream()
+  return () => {
+    openListeners.delete(listener)
+    maybeCloseSharedStream()
   }
 }

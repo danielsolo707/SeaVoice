@@ -30,7 +30,6 @@ impl Default for WorkerRuntimeConfig {
     }
 }
 
-
 // ── Local GGUF Translation/LLM Runtime Supervisor (`llama-server` via Win32 Job-Object) ──
 
 #[derive(Default)]
@@ -70,9 +69,17 @@ impl LocalLlmServerManager {
         }
     }
 
-    pub fn start(&mut self, data_dir: &Path, model_id: &str, gguf_path: &Path) -> Result<u16, String> {
+    pub fn start(
+        &mut self,
+        data_dir: &Path,
+        model_id: &str,
+        gguf_path: &Path,
+    ) -> Result<u16, String> {
         if !gguf_path.is_file() {
-            return Err(format!("GGUF model file not found: {}", gguf_path.display()));
+            return Err(format!(
+                "GGUF model file not found: {}",
+                gguf_path.display()
+            ));
         }
         let exe = discover_llama_server(data_dir).ok_or_else(|| {
             "llama-server.exe not found (place in %LOCALAPPDATA%\\SeaVoice\\bin\\ or set SEAVOICE_LLAMA_SERVER)".to_string()

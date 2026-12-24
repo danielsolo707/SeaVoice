@@ -44,7 +44,7 @@ jobs:
         run: bun run build:ui
 
   rust-and-golden-eval:
-    name: Rust Workspace Tests & Golden Eval (Windows)
+    name: Rust Workspace Tests, Desktop Check & Golden Eval (Windows)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,8 +57,55 @@ jobs:
         with:
           bun-version: latest
 
+      - name: Verify MSVC C++ toolchain, CMake & Ninja (transcribe.cpp)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found; Visual Studio Build Tools with the C++ workload are required to build transcribe.cpp."
+          }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) {
+            throw "MSVC x64 C++ build tools not found; transcribe.cpp requires the MSVC C++ toolchain."
+          }
+          Write-Host "MSVC toolchain: $vsPath"
+
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            Write-Host "CMake not found; installing via Chocolatey..."
+            choco install cmake --install-arguments="'/ADD_TO_PATH'" -y --no-progress
+            $cmakeBin = Join-Path $env:ProgramFiles "CMake\bin"
+            if (Test-Path $cmakeBin) {
+              $env:Path = "$cmakeBin;$env:Path"
+              $cmakeBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            }
+          }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            Write-Host "Ninja not found; installing via Chocolatey..."
+            choco install ninja -y --no-progress
+            $ninjaBin = Join-Path $env:ProgramData "chocolatey\bin"
+            if (Test-Path (Join-Path $ninjaBin "ninja.exe")) {
+              $env:Path = "$ninjaBin;$env:Path"
+              $ninjaBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            }
+          }
+          cmake --version
+          ninja --version
+
+      - name: Install workspace dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build desktop UI (required by Tauri generate_context!)
+        run: bun run build:ui
+
+      - name: Provider engine tests
+        run: cargo test -p engine-providers
+
       - name: Rust unit & integration tests
         run: cargo test --workspace --exclude seavoice-desktop
+
+      - name: Desktop (Tauri) compile check
+        run: cargo check -p seavoice-desktop
 
       - name: Build CLI daemon binary
         run: cargo build -p seavoice-cli

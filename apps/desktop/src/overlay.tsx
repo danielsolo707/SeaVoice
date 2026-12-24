@@ -15,14 +15,15 @@ import {
 } from "@seavoice/sea-glass-kit"
 import { closeStalePartials, pruneExpiredCues, wrapCueText } from "@seavoice/protocol"
 import {
-  DAEMON_BASE,
   DEFAULT_OVERLAY_PREFS,
   daemon,
   getTauriOverlayBounds,
+  onDaemonStreamOpen,
   setTauriOverlayBounds,
   setTauriOverlayClickthrough,
   setTauriOverlayGeometry,
   setTauriOverlayVisible,
+  subscribeDaemonEvent,
   type OverlayPrefs,
 } from "./lib/daemon.js"
 
@@ -50,6 +51,8 @@ function FloatingOverlay() {
   const [paused, setPaused] = createSignal(false)
   let lastStateSeq = -1
   const [lines, setLines] = createSignal<LiveLine[]>([])
+  const [noticePill, setNoticePill] = createSignal<string | null>(null)
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null
 
   let streamEl: HTMLDivElement | undefined
   let pinnedToBottom = true
@@ -330,7 +333,9 @@ function FloatingOverlay() {
     let teardown: (() => void) | null = null
     let prefTimer: ReturnType<typeof setInterval> | null = null
     let pruneTimer: ReturnType<typeof setInterval> | null = null
-    let es: EventSource | null = null
+    let offOpen: (() => void) | null = null
+    let offSub: (() => void) | null = null
+    let offProv: (() => void) | null = null
 
     const startActive = () => {
       if (!teardown) teardown = initSeaGlassRuntime()
@@ -353,40 +358,80 @@ function FloatingOverlay() {
           })
         }, 500)
       }
-      if (!es) {
-        try {
-          es = new EventSource(`${DAEMON_BASE}/api/events`)
-          es.onopen = () => {
-            void syncStateFromDaemon()
+      if (!offOpen) {
+        offOpen = onDaemonStreamOpen(() => {
+          void syncStateFromDaemon()
+        })
+      }
+      if (!offSub) {
+        offSub = subscribeDaemonEvent("subtitle", (raw) => {
+          let parsed: LiveLine
+          try {
+            parsed = JSON.parse(raw) as LiveLine
+          } catch {
+            return
           }
-          es.onmessage = (ev) => {
-            let parsed: LiveLine
-            try {
-              parsed = JSON.parse(ev.data) as LiveLine
-            } catch {
-              return
+          const next = { ...parsed, updated_at: Date.now() }
+          if (next.id === 0 && next.lang === "clear") {
+            setLines([])
+            return
+          }
+          const cap = prefs().overlay_style === "stream" ? STREAM_HISTORY_CAP : CINEMA_HISTORY_CAP
+          setLines((prev) => {
+            const i = prev.findIndex((x) => x.id === next.id)
+            if (i >= 0) {
+              const copy = [...prev]
+              copy[i] = next
+              return copy.slice(-cap)
             }
-            const next = { ...parsed, updated_at: Date.now() }
-            if (next.id === 0 && next.lang === "clear") {
-              setLines([])
-              return
-            }
-            const cap = prefs().overlay_style === "stream" ? STREAM_HISTORY_CAP : CINEMA_HISTORY_CAP
-            setLines((prev) => {
-              const i = prev.findIndex((x) => x.id === next.id)
-              if (i >= 0) {
-                const copy = [...prev]
-                copy[i] = next
-                return copy.slice(-cap)
+            return [...prev, next].slice(-cap)
+          })
+          scrollStreamToBottomIfPinned()
+          resetAutoHide()
+        })
+      }
+      if (!offProv) {
+        offProv = subscribeDaemonEvent("provider", (raw) => {
+          try {
+            const payload = JSON.parse(raw) as Record<string, unknown>
+            if (!payload || typeof payload !== "object") return
+            // Backend events are flat objects: { type: <kind>, ts, ...payloadFields }.
+            // Keep a small tolerance for legacy nested { kind, data } / { type, data } payloads.
+            const nested =
+              payload.data && typeof payload.data === "object" && !Array.isArray(payload.data)
+                ? (payload.data as Record<string, unknown>)
+                : undefined
+            const kind = String(payload.type ?? payload.kind ?? "")
+            const field = (key: string): unknown =>
+              payload[key] !== undefined ? payload[key] : nested?.[key]
+
+            if (kind === "route.failover" || kind === "failover") {
+              const to = field("to")
+              if (to !== undefined && to !== null && String(to).trim() !== "") {
+                setNoticePill(`Failover → ${String(to)}`)
+              } else {
+                const pid = field("provider_id")
+                const reason = field("reason")
+                setNoticePill(
+                  pid
+                    ? `Failover → ${String(pid)}${reason ? ` (${String(reason)})` : ""}`
+                    : "Failover → fallback",
+                )
               }
-              return [...prev, next].slice(-cap)
-            })
-            scrollStreamToBottomIfPinned()
-            resetAutoHide()
+            } else if (kind === "budget.warning" || kind === "budget.exceeded") {
+              const exceeded = kind === "budget.exceeded" || field("exceeded") === true
+              setNoticePill(exceeded ? "Cloud budget reached" : "Cloud budget warning (80%+)")
+            } else if (kind === "rate_limit" || kind === "route.rate_limit") {
+              setNoticePill("Rate limited — retrying")
+            } else {
+              return
+            }
+            if (noticeTimer) clearTimeout(noticeTimer)
+            noticeTimer = setTimeout(() => setNoticePill(null), 5000)
+          } catch {
+            /* ignore malformed event */
           }
-        } catch {
-          /* standalone preview */
-        }
+        })
       }
     }
 
@@ -399,9 +444,17 @@ function FloatingOverlay() {
         clearInterval(pruneTimer)
         pruneTimer = null
       }
-      if (es) {
-        es.close()
-        es = null
+      if (offOpen) {
+        offOpen()
+        offOpen = null
+      }
+      if (offSub) {
+        offSub()
+        offSub = null
+      }
+      if (offProv) {
+        offProv()
+        offProv = null
       }
       if (teardown) {
         teardown()
@@ -430,6 +483,7 @@ function FloatingOverlay() {
 
     onCleanup(() => {
       if (autoHideTimer) clearTimeout(autoHideTimer)
+      if (noticeTimer) clearTimeout(noticeTimer)
       window.removeEventListener("storage", onStorage)
       window.removeEventListener("keydown", onKey)
       document.removeEventListener("visibilitychange", onVisibility)
@@ -455,7 +509,11 @@ function FloatingOverlay() {
       setListening(Boolean(r.data?.running ?? true))
       setPaused(Boolean(r.data?.paused ?? false))
     } else {
-      const r = await daemon.liveStart({ mode: "live" })
+      const r = await daemon.liveStart({
+        mode: "live",
+        loopback_device: localStorage.getItem("seavoice_audio_device") || "default",
+        vad_mode: localStorage.getItem("seavoice_vad_mode") || "auto",
+      })
       if (r.data?.state_seq !== undefined) lastStateSeq = Math.max(lastStateSeq, r.data.state_seq)
       setListening(Boolean(r.data?.running))
       setPaused(Boolean(r.data?.paused))
@@ -534,6 +592,13 @@ function FloatingOverlay() {
           <span class="sv-movie-bar__title" data-tauri-drag-region>
             {editMode() ? "Drag bar to move · Pull edges to resize · Esc" : "SeaVoice"}
           </span>
+          <Show when={noticePill()}>
+            {(msg) => (
+              <span class="sv-failover-pill" role="status" aria-live="polite">
+                {msg()}
+              </span>
+            )}
+          </Show>
         </div>
 
         <div class="sv-movie-bar__actions" onDblClick={(e) => e.stopPropagation()}>

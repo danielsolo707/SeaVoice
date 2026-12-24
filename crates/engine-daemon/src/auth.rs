@@ -62,16 +62,14 @@ pub fn load_or_create_daemon_token(data_dir: &std::path::Path) -> String {
     let bytes = engine_native_win::os_random_bytes(32).unwrap_or_else(|_| {
         // Last-resort entropy mix; still per-install and unguessable from
         // a web page, but OS RNG above is the expected path.
-        let seed = format!(
-            "{}:{}:{:?}",
-            std::process::id(),
-            unix_now(),
-            data_dir
-        );
+        let seed = format!("{}:{}:{:?}", std::process::id(), unix_now(), data_dir);
         let mut out = Vec::with_capacity(32);
         let mut acc = seed.into_bytes();
         while out.len() < 32 {
-            acc = acc.iter().map(|b| b.wrapping_mul(31).wrapping_add(17)).collect();
+            acc = acc
+                .iter()
+                .map(|b| b.wrapping_mul(31).wrapping_add(17))
+                .collect();
             out.extend_from_slice(&acc);
         }
         out.truncate(32);
@@ -192,11 +190,26 @@ fn is_sensitive_read_path(path: &str) -> bool {
             | "/api/search"
             | "/api/live/export"
             | "/api/vault/providers"
+            | "/api/vault/v2/accounts"
+            | "/api/providers/custom"
+            | "/api/providers/config/export"
+            | "/api/usage/summary"
+            | "/api/usage/events"
+            | "/api/models/prefs"
             | "/api/diagnostics/logs"
             | "/api/media/file"
             | "/api/pipeline/config"
+            | "/api/pipeline/diagnostics"
             | "/api/models/found"
+            | "/api/catalog/providers"
+            | "/api/catalog/models/search"
+            | "/api/local/providers"
+            | "/api/stream"
+            | "/api/providers/events"
+            | "/api/models/progress"
     ) || path.starts_with("/api/sessions/")
+        || path.starts_with("/api/catalog/providers/")
+        || path.starts_with("/api/oauth/status/")
 }
 
 fn is_companion_live_path(path: &str) -> bool {
@@ -236,7 +249,16 @@ pub(crate) async fn daemon_guard(
         )
             .into_response();
     }
-    let has_daemon_token = request_has_valid_token(headers, &st.auth_token);
+    // EventSource cannot attach custom request headers, so the authenticated desktop
+    // uses the per-install token in the query string on these three GET-only streams.
+    // Do not accept query tokens on ordinary API routes (they can leak via URLs/logs).
+    let event_stream_token = req.method() == Method::GET
+        && matches!(
+            req.uri().path(),
+            "/api/stream" | "/api/providers/events" | "/api/models/progress"
+        )
+        && query_token_matches(req.uri(), &st.auth_token);
+    let has_daemon_token = request_has_valid_token(headers, &st.auth_token) || event_stream_token;
     if is_mutating(req.method()) && !has_daemon_token {
         return (
             StatusCode::UNAUTHORIZED,
@@ -279,9 +301,10 @@ pub(crate) async fn daemon_guard(
 /// address the stored worker token was issued for.
 #[cfg(test)]
 pub(crate) fn same_worker_endpoint(candidate: &str, configured: &str) -> bool {
-    candidate.trim().trim_end_matches('/').eq_ignore_ascii_case(
-        configured.trim().trim_end_matches('/'),
-    )
+    candidate
+        .trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(configured.trim().trim_end_matches('/'))
 }
 
 /// Reject proxy targets that are never a legitimate worker: non-http(s)

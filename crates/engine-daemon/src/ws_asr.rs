@@ -10,9 +10,7 @@ use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::{pki_types::ServerName, ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
-use tokio_tungstenite::tungstenite::{
-    client::IntoClientRequest, http::HeaderValue, Message,
-};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValue, Message};
 
 /// Convert 16 kHz mono f32 [-1.0, 1.0] PCM into little-endian linear16 PCM bytes for WS streaming.
 pub fn pcm_f32_to_i16_le(samples: &[f32]) -> Vec<u8> {
@@ -76,8 +74,8 @@ pub fn parse_deepgram_ws_frame(raw: &str) -> Option<(String, String, bool)> {
     if transcript.is_empty() {
         return None;
     }
-    let is_final = v["is_final"].as_bool().unwrap_or(false)
-        || v["speech_final"].as_bool().unwrap_or(false);
+    let is_final =
+        v["is_final"].as_bool().unwrap_or(false) || v["speech_final"].as_bool().unwrap_or(false);
     let lang = alt["languages"]
         .get(0)
         .and_then(|x| x.as_str())
@@ -178,7 +176,12 @@ where
     )
     .await
     .map_err(|_| "Deepgram WS connect timeout".to_string())?
-    .map_err(|e| format!("Deepgram WS TCP error: {}", redact_and_truncate(&e.to_string(), 512)))?;
+    .map_err(|e| {
+        format!(
+            "Deepgram WS TCP error: {}",
+            redact_and_truncate(&e.to_string(), 512)
+        )
+    })?;
 
     let mut req = ws_url
         .into_client_request()
@@ -348,7 +351,12 @@ where
     )
     .await
     .map_err(|_| "Soniox WS connect timeout".to_string())?
-    .map_err(|e| format!("Soniox WS TCP error: {}", redact_and_truncate(&e.to_string(), 512)))?;
+    .map_err(|e| {
+        format!(
+            "Soniox WS TCP error: {}",
+            redact_and_truncate(&e.to_string(), 512)
+        )
+    })?;
 
     let mut req = ws_url
         .into_client_request()
@@ -518,7 +526,10 @@ mod tests {
         assert_eq!(frame["model"], "stt-rt-v6");
         assert_eq!(frame["audio_format"], "pcm_s16le");
         assert_eq!(frame["language_hints"], serde_json::json!(["en"]));
-        assert_eq!(frame["context"]["terms"], serde_json::json!(["SeaVoice", "Rust"]));
+        assert_eq!(
+            frame["context"]["terms"],
+            serde_json::json!(["SeaVoice", "Rust"])
+        );
     }
 
     #[tokio::test]

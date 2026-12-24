@@ -803,9 +803,165 @@ impl LruTranslationCache {
     }
 }
 
+// ── Cross-segment overlap + target-script guards ──
+
+/// True when `text` contains any CJK ideograph / kana / hangul character.
+pub fn contains_cjk(text: &str) -> bool {
+    text.chars().any(is_cjk)
+}
+
+/// Number of CJK ideograph / kana / hangul characters in `text`.
+pub fn count_cjk(text: &str) -> usize {
+    text.chars().filter(|c| is_cjk(*c)).count()
+}
+
+/// True for language codes whose subtitles are legitimately written in CJK script.
+pub fn is_cjk_lang(code: &str) -> bool {
+    let c = code.trim().to_ascii_lowercase();
+    let base = c.split(['-', '_']).next().unwrap_or("");
+    matches!(base, "zh" | "ja" | "ko" | "yue" | "wuu" | "cmn" | "chinese" | "japanese" | "korean" | "cantonese")
+}
+
+/// Detects a translation that leaked the CJK source script into a non-CJK target
+/// (e.g. a small local model answering in Chinese, or `"You enjoy it but don't承认"`).
+pub fn translation_leaks_cjk(target_lang: &str, translation: &str) -> bool {
+    !target_lang.trim().is_empty() && !is_cjk_lang(target_lang) && contains_cjk(translation)
+}
+
+fn is_overlap_char(c: char) -> bool {
+    c.is_alphanumeric()
+}
+
+/// Remove text duplicated across two *adjacent* ASR segments: the tail of `prev`
+/// repeated at the head of `next` (e.g. `"…你确实是"` + `"你确实是我们几个里最骚的"`).
+///
+/// Conservative by design: the overlap must be at least 4 CJK characters or at
+/// least 2 whole words (and 6+ letters) for spaced scripts, and `next` must keep
+/// at least 2 letters of new content. Returns the trimmed `next`, or `None` when
+/// nothing should be removed.
+pub fn strip_cross_segment_overlap(prev: &str, next: &str) -> Option<String> {
+    let norm = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let prev_chars: Vec<char> = prev.chars().filter(|c| is_overlap_char(*c)).map(norm).collect();
+    // (normalized char, byte offset just past it in `next`)
+    let next_chars: Vec<(char, usize)> = next
+        .char_indices()
+        .filter(|(_, c)| is_overlap_char(*c))
+        .map(|(i, c)| (norm(c), i + c.len_utf8()))
+        .collect();
+    if prev_chars.len() < 2 || next_chars.len() < 4 {
+        return None;
+    }
+    let max_k = prev_chars.len().min(next_chars.len() - 2);
+    let mut found: Option<usize> = None;
+    for k in (2..=max_k).rev() {
+        let tail = &prev_chars[prev_chars.len() - k..];
+        if tail.iter().zip(next_chars[..k].iter()).all(|(a, (b, _))| a == b) {
+            found = Some(k);
+            break;
+        }
+    }
+    let k = found?;
+    let overlap: String = prev_chars[prev_chars.len() - k..].iter().collect();
+    let cut = next_chars[k - 1].1;
+    if contains_cjk(&overlap) {
+        if overlap.chars().filter(|c| is_cjk(*c)).count() < 4 {
+            return None;
+        }
+    } else {
+        // Spaced scripts: the overlap must cover whole words on both sides.
+        if k < 6 {
+            return None;
+        }
+        let prev_ok = {
+            // char right before the overlap in `prev` must not be a letter
+            let mut seen = 0usize;
+            let mut boundary_ok = true;
+            for c in prev.chars().rev() {
+                if is_overlap_char(c) {
+                    if seen == k {
+                        boundary_ok = false;
+                        break;
+                    }
+                    seen += 1;
+                } else if seen == k {
+                    break;
+                }
+            }
+            boundary_ok
+        };
+        let next_ok = next[cut..].chars().next().map(|c| !is_overlap_char(c)).unwrap_or(true);
+        let words = next[..cut].split_whitespace().count();
+        if !prev_ok || !next_ok || words < 2 {
+            return None;
+        }
+    }
+    let rest = next[cut..]
+        .trim_start_matches(|c: char| c.is_whitespace() || (!is_overlap_char(c) && !matches!(c, '(' | '"' | '“' | '«')))
+        .trim_end();
+    if rest.chars().filter(|c| is_overlap_char(*c)).count() < 2 {
+        return None;
+    }
+    Some(rest.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_cjk_tail_repeated_at_next_head() {
+        assert_eq!(
+            strip_cross_segment_overlap("老三，别急着发火，你确实是", "你确实是我们几个里最骚的，确实。").as_deref(),
+            Some("我们几个里最骚的，确实。")
+        );
+        assert_eq!(
+            strip_cross_segment_overlap("什么事儿？永远是最后来。张颂，你清楚，", "张颂，你清楚，迟来的正义不是正义，所以。").as_deref(),
+            Some("迟来的正义不是正义，所以。")
+        );
+        assert_eq!(
+            strip_cross_segment_overlap("你爽完了就不认账。野果短句", "野果短句，专治没兴趣。三分钟包入戏。").as_deref(),
+            Some("专治没兴趣。三分钟包入戏。")
+        );
+    }
+
+    #[test]
+    fn keeps_short_or_unrelated_or_fully_duplicated_segments() {
+        // 1-2 char overlaps are too ambiguous ("大" + "大姐…").
+        assert_eq!(strip_cross_segment_overlap("送他们进去吧，连名上诉。大", "大姐，你好帅"), None);
+        assert_eq!(strip_cross_segment_overlap("行了，住手吧。", "给执法同志面子。"), None);
+        // 3-char CJK matches can be the head of a longer word ("什么事" vs "什么事儿").
+        assert_eq!(
+            strip_cross_segment_overlap("难道我不能救人？你们警察能办成什么事？", "什么事儿？永远是最后来。张颂，你清楚，"),
+            None
+        );
+        // Nothing new would remain -> leave it to the caller.
+        assert_eq!(strip_cross_segment_overlap("三分钟包入戏。", "三分钟包入戏。"), None);
+    }
+
+    #[test]
+    fn strips_spaced_script_overlap_only_on_word_boundaries() {
+        assert_eq!(
+            strip_cross_segment_overlap("I told you that we should", "we should leave right now.").as_deref(),
+            Some("leave right now.")
+        );
+        // "ten" is part of "often" -> not a word-aligned overlap.
+        assert_eq!(strip_cross_segment_overlap("we go there often", "ten people came"), None);
+        // single word is not enough
+        assert_eq!(strip_cross_segment_overlap("come here quickly", "quickly please hurry"), None);
+    }
+
+    #[test]
+    fn detects_cjk_leak_into_non_cjk_target() {
+        assert!(translation_leaks_cjk("en", "You enjoy it but don't承认."));
+        assert!(translation_leaks_cjk("en", "算是及时处理了，回去涂点药就好了。"));
+        assert!(translation_leaks_cjk("fa", "少废话。 امشب"));
+        assert!(!translation_leaks_cjk("en", "Zhang Song, you should know."));
+        assert!(!translation_leaks_cjk("ja", "分かった"));
+        assert!(!translation_leaks_cjk("zh-CN", "好的"));
+        assert_eq!(count_cjk("You enjoy it but don't承认."), 2);
+        assert_eq!(count_cjk("plain english"), 0);
+        assert_eq!(count_cjk("日本語と한국어"), 7);
+    }
 
     #[test]
     fn local_agreement_handles_persian_cjk_and_english() {

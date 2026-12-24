@@ -104,14 +104,20 @@ pub(crate) fn check_host(headers: &HeaderMap, allow_lan: bool) -> Result<(), Sta
     }
 }
 
-pub(crate) async fn obs_page(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn obs_page(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
     Html(OBS_HTML).into_response()
 }
 
-pub(crate) async fn api_health(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn api_health(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
@@ -119,7 +125,10 @@ pub(crate) async fn api_health(State(st): State<Arc<DaemonState>>, headers: Head
         .into_response()
 }
 
-pub(crate) async fn api_hardware(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn api_hardware(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
@@ -135,7 +144,10 @@ pub(crate) async fn api_hardware(State(st): State<Arc<DaemonState>>, headers: He
     Json(hw).into_response()
 }
 
-pub(crate) async fn api_devices(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn api_devices(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
@@ -151,7 +163,10 @@ pub(crate) async fn api_devices(State(st): State<Arc<DaemonState>>, headers: Hea
     Json(json!({ "devices": devices })).into_response()
 }
 
-pub(crate) async fn api_active_app(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn api_active_app(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
@@ -159,7 +174,10 @@ pub(crate) async fn api_active_app(State(st): State<Arc<DaemonState>>, headers: 
     Json(get_foreground_window_info(&rules)).into_response()
 }
 
-pub(crate) async fn api_qr(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn api_qr(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
@@ -242,7 +260,10 @@ pub(crate) async fn api_room_translate(
     };
     let cache_key = format!("room|{}|{}|{}", item.id, lang, item.original.trim());
     if let Some(hit) = st.translation_cache.lock().get(&cache_key) {
-        return Json(json!({ "ok": true, "id": item.id, "lang": lang, "translation": hit, "cached": true })).into_response();
+        return Json(
+            json!({ "ok": true, "id": item.id, "lang": lang, "translation": hit, "cached": true }),
+        )
+        .into_response();
     }
     let flight_lock = {
         let mut locks = st.room_locks.lock();
@@ -256,7 +277,10 @@ pub(crate) async fn api_room_translate(
     };
     let _guard = flight_lock.lock().await;
     if let Some(hit) = st.translation_cache.lock().get(&cache_key) {
-        return Json(json!({ "ok": true, "id": item.id, "lang": lang, "translation": hit, "cached": true })).into_response();
+        return Json(
+            json!({ "ok": true, "id": item.id, "lang": lang, "translation": hit, "cached": true }),
+        )
+        .into_response();
     }
     let cfg = st.pipeline_cfg.lock().clone();
     let req = TranslateApiReq {
@@ -299,9 +323,13 @@ pub(crate) struct LiveStartReq {
 fn capture_has_streams(cap: &LiveCaptureHandles) -> bool {
     cap.loopback.is_some() || cap.mic.is_some() || {
         #[cfg(windows)]
-        { cap.process_loopback.is_some() }
+        {
+            cap.process_loopback.is_some()
+        }
         #[cfg(not(windows))]
-        { false }
+        {
+            false
+        }
     }
 }
 
@@ -404,9 +432,13 @@ pub(crate) async fn reopen_capture_from_saved(st: &Arc<DaemonState>) -> bool {
     .await;
     let ok = opened.lb.is_some() || opened.mic.is_some() || {
         #[cfg(windows)]
-        { opened.pl.is_some() }
+        {
+            opened.pl.is_some()
+        }
         #[cfg(not(windows))]
-        { false }
+        {
+            false
+        }
     };
     let old = {
         let mut cap = st.capture.lock();
@@ -414,9 +446,15 @@ pub(crate) async fn reopen_capture_from_saved(st: &Arc<DaemonState>) -> bool {
         cap.loopback = opened.lb;
         cap.mic = opened.mic;
         #[cfg(windows)]
-        { cap.process_loopback = opened.pl; }
+        {
+            cap.process_loopback = opened.pl;
+        }
         cap.paused = false;
-        cap.capture_mode = if ok { opened.capture_mode } else { "idle".into() };
+        cap.capture_mode = if ok {
+            opened.capture_mode
+        } else {
+            "idle".into()
+        };
         taken
     };
     tokio::task::spawn_blocking(move || {
@@ -453,7 +491,8 @@ async fn open_capture_streams(
         #[cfg(windows)]
         if let Some(ref app_name) = target_c {
             if let Some(pid) = engine_native_win::find_audio_app_pid(app_name) {
-                let mut seg = engine_audio::SpeechSegmenter::new(SpeakerChannel::Them, thresh, vad_mode);
+                let mut seg =
+                    engine_audio::SpeechSegmenter::new(SpeakerChannel::Them, thresh, vad_mode);
                 seg.device_name = format!("{app_name} (PID {pid})");
                 let tel_tx_p = tel_tx.clone();
                 let seg_tx_p = seg_tx.clone();
@@ -477,9 +516,13 @@ async fn open_capture_streams(
 
         let has_pl = {
             #[cfg(windows)]
-            { pl_out.is_some() }
+            {
+                pl_out.is_some()
+            }
             #[cfg(not(windows))]
-            { false }
+            {
+                false
+            }
         };
         if !has_pl {
             match CaptureSession::start(
@@ -583,9 +626,13 @@ pub(crate) async fn api_live_start(
                 let cm = cap.capture_mode.clone();
                 let lb_active = cap.loopback.is_some() || {
                     #[cfg(windows)]
-                    { cap.process_loopback.is_some() }
+                    {
+                        cap.process_loopback.is_some()
+                    }
                     #[cfg(not(windows))]
-                    { false }
+                    {
+                        false
+                    }
                 };
                 let mic_active = cap.mic.is_some();
                 let target_app = cap.target_app.clone();
@@ -634,9 +681,13 @@ pub(crate) async fn api_live_start(
 
     let has_proc_loop = {
         #[cfg(windows)]
-        { opened.pl.is_some() }
+        {
+            opened.pl.is_some()
+        }
         #[cfg(not(windows))]
-        { false }
+        {
+            false
+        }
     };
     let running = opened.lb.is_some() || opened.mic.is_some() || has_proc_loop;
     let lb_active = opened.lb.is_some() || has_proc_loop;
@@ -648,17 +699,27 @@ pub(crate) async fn api_live_start(
         let mut cap = st.capture.lock();
         // Preserve existing session_id if user switched device/app mid-session; create one if none active.
         if running && cap.active_session_id.is_none() {
-            if let Ok(new_sid) = st.store.lock().new_session("Live Session", &mode, unix_now()) {
+            if let Ok(new_sid) = st
+                .store
+                .lock()
+                .new_session("Live Session", &mode, unix_now())
+            {
                 cap.active_session_id = Some(new_sid);
             }
         }
         cap.loopback = opened.lb;
         cap.mic = opened.mic;
         #[cfg(windows)]
-        { cap.process_loopback = opened.pl; }
+        {
+            cap.process_loopback = opened.pl;
+        }
         cap.paused = false;
         cap.target_app = target_app_clean.clone();
-        cap.capture_mode = if running { capture_mode.clone() } else { "idle".into() };
+        cap.capture_mode = if running {
+            capture_mode.clone()
+        } else {
+            "idle".into()
+        };
         cap.last_loopback_device = req.loopback_device;
         cap.last_mic_device = req.mic_device;
         cap.last_include_mic = include_mic;
@@ -739,12 +800,23 @@ pub(crate) async fn api_live_resume(
     let (alive, need_reopen) = {
         let cap = st.capture.lock();
         let has_streams = capture_has_streams(&cap);
-        let dead = (cap.loopback.as_ref().map(|s| !s.is_alive()).unwrap_or(false))
+        let dead = (cap
+            .loopback
+            .as_ref()
+            .map(|s| !s.is_alive())
+            .unwrap_or(false))
             || ({
                 #[cfg(windows)]
-                { cap.process_loopback.as_ref().map(|s| !s.is_alive()).unwrap_or(false) }
+                {
+                    cap.process_loopback
+                        .as_ref()
+                        .map(|s| !s.is_alive())
+                        .unwrap_or(false)
+                }
                 #[cfg(not(windows))]
-                { false }
+                {
+                    false
+                }
             });
         (has_streams, !has_streams || dead)
     };
@@ -755,7 +827,12 @@ pub(crate) async fn api_live_resume(
             set_streams_paused(&cap, false);
             cap.paused = false;
             let seq = st.live_state_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            (cap.active_session_id, cap.target_app.clone(), cap.capture_mode.clone(), seq)
+            (
+                cap.active_session_id,
+                cap.target_app.clone(),
+                cap.capture_mode.clone(),
+                seq,
+            )
         };
         st.watchdog.heartbeat("audio_loopback", "healthy");
         return Json(json!({
@@ -775,7 +852,12 @@ pub(crate) async fn api_live_resume(
     let (sid, target_app, capture_mode, seq) = {
         let cap = st.capture.lock();
         let seq = st.live_state_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        (cap.active_session_id, cap.target_app.clone(), cap.capture_mode.clone(), seq)
+        (
+            cap.active_session_id,
+            cap.target_app.clone(),
+            cap.capture_mode.clone(),
+            seq,
+        )
     };
     if ok {
         st.watchdog.heartbeat("audio_loopback", "healthy");
@@ -795,7 +877,10 @@ pub(crate) async fn api_live_resume(
 
 /// End the live translation session cleanly (stops capture threads off-lock, saves transcript bundle).
 /// Loaded ASR & LLM models remain warm so starting the next session is instant!
-pub(crate) async fn api_live_stop(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn api_live_stop(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
@@ -853,9 +938,13 @@ pub(crate) async fn api_live_status(
     let cap = st.capture.lock();
     let has_proc_loop = {
         #[cfg(windows)]
-        { cap.process_loopback.is_some() }
+        {
+            cap.process_loopback.is_some()
+        }
         #[cfg(not(windows))]
-        { false }
+        {
+            false
+        }
     };
     let running = capture_has_streams(&cap);
     let paused = running && cap.paused;
@@ -895,7 +984,10 @@ pub(crate) async fn api_telemetry(
 
 // ── Live Subtitles & SQLite Persistence ──
 
-pub(crate) async fn api_state(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn api_state(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
@@ -905,7 +997,12 @@ pub(crate) async fn api_state(State(st): State<Arc<DaemonState>>, headers: Heade
     let (running, paused, session_id, target_app) = {
         let cap = st.capture.lock();
         let r = capture_has_streams(&cap);
-        (r, r && cap.paused, cap.active_session_id, cap.target_app.clone())
+        (
+            r,
+            r && cap.paused,
+            cap.active_session_id,
+            cap.target_app.clone(),
+        )
     };
     let eng = st.transcribe.status();
     Json(json!({
@@ -979,7 +1076,10 @@ pub(crate) struct ExportParams {
     pub(crate) format: Option<String>,
 }
 
-pub(crate) async fn api_sessions(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn api_sessions(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
@@ -1024,7 +1124,10 @@ pub(crate) async fn api_search(
     Json(json!({ "hits": hits })).into_response()
 }
 
-pub(crate) async fn api_app_rules(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn api_app_rules(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
@@ -1033,11 +1136,19 @@ pub(crate) async fn api_app_rules(State(st): State<Arc<DaemonState>>, headers: H
 
 // ── Windows DPAPI Credential Vault (OpenCode Multi-Provider) ──
 
-pub(crate) async fn api_vault_list(State(st): State<Arc<DaemonState>>, headers: HeaderMap) -> impl IntoResponse {
+pub(crate) async fn api_vault_list(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    let ids = st.vault.list_connected_ids().unwrap_or_default();
+    let mut ids = st.vault.list_connected_ids().unwrap_or_default();
+    for id in st.vault_v2.connected_provider_ids() {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
     Json(json!({ "connected": ids })).into_response()
 }
 
@@ -1049,8 +1160,35 @@ pub(crate) async fn api_vault_connect(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
+    let _ = st
+        .vault_v2
+        .upsert_account(engine_providers::AccountUpsertReq {
+            id: None,
+            provider_id: cred.provider_id.clone(),
+            label: Some("Default".into()),
+            auth_kind: Some(engine_providers::AuthKind::ApiKey),
+            api_key: Some(cred.api_key.clone()),
+            clear_key: false,
+            base_url: cred.base_url.clone(),
+            auth_header_mode: None,
+            setup_vars: None,
+            extra_headers: None,
+            default_models: cred.default_model.clone().map(|m| {
+                engine_providers::DefaultModelsByRole {
+                    translation: Some(m),
+                    ..Default::default()
+                }
+            }),
+            activate: Some(true),
+        });
     match st.vault.set_provider(&cred) {
-        Ok(()) => Json(json!({ "ok": true, "provider_id": cred.provider_id })).into_response(),
+        Ok(()) => {
+            st.emit_provider_event(
+                "credential.updated",
+                json!({ "provider_id": cred.provider_id }),
+            );
+            Json(json!({ "ok": true, "provider_id": cred.provider_id })).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": redact_secrets(&e.to_string()) })),
@@ -1067,8 +1205,13 @@ pub(crate) async fn api_vault_delete(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    let removed = st.vault.remove_provider(&id).unwrap_or(false);
-    Json(json!({ "ok": true, "removed": removed })).into_response()
+    let r1 = st.vault.remove_provider(&id).unwrap_or(false);
+    let r2 = st.vault_v2.remove_provider(&id).unwrap_or(false);
+    st.emit_provider_event(
+        "credential.updated",
+        json!({ "provider_id": id, "removed": r1 || r2 }),
+    );
+    Json(json!({ "ok": true, "removed": r1 || r2 })).into_response()
 }
 
 // ── Live Multi-Provider Translator ──
@@ -1110,10 +1253,25 @@ pub(crate) fn default_base_url(provider_id: &str) -> &'static str {
 }
 
 pub(crate) fn is_loopback_url(url: &str) -> bool {
-    let lower = url.to_ascii_lowercase();
-    lower.contains("://127.0.0.1")
-        || lower.contains("://localhost")
-        || lower.contains("://[::1]")
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    host.trim_end_matches('.').eq_ignore_ascii_case("localhost")
 }
 
 pub(crate) fn strip_thinking_tags(text: &str) -> String {
@@ -1148,7 +1306,10 @@ pub(crate) fn human_lang_name(code: &str) -> &str {
     }
 }
 
-pub(crate) async fn execute_translation(st: &DaemonState, req: &TranslateApiReq) -> Result<String, String> {
+pub(crate) async fn execute_translation(
+    st: &DaemonState,
+    req: &TranslateApiReq,
+) -> Result<String, String> {
     execute_translation_with_context(st, req, None, None).await
 }
 
@@ -1158,40 +1319,54 @@ pub(crate) async fn execute_translation_with_context(
     context_pairs: Option<&[(String, String)]>,
     preset_override: Option<&str>,
 ) -> Result<String, String> {
+    let pid = engine_providers::canonical_provider_alias(&req.provider_id);
     let stored = st.vault.get_provider(&req.provider_id).ok().flatten();
     let explicit_key = req.api_key.clone().filter(|s| !s.is_empty());
-    let local_llm_url = if req.provider_id == "local-gguf" {
+    let local_llm_url = if pid == "local-gguf" {
         st.llm_mgr.lock().base_url()
     } else {
         None
     };
-    let expected_base = local_llm_url
-        .clone()
-        .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()))
-        .unwrap_or_else(|| default_base_url(&req.provider_id).to_string());
     let override_base = req.base_url.clone().filter(|s| !s.trim().is_empty());
-    // Never send a stored vault API key to a caller-supplied override URL.
-    let api_key = if let Some(k) = explicit_key {
-        k
-    } else if let (Some(ov), Some(_)) = (&override_base, &stored) {
-        if !ov.trim().trim_end_matches('/').eq_ignore_ascii_case(expected_base.trim().trim_end_matches('/')) {
+    // Never send a stored vault API key to a caller-supplied override URL (v1 & v2 guard).
+    let v2_active = st.vault_v2.get_active_credential(&pid, &[], false);
+    let has_stored_key = stored
+        .as_ref()
+        .is_some_and(|c| !c.api_key.trim().is_empty())
+        || v2_active.as_ref().is_some_and(|c| {
+            !c.api_key.trim().is_empty()
+                || c.oauth.is_some()
+                || c.extra_headers
+                    .keys()
+                    .any(|k| engine_providers::is_sensitive_header(k))
+        })
+        || st.vault_v2.get_custom_provider(&pid).is_some_and(|c| {
+            c.extra_headers
+                .keys()
+                .any(|k| engine_providers::is_sensitive_header(k))
+        });
+    if explicit_key.is_none() && override_base.is_some() && has_stored_key {
+        let expected = local_llm_url
+            .clone()
+            .or_else(|| st.vault_v2.get_custom_provider(&pid).map(|c| c.base_url))
+            .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()))
+            .or_else(|| v2_active.as_ref().and_then(|c| c.base_url.clone()))
+            .or_else(|| {
+                st.catalog
+                    .get_provider(&pid)
+                    .and_then(|p| p.default_base_url)
+            });
+        let allowed = expected.as_deref().is_some_and(|ex| {
+            crate::providers_api::base_urls_equal(override_base.as_deref().unwrap_or(""), ex)
+        });
+        if !allowed {
             return Err("Refusing to send stored vault API key to a custom base_url; provide api_key explicitly.".into());
         }
-        stored.as_ref().map(|c| c.api_key.clone()).unwrap_or_default()
-    } else {
-        stored.as_ref().map(|c| c.api_key.clone()).unwrap_or_default()
-    };
-    let base_url = override_base.unwrap_or(expected_base);
-    let model = req
-        .model
-        .clone()
-        .filter(|s| !s.is_empty())
-        .or_else(|| stored.as_ref().and_then(|c| c.default_model.clone()))
-        .unwrap_or_else(|| "deepseek-flash".into());
+    }
 
     let src_name = human_lang_name(req.source_lang.as_deref().unwrap_or("auto"));
     let tgt_name = human_lang_name(&req.target_lang);
-    let (preset, custom_p, glossary_pairs, ctx_limit) = {
+    let (preset, custom_p, glossary_pairs, ctx_limit, variant_policy, tr_variant) = {
         let c = st.pipeline_cfg.lock();
         (
             preset_override
@@ -1201,6 +1376,8 @@ pub(crate) async fn execute_translation_with_context(
             c.custom_prompt.clone(),
             c.glossary_pairs.clone(),
             c.context_turns.min(12) as usize,
+            c.live_variant_policy.clone(),
+            c.translation_variant.clone(),
         )
     };
     let sys = live_pro::build_translation_system_prompt(
@@ -1211,110 +1388,55 @@ pub(crate) async fn execute_translation_with_context(
         Some(&custom_p),
         &glossary_pairs,
     );
-
-    let mut messages = Vec::new();
+    let mut chat_msgs = Vec::new();
     if let Some(ctx) = context_pairs.filter(|_| ctx_limit > 0) {
         let start = ctx.len().saturating_sub(ctx_limit);
         for (orig_c, tr_c) in &ctx[start..] {
-            messages.push(json!({ "role": "user", "content": orig_c }));
-            messages.push(json!({ "role": "assistant", "content": tr_c }));
+            chat_msgs.push(engine_providers::ChatMessage {
+                role: "user".into(),
+                content: orig_c.clone(),
+            });
+            chat_msgs.push(engine_providers::ChatMessage {
+                role: "assistant".into(),
+                content: tr_c.clone(),
+            });
         }
     }
-    messages.push(json!({ "role": "user", "content": req.text }));
-
-    let base = base_url.trim_end_matches('/');
-    if matches!(req.provider_id.as_str(), "anthropic" | "anthropic-compatible") {
-        let resp = st
-            .http
-            .post(format!("{base}/messages"))
-            .header("x-api-key", &api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&json!({
-                "model": model,
-                "max_tokens": 512,
-                "system": sys,
-                "messages": messages,
-            }))
-            .send()
-            .await
-            .map_err(|e| redact_secrets(&e.to_string()))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(format!(
-                "HTTP {status}: {}",
-                engine_core::redact_and_truncate(&body, engine_core::REDACT_MAX_ERROR_CHARS)
-            ));
-        }
-        let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-        let raw = v["content"][0]["text"].as_str().unwrap_or("");
-        return Ok(live_pro::clean_subtitle_translation(&req.text, raw, &req.target_lang));
-    }
-
-    let mut oai_messages = Vec::with_capacity(messages.len() + 1);
-    oai_messages.push(json!({ "role": "system", "content": sys }));
-    oai_messages.extend(messages);
-
-    let m_low = model.to_lowercase();
-    let is_gpt5 = m_low.starts_with("gpt-5") || m_low.starts_with("o1") || m_low.starts_with("o3") || m_low.starts_with("o4");
-    let mut body = json!({
-        "model": model,
-        "messages": oai_messages,
+    chat_msgs.push(engine_providers::ChatMessage {
+        role: "user".into(),
+        content: req.text.clone(),
     });
-    if is_gpt5 {
-        body["max_completion_tokens"] = json!(512);
-        if m_low.contains("mini") || m_low.contains("nano") {
-            body["reasoning_effort"] = json!("minimal");
-        } else if !m_low.starts_with('o') {
-            body["reasoning_effort"] = json!("none");
-        }
-    } else {
-        body["max_tokens"] = json!(512);
-        body["temperature"] = json!(0.25);
-    }
 
-    let client = if is_loopback_url(base) {
-        &st.local_http
-    } else {
-        &st.http
-    };
-    let mut builder = client.post(format!("{base}/chat/completions")).json(&body);
-    if !api_key.is_empty() {
-        builder = builder.bearer_auth(&api_key);
-    } else if matches!(req.provider_id.as_str(), "lmstudio" | "ollama" | "local-gguf") {
-        builder = builder.bearer_auth("lm-studio");
-    }
-    let resp = match builder.send().await {
-        Ok(r) => r,
-        Err(_first_err) if req.provider_id == "lmstudio" => {
-            // Headless auto-recovery: start LM Studio server & load model automatically
-            ensure_lmstudio_ready_and_loaded(st, base, &model).await?;
-            let mut retry = client.post(format!("{base}/chat/completions")).json(&body);
-            if !api_key.is_empty() {
-                retry = retry.bearer_auth(&api_key);
-            } else {
-                retry = retry.bearer_auth("lm-studio");
-            }
-            retry
-                .send()
-                .await
-                .map_err(|e| redact_secrets(&e.to_string()))?
-        }
-        Err(e) => return Err(redact_secrets(&e.to_string())),
-    };
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "HTTP {status}: {}",
-            engine_core::redact_and_truncate(&body, engine_core::REDACT_MAX_ERROR_CHARS)
-        ));
-    }
-    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let raw = v["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap_or("");
-    Ok(live_pro::clean_subtitle_translation(&req.text, raw, &req.target_lang))
+    let eff_model = req
+        .model
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| stored.as_ref().and_then(|c| c.default_model.clone()))
+        .unwrap_or_default();
+    let eff_key = explicit_key.or_else(|| stored.as_ref().map(|c| c.api_key.clone()));
+    let eff_base = override_base
+        .or(local_llm_url)
+        .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()));
+
+    let mref = engine_providers::ModelRef::new(&pid, eff_model).with_variant(tr_variant);
+    let outcome = crate::providers_api::execute_routed_text(
+        st,
+        "translate",
+        &mref,
+        sys,
+        chat_msgs,
+        None,
+        &variant_policy,
+        false,
+        eff_key.as_deref(),
+        eff_base.as_deref(),
+    )
+    .await?;
+    Ok(live_pro::clean_subtitle_translation(
+        &req.text,
+        &outcome.text,
+        &req.target_lang,
+    ))
 }
 
 pub(crate) async fn api_translate(
@@ -1340,7 +1462,11 @@ pub(crate) async fn api_translate(
             }
             Json(json!({ "ok": true, "translation": translated })).into_response()
         }
-        Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({ "ok": false, "error": err }))).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": err })),
+        )
+            .into_response(),
     }
 }
 
@@ -1453,7 +1579,10 @@ pub(crate) async fn api_pipeline_set(
         return code.into_response();
     }
     if !matches!(cfg.asr_tier.as_str(), "local" | "cloud-api" | "cloud-gpu")
-        || !matches!(cfg.translation_tier.as_str(), "local" | "cloud-api" | "cloud-gpu")
+        || !matches!(
+            cfg.translation_tier.as_str(),
+            "local" | "cloud-api" | "cloud-gpu"
+        )
     {
         return (
             StatusCode::BAD_REQUEST,
@@ -1622,11 +1751,7 @@ pub(crate) async fn api_worker_status(
         .as_ref()
         .map(|(_, h)| h.clone())
         .unwrap_or_else(probe_local_hardware);
-    let loaded_models: Vec<String> = eng_status
-        .model_id
-        .clone()
-        .into_iter()
-        .collect();
+    let loaded_models: Vec<String> = eng_status.model_id.clone().into_iter().collect();
     let health = json!({
         "ok": true,
         "engine": "transcribe.cpp (pure Rust)",

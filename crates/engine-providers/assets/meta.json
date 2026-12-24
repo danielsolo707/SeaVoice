@@ -1,0 +1,23 @@
+{
+  "schema_version": 2,
+  "source": "snapshot.txt",
+  "generated_at": "2026-12-24T10:41:02.238Z",
+  "sha256": "7d8c27e4e743c1e7fa65271a5e81a4c896bfc1e619fe1c001d3a1079527a1b0b",
+  "raw_bytes": 11827903,
+  "gz_bytes": 636665,
+  "provider_count": 341,
+  "model_count": 11957,
+  "api_endpoint_count": 15253,
+  "types": {
+    "chat": 10375,
+    "embedding": 296,
+    "image": 414,
+    "speech": 194,
+    "decision": 178,
+    "transcription": 175,
+    "video": 275,
+    "realtime": 50
+  },
+  "logo_count": 334,
+  "rejected_logos": 0
+}

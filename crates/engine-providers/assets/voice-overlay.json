@@ -1,0 +1,238 @@
+{
+  "deepgram": {
+    "id": "deepgram",
+    "name": "Deepgram",
+    "env": ["DEEPGRAM_API_KEY"],
+    "doc": "https://developers.deepgram.com/docs/models-languages-overview",
+    "models": {
+      "nova-3": {
+        "id": "nova-3",
+        "type": "transcription",
+        "name": "Nova-3",
+        "family": "nova",
+        "release_date": "2025-02-01",
+        "modalities": {
+          "input": ["audio/wav", "audio/mpeg", "audio/ogg", "audio/flac", "audio/webm", "audio/pcm"],
+          "output": ["text"]
+        },
+        "capabilities": { "tools": { "supported": false }, "reasoning": { "supported": false } },
+        "limit": { "context": 0, "output": 0 },
+        "cost": { "audio": { "input": { "unit": "minute", "price": 0.0043 } } },
+        "api": {
+          "transcriptions": { "base_url": "https://api.deepgram.com/v1" },
+          "realtime": { "base_url": "wss://api.deepgram.com/v1" }
+        },
+        "recommended_api": "realtime"
+      },
+      "nova-2": {
+        "id": "nova-2",
+        "type": "transcription",
+        "name": "Nova-2",
+        "family": "nova",
+        "release_date": "2023-11-01",
+        "modalities": {
+          "input": ["audio/wav", "audio/mpeg", "audio/ogg", "audio/flac", "audio/webm", "audio/pcm"],
+          "output": ["text"]
+        },
+        "capabilities": { "tools": { "supported": false }, "reasoning": { "supported": false } },
+        "limit": { "context": 0, "output": 0 },
+        "cost": { "audio": { "input": { "unit": "minute", "price": 0.0043 } } },
+        "api": {
+          "transcriptions": { "base_url": "https://api.deepgram.com/v1" },
+          "realtime": { "base_url": "wss://api.deepgram.com/v1" }
+        },
+        "recommended_api": "realtime"
+      },
+      "aura-2-thalia-en": {
+        "id": "aura-2-thalia-en",
+        "type": "speech",
+        "name": "Aura-2 Thalia (EN)",
+        "family": "aura",
+        "release_date": "2025-04-01",
+        "modalities": { "input": ["text"], "output": ["audio/mpeg", "audio/wav", "audio/pcm"] },
+        "capabilities": { "tools": { "supported": false }, "reasoning": { "supported": false } },
+        "limit": { "context": 2000, "output": 0 },
+        "cost": { "text": { "input": { "unit": "character", "price": 30.0 } } },
+        "api": { "speech": { "base_url": "https://api.deepgram.com/v1" } },
+        "recommended_api": "speech"
+      },
+      "aura-2-hermes-en": {
+        "id": "aura-2-hermes-en",
+        "type": "speech",
+        "name": "Aura-2 Hermes (EN)",
+        "family": "aura",
+        "release_date": "2025-04-01",
+        "modalities": { "input": ["text"], "output": ["audio/mpeg", "audio/wav", "audio/pcm"] },
+        "capabilities": { "tools": { "supported": false }, "reasoning": { "supported": false } },
+        "limit": { "context": 2000, "output": 0 },
+        "cost": { "text": { "input": { "unit": "character", "price": 30.0 } } },
+        "api": { "speech": { "base_url": "https://api.deepgram.com/v1" } },
+        "recommended_api": "speech"
+      }
+    }
+  },
+  "soniox": {
+    "id": "soniox",
+    "name": "Soniox",
+    "env": ["SONIOX_API_KEY"],
+    "doc": "https://soniox.com/docs/speech-to-text/get-started",
+    "models": {
+      "stt-rt-v6": {
+        "id": "stt-rt-v6",
+        "type": "transcription",
+        "name": "Soniox RT v6",
+        "family": "soniox-rt",
+        "release_date": "2025-09-01",
+        "modalities": {
+          "input": ["audio/pcm", "audio/wav", "audio/mpeg", "audio/ogg", "audio/flac"],
+          "output": ["text"]
+        },
+        "capabilities": { "tools": { "supported": false }, "reasoning": { "supported": false } },
+        "limit": { "context": 0, "output": 0 },
+        "cost": { "audio": { "input": { "unit": "minute", "price": 0.002 } } },
+        "api": { "realtime": { "base_url": "https://stt-rt.soniox.com" } },
+        "recommended_api": "realtime"
+      },
+      "stt-rt-preview": {
+        "id": "stt-rt-preview",
+        "type": "transcription",
+        "name": "Soniox RT Preview",
+        "family": "soniox-rt",
+        "release_date": "2025-05-01",
+        "modalities": {
+          "input": ["audio/pcm", "audio/wav"],
+          "output": ["text"]
+        },
+        "capabilities": { "tools": { "supported": false }, "reasoning": { "supported": false } },
+        "limit": { "context": 0, "output": 0 },
+        "cost": { "audio": { "input": { "unit": "minute", "price": 0.002 } } },
+        "api": { "realtime": { "base_url": "https://stt-rt.soniox.com" } },
+        "recommended_api": "realtime"
+      }
+    }
+  },
+  "assemblyai": {
+    "id": "assemblyai",
+    "name": "AssemblyAI",
+    "env": ["ASSEMBLYAI_API_KEY"],
+    "doc": "https://www.assemblyai.com/docs/speech-to-text/pre-recorded-audio",
+    "models": {
+      "universal-2": {
+        "id": "universal-2",
+        "type": "transcription",
+        "name": "Universal-2",
+        "family": "universal",
+        "release_date": "2024-10-01",
+        "modalities": {
+          "input": ["audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/flac", "audio/webm"],
+          "output": ["text"]
+        },
+        "capabilities": { "tools": { "supported": false }, "reasoning": { "supported": false } },
+        "limit": { "context": 0, "output": 0 },
+        "cost": { "audio": { "input": { "unit": "minute", "price": 0.0025 } } },
+        "api": { "transcriptions": { "base_url": "https://api.assemblyai.com/v2" } },
+        "recommended_api": "transcriptions"
+      },
+      "best": {
+        "id": "best",
+        "type": "transcription",
+        "name": "AssemblyAI Best",
+        "family": "universal",
+        "release_date": "2024-06-01",
+        "modalities": {
+          "input": ["audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/flac"],
+          "output": ["text"]
+        },
+        "capabilities": { "tools": { "supported": false }, "reasoning": { "supported": false } },
+        "limit": { "context": 0, "output": 0 },
+        "cost": { "audio": { "input": { "unit": "minute", "price": 0.0062 } } },
+        "api": { "transcriptions": { "base_url": "https://api.assemblyai.com/v2" } },
+        "recommended_api": "transcriptions"
+      },
+      "nano": {
+        "id": "nano",
+        "type": "transcription",
+        "name": "AssemblyAI Nano",
+        "family": "universal",
+        "release_date": "2024-06-01",
+        "modalities": {
+          "input": ["audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg", "audio/flac"],
+          "output": ["text"]
+        },
+        "capabilities": { "tools": { "supported": false }, "reasoning": { "supported": false } },
+        "limit": { "context": 0, "output": 0 },
+        "cost": { "audio": { "input": { "unit": "minute", "price": 0.002 } } },
+        "api": { "transcriptions": { "base_url": "https://api.assemblyai.com/v2" } },
+        "recommended_api": "transcriptions"
+      }
+    }
+  },
+  "cartesia": {
+    "id": "cartesia",
+    "name": "Cartesia",
+    "env": ["CARTESIA_API_KEY"],
+    "doc": "https://docs.cartesia.ai/build-with-cartesia/tts-models",
+    "models": {
+      "sonic-2": {
+        "id": "sonic-2",
+        "type": "speech",
+        "name": "Sonic 2",
+        "family": "sonic",
+        "release_date": "2025-03-01",
+        "modalities": { "input": ["text"], "output": ["audio/wav", "audio/pcm", "audio/mpeg"] },
+        "capabilities": { "tools": { "supported": false }, "reasoning": { "supported": false } },
+        "limit": { "context": 4000, "output": 0 },
+        "cost": { "text": { "input": { "unit": "character", "price": 40.0 } } },
+        "api": { "speech": { "base_url": "https://api.cartesia.ai" } },
+        "recommended_api": "speech"
+      },
+      "sonic-turbo": {
+        "id": "sonic-turbo",
+        "type": "speech",
+        "name": "Sonic Turbo",
+        "family": "sonic",
+        "release_date": "2025-06-01",
+        "modalities": { "input": ["text"], "output": ["audio/wav", "audio/pcm", "audio/mpeg"] },
+        "capabilities": { "tools": { "supported": false }, "reasoning": { "supported": false } },
+        "limit": { "context": 4000, "output": 0 },
+        "cost": { "text": { "input": { "unit": "character", "price": 40.0 } } },
+        "api": { "speech": { "base_url": "https://api.cartesia.ai" } },
+        "recommended_api": "speech"
+      }
+    }
+  },
+  "ollama": {
+    "id": "ollama",
+    "name": "Ollama (Local)",
+    "env": ["OLLAMA_API_KEY"],
+    "doc": "https://docs.ollama.com/api/openai-compatibility",
+    "models": {
+      "qwen2.5:7b": {
+        "id": "qwen2.5:7b",
+        "type": "chat",
+        "name": "Qwen 2.5 7B (Local)",
+        "family": "qwen",
+        "release_date": "2024-09-19",
+        "modalities": { "input": ["text"], "output": ["text"] },
+        "capabilities": { "tools": { "supported": true }, "reasoning": { "supported": false }, "temperature": true },
+        "limit": { "context": 32768, "output": 8192 },
+        "cost": { "text": { "input": { "price": 0 }, "output": { "price": 0 } } },
+        "api": { "chat-completions": { "base_url": "http://127.0.0.1:11434/v1" } },
+        "recommended_api": "chat-completions"
+      },
+      "qwen3:8b": {
+        "id": "qwen3:8b",
+        "type": "chat",
+        "name": "Qwen 3 8B (Local)",
+        "family": "qwen3",
+        "release_date": "2025-04-28",
+        "modalities": { "input": ["text"], "output": ["text"] },
+        "capabilities": { "tools": { "supported": true }, "reasoning": { "supported": true, "toggle": true }, "temperature": true },
+        "limit": { "context": 40960, "output": 16384 },
+        "cost": { "text": { "input": { "price": 0 }, "output": { "price": 0 } } },
+        "api": { "chat-completions": { "base_url": "http://127.0.0.1:11434/v1" } },
+        "recommended_api": "chat-completions"
+      }
+    }
+  }
+}

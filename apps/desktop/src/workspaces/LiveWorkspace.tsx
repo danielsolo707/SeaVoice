@@ -4,11 +4,13 @@ import { glassClass } from "@seavoice/sea-glass-kit"
 import { closeStalePartials, wrapCueText, type ComputeTier } from "@seavoice/protocol"
 import type { SettingsTab } from "../components/SettingsModal.js"
 import { GlassSelect, type GlassSelectOption } from "../components/GlassSelect.js"
+import { formatUsd } from "../components/providers/format.js"
 import {
-  DAEMON_BASE,
   DEFAULT_OVERLAY_PREFS,
   daemon,
+  onDaemonStreamOpen,
   setTauriOverlayClickthrough,
+  subscribeDaemonEvent,
   toggleTauriOverlay,
   type AudioAppSession,
   type AudioTelemetry,
@@ -17,6 +19,11 @@ import {
   type SessionSummary,
 } from "../lib/daemon.js"
 
+// Module-level snapshot so switching between Live & Compute tabs never flashes empty!
+let cachedFeedSnapshot: LiveCue[] = []
+let cachedListening = false
+let cachedPaused = false
+
 interface Props {
   t: (k: string) => string
   activeTier: ComputeTier
@@ -24,6 +31,7 @@ interface Props {
   onPipelineChanged?: (cfg: PipelineConfig) => void
   onOpenSettings?: (tab: SettingsTab) => void
   onOpenHub?: (tier: ComputeTier) => void
+  onOpenQuickSwitcher?: () => void
   onToast: (msg: string) => void
 }
 
@@ -31,8 +39,8 @@ export function LiveWorkspace(props: Props) {
   const tf = (k: string, vars: Record<string, string>) =>
     Object.entries(vars).reduce((acc, [name, v]) => acc.replaceAll(`{${name}}`, v), props.t(k))
   const [showMore, setShowMore] = createSignal(false)
-  const [listening, setListening] = createSignal(false)
-  const [paused, setPaused] = createSignal(false)
+  const [listening, setListening] = createSignal(cachedListening)
+  const [paused, setPaused] = createSignal(cachedPaused)
   const [toggleBusy, setToggleBusy] = createSignal(false)
   const [daemonOnline, setDaemonOnline] = createSignal(false)
   const [watchdogAlert, setWatchdogAlert] = createSignal<string | null>(null)
@@ -92,7 +100,7 @@ export function LiveWorkspace(props: Props) {
     dictate_paste_on_you: false,
   })
 
-  const [feed, setFeed] = createSignal<LiveCue[]>([])
+  const [feed, setFeed] = createSignal<LiveCue[]>(cachedFeedSnapshot)
   const [retranslatingId, setRetranslatingId] = createSignal<number | null>(null)
   const [liveMetrics, setLiveMetrics] = createSignal<{
     asrMs: number
@@ -101,6 +109,9 @@ export function LiveWorkspace(props: Props) {
     hits: number
     misses: number
   }>({ asrMs: 0, ttftMs: 0, mtMs: 0, hits: 0, misses: 0 })
+  const [failoverPill, setFailoverPill] = createSignal<string | null>(null)
+  const [todayCostUsd, setTodayCostUsd] = createSignal<number>(0)
+  let failoverTimer: ReturnType<typeof setTimeout> | undefined
 
   const refreshDiagnostics = async () => {
     const [d, ov] = await Promise.all([daemon.pipelineDiagnostics(), daemon.overlayPrefsGet()])
@@ -177,9 +188,16 @@ export function LiveWorkspace(props: Props) {
     let disposed = false
     let diagTimer: ReturnType<typeof setInterval> | undefined
     let silenceTimer: ReturnType<typeof setInterval> | undefined
-    let telEs: EventSource | undefined
-    let evEs: EventSource | undefined
+    let offOpen: (() => void) | undefined
+    let offTel: (() => void) | undefined
+    let offSub: (() => void) | undefined
+    let offProv: (() => void) | undefined
     let lastResetGen: number | null = null
+
+    const commitFeed = (next: LiveCue[]) => {
+      cachedFeedSnapshot = next
+      setFeed(next)
+    }
 
     const syncStateFromDaemon = async () => {
       const stateRes = await daemon.state()
@@ -193,9 +211,11 @@ export function LiveWorkspace(props: Props) {
       if (seq === null || seq >= lastStateSeq) {
         if (seq !== null) lastStateSeq = seq
         if (typeof stateRes.running === "boolean") {
+          cachedListening = stateRes.running
           setListening(stateRes.running)
         }
         if (typeof stateRes.paused === "boolean") {
+          cachedPaused = stateRes.paused
           setPaused(stateRes.paused)
           if (stateRes.paused) {
             setRmsLevel(0)
@@ -211,11 +231,11 @@ export function LiveWorkspace(props: Props) {
       const now = Date.now()
       if (serverGen !== null && (lastResetGen === null || serverGen !== lastResetGen)) {
         lastResetGen = serverGen
-        setFeed(serverLines.slice(-120).map((l) => ({ ...l, updated_at: now })))
+        commitFeed(serverLines.slice(-120).map((l) => ({ ...l, updated_at: now })))
         return
       }
       if (serverLines.length === 0) {
-        if (feed().length > 0) setFeed([])
+        if (feed().length > 0) commitFeed([])
         return
       }
       setFeed((prev) => {
@@ -239,7 +259,11 @@ export function LiveWorkspace(props: Props) {
           }
           return cur
         })
-        return changed ? merged : prev
+        if (changed) {
+          cachedFeedSnapshot = merged
+          return merged
+        }
+        return prev
       })
     }
 
@@ -271,98 +295,147 @@ export function LiveWorkspace(props: Props) {
       disposed = true
       if (diagTimer) clearInterval(diagTimer)
       if (silenceTimer) clearInterval(silenceTimer)
-      telEs?.close()
-      evEs?.close()
+      if (failoverTimer) clearTimeout(failoverTimer)
+      offOpen?.()
+      offTel?.()
+      offSub?.()
+      offProv?.()
       document.removeEventListener("visibilitychange", onVisibility)
       window.removeEventListener("keydown", onKey)
     })
 
-    void (async () => {
-      const h = await daemon.health()
-      if (disposed || !h?.ok) return
-      setDaemonOnline(true)
-      const [stRes, cfgRes, appsRes] = await Promise.all([
-        daemon.liveStatus(),
-        daemon.pipelineGet(),
-        daemon.audioApps(),
-        syncStateFromDaemon(),
-      ])
-      if (disposed) return
-      await refreshDiagnostics()
-      if (disposed) return
-      diagTimer = setInterval(() => {
-        void refreshDiagnostics()
-        void syncStateFromDaemon()
-      }, 4000)
-      // A partial cue abandoned by long silence closes itself instead of
-      // streaming forever; history stays in the feed.
-      silenceTimer = setInterval(() => {
-        setFeed((prev) =>
-          closeStalePartials(
-            prev.map((l) => ({ ...l, updated_at: l.updated_at ?? 0 })),
-            Date.now(),
-          ),
-        )
-      }, 1000)
-
-      if (stRes) {
+    // Fire state + diagnostics + single multiplexed SSE IMMEDIATELY (never blocked behind audioApps/health!).
+    void syncStateFromDaemon()
+    void refreshDiagnostics()
+    void daemon.health().then((h) => {
+      if (!disposed && h?.ok) setDaemonOnline(true)
+    })
+    void daemon.pipelineGet().then((cfgRes) => {
+      if (!disposed && cfgRes) {
+        setPipeCfg(cfgRes)
+        props.onPipelineChanged?.(cfgRes)
+      }
+    })
+    void daemon.audioApps().then((appsRes) => {
+      if (!disposed && appsRes?.apps) setAudioApps(appsRes.apps)
+    })
+    void daemon.liveStatus().then((stRes) => {
+      if (!disposed && stRes) {
         if (typeof stRes.state_seq === "number" && stRes.state_seq >= lastStateSeq) {
           lastStateSeq = stRes.state_seq
         }
+        cachedListening = stRes.running
+        cachedPaused = Boolean(stRes.paused)
         setListening(stRes.running)
         setPaused(Boolean(stRes.paused))
         if (stRes.target_app) setTargetApp(stRes.target_app)
       }
-      if (cfgRes) {
-        setPipeCfg(cfgRes)
-        props.onPipelineChanged?.(cfgRes)
-      }
-      if (appsRes?.apps) setAudioApps(appsRes.apps)
+    })
+    void daemon.usageSummary({ range: "today" }).then((u) => {
+      if (!disposed && u?.ok) setTodayCostUsd(u.summary.cost_usd ?? 0)
+    })
 
-      telEs = new EventSource(`${DAEMON_BASE}/api/telemetry`)
-      telEs.onmessage = (ev) => {
-        let tel: AudioTelemetry
-        try {
-          tel = JSON.parse(ev.data) as AudioTelemetry
-        } catch {
-          return
-        }
-        setRmsLevel(Math.min(100, Math.round(tel.rms * 350)))
-        if (typeof tel.dbfs === "number") setDbfs(Math.round(tel.dbfs))
-        if (typeof tel.peak_dbfs === "number") {
-          setPeakDbfs((prev) => Math.max(Math.round(tel.peak_dbfs!), prev - 1))
-        }
-        if (tel.device_name) setActiveDeviceName(tel.device_name)
-        setSpeaking(tel.speaking)
-      }
+    diagTimer = setInterval(() => {
+      void refreshDiagnostics()
+      void syncStateFromDaemon()
+    }, 4000)
 
-      evEs = new EventSource(`${DAEMON_BASE}/api/events`)
-      evEs.onopen = () => {
-        void syncStateFromDaemon()
+    silenceTimer = setInterval(() => {
+      setFeed((prev) =>
+        closeStalePartials(
+          prev.map((l) => ({ ...l, updated_at: l.updated_at ?? 0 })),
+          Date.now(),
+        ),
+      )
+    }, 1000)
+
+    offTel = subscribeDaemonEvent("telemetry", (raw) => {
+      let tel: AudioTelemetry
+      try {
+        tel = JSON.parse(raw) as AudioTelemetry
+      } catch {
+        return
       }
-      evEs.onmessage = (ev) => {
-        let parsed: LiveCue
-        try {
-          parsed = JSON.parse(ev.data) as LiveCue
-        } catch {
-          return
-        }
-        const line = { ...parsed, updated_at: Date.now() }
-        if (line.id === 0 && line.lang === "clear") {
-          setFeed([])
-          return
-        }
-        setFeed((prev) => {
-          const idx = prev.findIndex((x) => x.id === line.id)
-          if (idx >= 0) {
-            const copy = [...prev]
-            copy[idx] = line
-            return copy
+      setRmsLevel(Math.min(100, Math.round(tel.rms * 350)))
+      if (typeof tel.dbfs === "number") setDbfs(Math.round(tel.dbfs))
+      if (typeof tel.peak_dbfs === "number") {
+        setPeakDbfs((prev) => Math.max(Math.round(tel.peak_dbfs!), prev - 1))
+      }
+      if (tel.device_name) setActiveDeviceName(tel.device_name)
+      setSpeaking(tel.speaking)
+    })
+
+    offOpen = onDaemonStreamOpen(() => {
+      void syncStateFromDaemon()
+    })
+
+    offSub = subscribeDaemonEvent("subtitle", (raw) => {
+      let parsed: LiveCue
+      try {
+        parsed = JSON.parse(raw) as LiveCue
+      } catch {
+        return
+      }
+      const line = { ...parsed, updated_at: Date.now() }
+      if (line.id === 0 && line.lang === "clear") {
+        commitFeed([])
+        return
+      }
+      setFeed((prev) => {
+        const idx = prev.findIndex((x) => x.id === line.id)
+        const next = idx >= 0 ? prev.map((item, i) => (i === idx ? line : item)) : [...prev, line].slice(-120)
+        cachedFeedSnapshot = next
+        return next
+      })
+    })
+
+    offProv = subscribeDaemonEvent("provider", (raw) => {
+      try {
+        const payload = JSON.parse(raw) as Record<string, unknown>
+        if (!payload || typeof payload !== "object") return
+        // Backend events are flat objects: { type: <kind>, ts, ...payloadFields }.
+        // Keep a small tolerance for legacy nested { kind, data } / { type, data } payloads.
+        const nested =
+          payload.data && typeof payload.data === "object" && !Array.isArray(payload.data)
+            ? (payload.data as Record<string, unknown>)
+            : undefined
+        const kind = String(payload.type ?? payload.kind ?? "")
+        const field = (key: string): unknown =>
+          payload[key] !== undefined ? payload[key] : nested?.[key]
+
+        if (kind === "route.failover" || kind === "failover") {
+          if (field("rotating_account") === true && field("to") === undefined) {
+            const pid = field("provider_id")
+            const reason = field("reason")
+            setFailoverPill(
+              pid
+                ? `Account failover (${String(pid)}${reason ? `: ${String(reason)}` : ""})`
+                : "Account failover",
+            )
+          } else {
+            setFailoverPill(`Failover → ${String(field("to") ?? "fallback")}`)
           }
-          return [...prev, line].slice(-120)
-        })
+          if (failoverTimer) clearTimeout(failoverTimer)
+          failoverTimer = setTimeout(() => setFailoverPill(null), 6000)
+        } else if (kind === "budget.warning" || kind === "budget.exceeded") {
+          const exceeded = kind === "budget.exceeded" || field("exceeded") === true
+          setFailoverPill(exceeded ? "Budget cap reached" : "Budget warning (80%+ spent)")
+          if (failoverTimer) clearTimeout(failoverTimer)
+          failoverTimer = setTimeout(() => setFailoverPill(null), 8000)
+        } else if (kind === "rate_limit" || kind === "route.rate_limit") {
+          const pid = field("provider_id")
+          setFailoverPill(pid ? `Rate limited (${String(pid)})` : "Rate limited — retrying")
+          if (failoverTimer) clearTimeout(failoverTimer)
+          failoverTimer = setTimeout(() => setFailoverPill(null), 6000)
+        } else if (kind === "usage.updated") {
+          void daemon.usageSummary({ range: "today" }).then((u) => {
+            if (!disposed && u?.ok) setTodayCostUsd(u.summary.cost_usd ?? 0)
+          })
+        }
+      } catch {
+        /* ignore malformed event */
       }
-    })()
+    })
   })
 
   // Instant Start / Pause / Resume (keeps session, target app, device & loaded models warm!).
@@ -935,11 +1008,20 @@ export function LiveWorkspace(props: Props) {
             <button
               type="button"
               class={`${glassClass("gray", { button: true, ripple: true })} sv-badge sv-badge--btn`}
-              onClick={() => props.onOpenSettings?.("pipeline")}
-              title={props.t("set_tab_pipeline")}
+              onClick={() => (props.onOpenQuickSwitcher ? props.onOpenQuickSwitcher() : props.onOpenSettings?.("pipeline"))}
+              title="Hot-swap model, variant, or tone (Ctrl+K)"
             >
               {props.t("live_active_engine")}: {effectivePipe().translation_provider_id} · {effectivePipe().translation_model}
+              {effectivePipe().translation_variant ? `#${effectivePipe().translation_variant}` : ""}
+              {todayCostUsd() > 0 ? ` · ${formatUsd(todayCostUsd())}` : ""}
             </button>
+            <Show when={failoverPill()}>
+              {(msg) => (
+                <span class="sv-failover-pill" role="status" aria-live="polite">
+                  {msg()}
+                </span>
+              )}
+            </Show>
             <Show when={hasLiveMetrics()}>
               <span class="sv-metrics-pill sv-mono" title="Live translation latency & cache telemetry">
                 <Show when={liveMetrics().asrMs > 0}>

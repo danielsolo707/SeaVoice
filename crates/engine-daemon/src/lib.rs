@@ -19,15 +19,19 @@ mod handlers_extra;
 mod handlers_system;
 mod local_providers;
 mod mcp;
+mod providers_api;
 
 pub use auth::*;
-pub use mcp::*;
-pub use watchdog::{install_panic_hook, perform_recovery, BreakerState, CircuitBreaker, WatchdogState};
 pub(crate) use handlers_core::*;
 pub(crate) use handlers_extra::*;
 pub(crate) use handlers_system::*;
 pub use local_providers::DiscoveredLocalModel;
 pub(crate) use local_providers::*;
+pub use mcp::*;
+pub(crate) use providers_api::*;
+pub use watchdog::{
+    install_panic_hook, perform_recovery, BreakerState, CircuitBreaker, WatchdogState,
+};
 
 use axum::{
     extract::{Path as AxumPath, Query, Request, State},
@@ -37,10 +41,12 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
         Html, IntoResponse, Json, Response,
     },
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Router,
 };
-use engine_audio::{list_audio_devices, AudioDeviceInfo, AudioTelemetry, CaptureSession, CapturedSegment};
+use engine_audio::{
+    list_audio_devices, AudioDeviceInfo, AudioTelemetry, CaptureSession, CapturedSegment,
+};
 use engine_core::{
     redact_secrets, HypothesisBuffer, LanguageConsensusLock, LruTranslationCache, MaxSpeechMode,
     SpeakerChannel,
@@ -54,11 +60,10 @@ use engine_native_win::{
     set_system_audio_ducking, AppAwareRule, HardwareProfile, ProviderCredential, SecureVault,
 };
 use engine_storage::{render_markdown, render_srt, SeaVoiceStore};
+use features::{load_persisted_settings, save_persisted_settings};
 use futures_util::stream::Stream;
 use parking_lot::Mutex;
-use features::{load_persisted_settings, save_persisted_settings};
 use pipeline::{process_captured_segment, PipelineConfig};
-use worker_supervisor::{discover_llama_server, LocalLlmServerManager, WorkerRuntimeConfig};
 use qrcode::render::svg;
 use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
@@ -78,6 +83,7 @@ use std::{
 use tokio::sync::broadcast;
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use worker_supervisor::{discover_llama_server, LocalLlmServerManager, WorkerRuntimeConfig};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSubtitleLine {
@@ -219,8 +225,16 @@ pub fn sanitize_overlay_prefs(mut p: OverlayPrefs) -> OverlayPrefs {
         _ => "both".into(),
     };
     p.font_size = p.font_size.clamp(10, 56);
-    p.opacity = if p.opacity.is_finite() { p.opacity.clamp(0.1, 1.0) } else { 0.96 };
-    p.glass_tint = if p.glass_tint.is_finite() { p.glass_tint.clamp(0.0, 0.95) } else { 0.76 };
+    p.opacity = if p.opacity.is_finite() {
+        p.opacity.clamp(0.1, 1.0)
+    } else {
+        0.96
+    };
+    p.glass_tint = if p.glass_tint.is_finite() {
+        p.glass_tint.clamp(0.0, 0.95)
+    } else {
+        0.76
+    };
     p.auto_hide_sec = p.auto_hide_sec.min(120);
     p.original_color = sanitize_css_color(&p.original_color);
     p.translation_color = sanitize_css_color(&p.translation_color);
@@ -228,8 +242,14 @@ pub fn sanitize_overlay_prefs(mut p: OverlayPrefs) -> OverlayPrefs {
     p.translation_bg = sanitize_css_color(&p.translation_bg);
     p.original_font_size = p.original_font_size.map(|v| v.clamp(10, 48));
     p.translation_font_size = p.translation_font_size.map(|v| v.clamp(12, 56));
-    p.original_opacity = p.original_opacity.filter(|v| v.is_finite()).map(|v| v.clamp(0.15, 1.0));
-    p.translation_opacity = p.translation_opacity.filter(|v| v.is_finite()).map(|v| v.clamp(0.15, 1.0));
+    p.original_opacity = p
+        .original_opacity
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.15, 1.0));
+    p.translation_opacity = p
+        .translation_opacity
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.15, 1.0));
     p.overlay_x = p.overlay_x.map(|v| v.clamp(-8192, 16384));
     p.overlay_y = p.overlay_y.map(|v| v.clamp(-8192, 16384));
     p.overlay_w = p.overlay_w.map(|v| v.clamp(180, 4096));
@@ -279,10 +299,39 @@ pub struct DiagnosticEvent {
     pub fix_hint: Option<String>,
 }
 
+/// Build a redirect policy that blocks SSRF/metadata targets and caps redirect hops.
+/// `allow_loopback` is true only for the local HTTP client (local providers); the
+/// general cloud client must never be redirected to loopback endpoints.
+fn redirect_policy(allow_loopback: bool) -> reqwest::redirect::Policy {
+    const MAX_REDIRECTS: usize = 5;
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let url = attempt.url();
+        if !matches!(url.scheme(), "http" | "https") {
+            return attempt.error("blocked non-http redirect target");
+        }
+        let raw = url.as_str();
+        if engine_providers::is_ssrf_blocked_url(raw) {
+            return attempt
+                .error("blocked unsafe redirect target (metadata or link-local address)");
+        }
+        if !allow_loopback && crate::is_loopback_url(raw) {
+            return attempt.error("blocked redirect to loopback address");
+        }
+        attempt.follow()
+    })
+}
+
 pub struct DaemonState {
     pub data_dir: PathBuf,
     pub store: Mutex<SeaVoiceStore>,
     pub vault: SecureVault,
+    pub vault_v2: Arc<engine_providers::VaultV2>,
+    pub catalog: Arc<engine_providers::CatalogStore>,
+    pub oauth: Arc<engine_providers::OAuthManager>,
+    pub provider_events_tx: broadcast::Sender<Value>,
     pub models: LocalModelStore,
     pub http: reqwest::Client,
     pub local_http: reqwest::Client,
@@ -354,15 +403,18 @@ impl DaemonState {
         let (telemetry_tx, _) = broadcast::channel(64);
         let (segment_tx, _) = broadcast::channel(128);
         let (download_tx, _) = broadcast::channel(64);
+        let (provider_events_tx, _) = broadcast::channel(64);
         let http = reqwest::Client::builder()
             .user_agent("SeaVoice/0.1")
             .timeout(Duration::from_secs(20))
+            .redirect(redirect_policy(false))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         let local_http = reqwest::Client::builder()
             .user_agent("SeaVoice/0.1")
             .no_proxy()
             .timeout(Duration::from_secs(20))
+            .redirect(redirect_policy(true))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
@@ -386,8 +438,15 @@ impl DaemonState {
             .unwrap_or_else(|_| auth_token.chars().take(24).collect());
         let watchdog = WatchdogState::new(data_dir.clone());
         let unclean_prev = watchdog.unclean_exit_detected.load(Ordering::Relaxed);
+        let vault_v2 = Arc::new(engine_providers::VaultV2::open(&data_dir));
+        let catalog = Arc::new(engine_providers::CatalogStore::open(&data_dir, None));
+        let oauth = Arc::new(engine_providers::OAuthManager::new());
         let state = Arc::new(Self {
             vault: SecureVault::new(data_dir.join("vault.json")),
+            vault_v2,
+            catalog,
+            oauth,
+            provider_events_tx,
             models: LocalModelStore::new(data_dir.join("models")),
             data_dir,
             store: Mutex::new(store),
@@ -467,7 +526,10 @@ impl DaemonState {
                 "info",
                 "vulkan-sdk",
                 warn_msg.to_string(),
-                Some(format!("Official SDK: {}", live_pro::VULKAN_SDK_OFFICIAL_PAGE)),
+                Some(format!(
+                    "Official SDK: {}",
+                    live_pro::VULKAN_SDK_OFFICIAL_PAGE
+                )),
                 Some("Open Local AI → Prerequisites to manage GPU & runtime setup.".into()),
             );
         }
@@ -491,9 +553,13 @@ impl DaemonState {
             let cap = self.capture.lock();
             cap.loopback.is_some() || cap.mic.is_some() || {
                 #[cfg(windows)]
-                { cap.process_loopback.is_some() }
+                {
+                    cap.process_loopback.is_some()
+                }
                 #[cfg(not(windows))]
-                { false }
+                {
+                    false
+                }
             }
         };
         let eng = self.transcribe.status();
@@ -538,9 +604,13 @@ impl DaemonState {
             let mut cap = self.capture.lock();
             let active = cap.loopback.is_some() || cap.mic.is_some() || {
                 #[cfg(windows)]
-                { cap.process_loopback.is_some() }
+                {
+                    cap.process_loopback.is_some()
+                }
                 #[cfg(not(windows))]
-                { false }
+                {
+                    false
+                }
             };
             if let Some(mut old) = cap.loopback.take() {
                 old.stop();
@@ -577,14 +647,17 @@ impl DaemonState {
         // 6. Release any LM Studio model/server that SeaVoice itself started or loaded
         //    (bounded timeout so exit can never hang if lms.exe stalls).
         let lm_model = self.lmstudio_model_loaded_by_us.lock().take();
-        let stop_lm_server = self.lmstudio_server_started_by_us.swap(false, Ordering::SeqCst);
+        let stop_lm_server = self
+            .lmstudio_server_started_by_us
+            .swap(false, Ordering::SeqCst);
         if lm_model.is_some() || stop_lm_server {
             if let Some(lms) = discover_lms_cli() {
                 if let Some(m) = lm_model {
                     let _ = run_lms_hidden_timeout(&lms, &["unload", &m], Duration::from_secs(4));
                 }
                 if stop_lm_server {
-                    let _ = run_lms_hidden_timeout(&lms, &["server", "stop"], Duration::from_secs(4));
+                    let _ =
+                        run_lms_hidden_timeout(&lms, &["server", "stop"], Duration::from_secs(4));
                 }
             }
         }
@@ -712,9 +785,11 @@ pub fn spawn_live_pipeline(state: Arc<DaemonState>) {
                 break;
             }
             if !state.watchdog.pipeline_breaker.lock().allow() {
-                state
-                    .watchdog
-                    .mark_error("pipeline", "crashed", "Pipeline circuit breaker open; waiting for cooldown");
+                state.watchdog.mark_error(
+                    "pipeline",
+                    "crashed",
+                    "Pipeline circuit breaker open; waiting for cooldown",
+                );
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
@@ -740,7 +815,9 @@ pub fn spawn_live_pipeline(state: Arc<DaemonState>) {
                         "error",
                         "watchdog",
                         msg,
-                        Some(format!("Circuit breaker: {bstate:?}, retry in {backoff_ms}ms")),
+                        Some(format!(
+                            "Circuit breaker: {bstate:?}, retry in {backoff_ms}ms"
+                        )),
                         Some("SeaVoice restarted the live pipeline automatically.".into()),
                     );
                     state.watchdog.record_recovery("pipeline");
@@ -878,7 +955,6 @@ pub fn spawn_worker_watchdog(state: Arc<DaemonState>) {
     });
 }
 
-
 fn unix_now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -886,20 +962,28 @@ fn unix_now() -> f64 {
         .unwrap_or(0.0)
 }
 
-
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     // CORS is restricted to the same origin allowlist the guard enforces
     // (Tauri webview + localhost + optional LAN). Never Any: with Any, any
     // website could read daemon responses, not just send requests.
     let allow_lan = state.allow_lan;
     let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _parts| {
-            origin
-                .to_str()
-                .map(|o| origin_allowed(o, allow_lan))
-                .unwrap_or(false)
-        }))
-        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
+        .allow_origin(AllowOrigin::predicate(
+            move |origin: &HeaderValue, _parts| {
+                origin
+                    .to_str()
+                    .map(|o| origin_allowed(o, allow_lan))
+                    .unwrap_or(false)
+            },
+        ))
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
@@ -920,6 +1004,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/live/resume", post(api_live_resume))
         .route("/api/live/stop", post(api_live_stop))
         .route("/api/live/status", get(api_live_status))
+        .route("/api/stream", get(providers_api::api_stream_mux))
         .route("/api/telemetry", get(api_telemetry))
         .route("/api/state", get(api_state))
         .route("/api/publish", post(api_publish))
@@ -931,29 +1016,99 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/vault/providers", get(api_vault_list))
         .route("/api/vault/connect", post(api_vault_connect))
         .route("/api/vault/providers/{id}", delete(api_vault_delete))
+        .route("/api/catalog/status", get(api_catalog_status))
+        .route("/api/catalog/refresh", post(api_catalog_refresh))
+        .route("/api/catalog/providers", get(api_catalog_providers))
+        .route(
+            "/api/catalog/providers/{id}",
+            get(api_catalog_provider_detail),
+        )
+        .route(
+            "/api/catalog/providers/{id}/models",
+            get(api_catalog_provider_models),
+        )
+        .route("/api/catalog/models/search", get(api_catalog_models_search))
+        .route(
+            "/api/vault/v2/accounts",
+            get(api_vault_v2_list).post(api_vault_v2_upsert),
+        )
+        .route(
+            "/api/vault/v2/accounts/{id}",
+            delete(api_vault_v2_delete).patch(api_vault_v2_patch),
+        )
+        .route(
+            "/api/vault/v2/accounts/{id}/activate",
+            post(api_vault_v2_activate),
+        )
+        .route(
+            "/api/providers/custom",
+            get(api_custom_providers_list).post(api_custom_provider_create),
+        )
+        .route(
+            "/api/providers/custom/{id}",
+            put(api_custom_provider_update).delete(api_custom_provider_delete),
+        )
+        .route("/api/providers/test", post(api_provider_test))
+        .route(
+            "/api/providers/discover-models",
+            post(api_provider_discover_models),
+        )
+        .route("/api/providers/config/export", get(api_providers_export))
+        .route("/api/providers/config/import", post(api_providers_import))
+        .route("/api/providers/events", get(api_providers_events))
+        .route("/api/oauth/presets", get(api_oauth_presets))
+        .route("/api/oauth/start", post(api_oauth_start))
+        .route("/api/oauth/status/{attempt}", get(api_oauth_status))
+        .route("/api/oauth/paste", post(api_oauth_paste))
+        .route("/api/oauth/cancel/{attempt}", post(api_oauth_cancel))
+        .route(
+            "/api/models/prefs",
+            get(api_model_prefs_get).put(api_model_prefs_put),
+        )
+        .route("/api/models/prefs/bulk", post(api_model_prefs_bulk))
+        .route("/api/usage/summary", get(api_usage_summary))
+        .route("/api/usage/events", get(api_usage_events))
         .route("/api/translate", post(api_translate))
         .route("/api/lookup", post(api_lookup))
         .route("/api/anki/test", post(api_anki_test))
         .route("/api/anki/add", post(api_anki_add))
-        .route("/api/pipeline/config", get(api_pipeline_get).post(api_pipeline_set))
+        .route(
+            "/api/pipeline/config",
+            get(api_pipeline_get).post(api_pipeline_set),
+        )
         .route("/api/pipeline/diagnostics", get(api_pipeline_diagnostics))
         .route("/api/local/providers", get(api_local_providers))
-        .route("/api/local/providers/connect", post(api_local_provider_connect))
-        .route("/api/local/providers/unload", post(api_local_provider_unload))
+        .route(
+            "/api/local/providers/connect",
+            post(api_local_provider_connect),
+        )
+        .route(
+            "/api/local/providers/unload",
+            post(api_local_provider_unload),
+        )
         .route("/api/local/bootstrap", post(api_local_bootstrap))
         .route("/api/asr/load", post(api_asr_load))
         .route("/api/asr/unload", post(api_asr_unload))
         .route("/api/diagnostics/logs", get(api_diagnostics_logs))
         .route("/api/diagnostics/clear", post(api_diagnostics_clear))
-        .route("/api/overlay/prefs", get(api_overlay_prefs_get).post(api_overlay_prefs_set))
+        .route(
+            "/api/overlay/prefs",
+            get(api_overlay_prefs_get).post(api_overlay_prefs_set),
+        )
         .route("/api/models/installed", get(api_models_installed))
         .route("/api/models/catalog", get(api_models_catalog))
         .route("/api/models/download", post(api_models_download))
-        .route("/api/models/install-runtime", post(api_models_install_runtime))
+        .route(
+            "/api/models/install-runtime",
+            post(api_models_install_runtime),
+        )
         .route("/api/models/cancel/{id}", post(api_models_cancel))
         .route("/api/models/progress", get(api_models_progress))
         .route("/api/audio/duck", post(api_audio_duck))
-        .route("/api/system/autostart", get(api_autostart_get).post(api_autostart_set))
+        .route(
+            "/api/system/autostart",
+            get(api_autostart_get).post(api_autostart_set),
+        )
         .route("/api/system/pick-file", post(api_system_pick_file))
         .route("/api/llm/status", get(api_llm_status))
         .route("/api/llm/start", post(api_llm_start))
@@ -966,7 +1121,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/models/add-file", post(api_models_add_file))
         .route("/api/models/custom/{id}", delete(api_models_delete_custom))
         .route("/api/system/prereqs", get(api_system_prereqs))
-        .route("/api/system/install-vulkan", post(api_system_install_vulkan))
+        .route(
+            "/api/system/install-vulkan",
+            post(api_system_install_vulkan),
+        )
         .route("/api/system/install-vad", post(api_system_install_vad))
         .route("/api/translate/benchmark", post(api_translate_benchmark))
         .route("/api/system/memory", get(api_system_memory))
@@ -986,7 +1144,6 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .layer(cors)
         .with_state(state)
 }
-
 
 pub fn clear_live_subtitles(st: &DaemonState) {
     st.recent.lock().clear();
@@ -1026,9 +1183,13 @@ pub fn toggle_live_capture_quick(st: &DaemonState) -> bool {
     let mut cap = st.capture.lock();
     let has_streams = cap.loopback.is_some() || cap.mic.is_some() || {
         #[cfg(windows)]
-        { cap.process_loopback.is_some() }
+        {
+            cap.process_loopback.is_some()
+        }
         #[cfg(not(windows))]
-        { false }
+        {
+            false
+        }
     };
     if has_streams {
         let next_paused = !cap.paused;
@@ -1070,7 +1231,11 @@ pub fn toggle_live_capture_quick(st: &DaemonState) -> bool {
         cap.paused = false;
         cap.capture_mode = "wasapi-loopback".into();
         if cap.active_session_id.is_none() {
-            if let Ok(sid) = st.store.lock().new_session("Live Session", "live", unix_now()) {
+            if let Ok(sid) = st
+                .store
+                .lock()
+                .new_session("Live Session", "live", unix_now())
+            {
                 cap.active_session_id = Some(sid);
             }
         }
@@ -1122,7 +1287,6 @@ pub async fn serve(addr: SocketAddr, state: Arc<DaemonState>) -> std::io::Result
     axum::serve(listener, build_router(state)).await
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1167,7 +1331,9 @@ mod tests {
             "https://attacker.example.com",
             "http://127.0.0.1:8890"
         ));
-        assert!(worker_target_blocked("http://169.254.169.254/latest/meta-data"));
+        assert!(worker_target_blocked(
+            "http://169.254.169.254/latest/meta-data"
+        ));
         assert!(worker_target_blocked("http://metadata.google.internal/"));
         assert!(worker_target_blocked("file:///etc/passwd"));
         assert!(!worker_target_blocked("http://127.0.0.1:8890"));
@@ -1176,10 +1342,7 @@ mod tests {
 
     #[test]
     fn daemon_token_is_stable_per_install() {
-        let dir = std::env::temp_dir().join(format!(
-            "seavoice-token-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("seavoice-token-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let first = load_or_create_daemon_token(&dir);
         let second = load_or_create_daemon_token(&dir);
@@ -1192,14 +1355,26 @@ mod tests {
     #[test]
     fn mcp_stdio_tools_search_and_return_markdown() {
         let store = SeaVoiceStore::open_in_memory().unwrap();
-        let sid = store.new_session("Architecture Review", "meetings", 500.0).unwrap();
+        let sid = store
+            .new_session("Architecture Review", "meetings", 500.0)
+            .unwrap();
         store
-            .add_entry(sid, 501.0, 2.0, "you", "fa", "تست سیستم MCP", "Testing MCP server")
+            .add_entry(
+                sid,
+                501.0,
+                2.0,
+                "you",
+                "fa",
+                "تست سیستم MCP",
+                "Testing MCP server",
+            )
             .unwrap();
 
-        let list =
-            handle_mcp_request(&store, &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+        let list = handle_mcp_request(
+            &store,
+            &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        );
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
 
         let search = handle_mcp_request(
             &store,
@@ -1316,7 +1491,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-
     #[tokio::test]
     async fn settings_persist_across_reopen() {
         let dir = std::env::temp_dir().join(format!("seavoice_p5_{}", std::process::id()));
@@ -1325,7 +1499,6 @@ mod tests {
             let st = DaemonState::new(Some(db.clone()), false).unwrap();
             st.pipeline_cfg.lock().vocabulary = "SeaVoicePersistToken".into();
             features::save_persisted_settings(&st);
-
         }
         // Re-open DaemonState from same directory and verify settings persisted cleanly
         let st2 = DaemonState::new(Some(db), false).unwrap();
@@ -1421,7 +1594,10 @@ mod tests {
         );
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].id, "qwen2.5-7b-instruct");
-        assert_eq!(parsed[0].display_name.as_deref(), Some("Qwen2.5 7B Instruct"));
+        assert_eq!(
+            parsed[0].display_name.as_deref(),
+            Some("Qwen2.5 7B Instruct")
+        );
         assert_eq!(parsed[0].quantization.as_deref(), Some("Q3_K_L"));
 
         srv.abort();
@@ -1504,8 +1680,17 @@ mod tests {
             c.translation_model = "mock".into();
             c.streaming = true;
         }
+        // Target zh: the mixed Persian/CJK/emoji payload exercises split UTF-8
+        // without tripping the CJK-leak guard (which only applies to non-CJK targets).
         let (tr, _, _) = live_pro::translate_with_streaming_and_context(
-            &st, 1, "them", "Hello", "en", "fa", &[], "",
+            &st,
+            1,
+            "them",
+            "Hello",
+            "en",
+            "zh",
+            &[],
+            "",
         )
         .await
         .unwrap();
@@ -1523,11 +1708,21 @@ mod tests {
         st.translation_cache.lock().clear();
         chunks_sent.store(0, Ordering::Relaxed);
         let loop_res = live_pro::translate_with_streaming_and_context(
-            &st, 2, "them", "Loop test", "en", "fa", &[], "",
+            &st,
+            2,
+            "them",
+            "Loop test",
+            "en",
+            "fa",
+            &[],
+            "",
         )
         .await;
         assert!(loop_res.is_err());
-        assert!(chunks_sent.load(Ordering::Relaxed) < 25, "outer SSE loop did not abort early");
+        assert!(
+            chunks_sent.load(Ordering::Relaxed) < 25,
+            "outer SSE loop did not abort early"
+        );
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -1535,7 +1730,8 @@ mod tests {
 
     #[tokio::test]
     async fn vault_key_never_leaks_to_override_base_url_and_export_keeps_full_session() {
-        let dir = std::env::temp_dir().join(format!("seavoice_vault_export_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("seavoice_vault_export_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let st = DaemonState::new(Some(dir.join("db.sqlite")), false).unwrap();
         let cred: ProviderCredential = serde_json::from_value(json!({
@@ -1556,7 +1752,10 @@ mod tests {
             publish: Some(false),
         };
         let err = execute_translation(&st, &req).await.unwrap_err();
-        assert!(err.contains("Refusing to send stored vault API key"), "unexpected error: {err}");
+        assert!(
+            err.contains("Refusing to send stored vault API key"),
+            "unexpected error: {err}"
+        );
 
         for i in 1..=260u64 {
             st.record_and_broadcast_timed(
@@ -1640,12 +1839,52 @@ mod tests {
             "/api/vault/providers",
             "/api/diagnostics/logs",
             "/api/pipeline/config",
+            "/api/pipeline/diagnostics",
+            "/api/catalog/providers",
+            "/api/catalog/models/search",
+            "/api/local/providers",
+            "/api/oauth/status/example",
+            "/api/stream",
+            "/api/providers/events",
+            "/api/models/progress",
         ] {
-            let r = client.get(format!("http://{local_addr}{path}")).send().await.unwrap();
-            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "expected 401 on local {path}");
+            let r = client
+                .get(format!("http://{local_addr}{path}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "expected 401 on local {path}"
+            );
+        }
+        for path in [
+            "/api/stream",
+            "/api/providers/events",
+            "/api/models/progress",
+        ] {
+            assert_eq!(
+                client
+                    .get(format!(
+                        "http://{local_addr}{path}?token={}",
+                        local_tok.trim()
+                    ))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::OK,
+                "authenticated EventSource route should accept the per-install query token: {path}"
+            );
         }
         assert_eq!(
-            client.get(format!("http://{local_addr}/api/state")).send().await.unwrap().status(),
+            client
+                .get(format!("http://{local_addr}/api/state"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
             StatusCode::OK
         );
         assert_eq!(
@@ -1671,11 +1910,21 @@ mod tests {
             let _ = axum::serve(lan_listener, build_router(lan_st)).await;
         });
         assert_eq!(
-            client.get(format!("http://{lan_addr}/api/health")).send().await.unwrap().status(),
+            client
+                .get(format!("http://{lan_addr}/api/health"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
             StatusCode::OK
         );
         assert_eq!(
-            client.get(format!("http://{lan_addr}/api/state")).send().await.unwrap().status(),
+            client
+                .get(format!("http://{lan_addr}/api/state"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
@@ -1726,23 +1975,59 @@ mod tests {
             target: "سی‌ویس".into(),
         }];
         let k_base = live_pro::translation_cache_key(
-            "lmstudio", "qwen2.5-7b", "en", "fa", "anime", "casual", "Rust", &g, "Hello",
+            "lmstudio",
+            "qwen2.5-7b",
+            "en",
+            "fa",
+            "anime",
+            "casual",
+            "Rust",
+            &g,
+            "Hello",
         );
         let k_model = live_pro::translation_cache_key(
-            "lmstudio", "qwen3-14b", "en", "fa", "anime", "casual", "Rust", &g, "Hello",
+            "lmstudio",
+            "qwen3-14b",
+            "en",
+            "fa",
+            "anime",
+            "casual",
+            "Rust",
+            &g,
+            "Hello",
         );
         let k_prompt = live_pro::translation_cache_key(
-            "lmstudio", "qwen2.5-7b", "en", "fa", "anime", "formal", "Rust", &g, "Hello",
+            "lmstudio",
+            "qwen2.5-7b",
+            "en",
+            "fa",
+            "anime",
+            "formal",
+            "Rust",
+            &g,
+            "Hello",
         );
         let k_vocab = live_pro::translation_cache_key(
-            "lmstudio", "qwen2.5-7b", "en", "fa", "anime", "casual", "Go", &g, "Hello",
+            "lmstudio",
+            "qwen2.5-7b",
+            "en",
+            "fa",
+            "anime",
+            "casual",
+            "Go",
+            &g,
+            "Hello",
         );
         assert_ne!(k_base, k_model);
         assert_ne!(k_base, k_prompt);
         assert_ne!(k_base, k_vocab);
 
         assert_eq!(
-            live_pro::clean_subtitle_translation("Hello", "<think>hmm</think>Translation: \"سلام دنيا و كتاب\"", "fa"),
+            live_pro::clean_subtitle_translation(
+                "Hello",
+                "<think>hmm</think>Translation: \"سلام دنيا و كتاب\"",
+                "fa"
+            ),
             "سلام دنیا و کتاب"
         );
         assert_eq!(
@@ -1754,11 +2039,32 @@ mod tests {
             "\"بدو!\""
         );
 
-        let fa_sys = live_pro::build_translation_system_prompt("daily", "English", "Persian (Farsi)", None, None, &[]);
+        let fa_sys = live_pro::build_translation_system_prompt(
+            "daily",
+            "English",
+            "Persian (Farsi)",
+            None,
+            None,
+            &[],
+        );
         assert!(fa_sys.contains("ZWNJ") && fa_sys.contains("ی, ک"));
-        let zh_sys = live_pro::build_translation_system_prompt("daily", "English", "Chinese", None, None, &[]);
+        let zh_sys = live_pro::build_translation_system_prompt(
+            "daily",
+            "English",
+            "Chinese",
+            None,
+            None,
+            &[],
+        );
         assert!(zh_sys.contains("CJK formatting"));
-        let en_sys = live_pro::build_translation_system_prompt("daily", "Persian (Farsi)", "English", None, None, &[]);
+        let en_sys = live_pro::build_translation_system_prompt(
+            "daily",
+            "Persian (Farsi)",
+            "English",
+            None,
+            None,
+            &[],
+        );
         assert!(!en_sys.contains("ZWNJ") && !en_sys.contains("CJK formatting"));
     }
 
@@ -1821,7 +2127,14 @@ mod tests {
             c.streaming = true;
         }
         let (tr1, _, cached1) = live_pro::translate_with_streaming_and_context(
-            &st, 1, "them", "Hello world", "en", "fa", &[], "",
+            &st,
+            1,
+            "them",
+            "Hello world",
+            "en",
+            "fa",
+            &[],
+            "",
         )
         .await
         .unwrap();
@@ -1830,7 +2143,14 @@ mod tests {
         assert_eq!(st.translate_cache_misses.load(Ordering::Relaxed), 1);
 
         let (tr2, _, cached2) = live_pro::translate_with_streaming_and_context(
-            &st, 2, "them", "Hello world", "en", "fa", &[], "",
+            &st,
+            2,
+            "them",
+            "Hello world",
+            "en",
+            "fa",
+            &[],
+            "",
         )
         .await
         .unwrap();
@@ -1856,7 +2176,14 @@ mod tests {
             .map(|i| (format!("Turn {i}"), format!("نوبت {i}")))
             .collect();
         let (tr3, _, cached3) = live_pro::translate_with_streaming_and_context(
-            &st, 3, "them", "Yes, I agree", "en", "fa", &ctx_turns, "",
+            &st,
+            3,
+            "them",
+            "Yes, I agree",
+            "en",
+            "fa",
+            &ctx_turns,
+            "",
         )
         .await
         .unwrap();
@@ -1880,9 +2207,18 @@ mod tests {
         let _ = execute_translation_with_context(&st, &tech_req, None, Some("technical"))
             .await
             .unwrap();
-        let sys_after = captured_msgs.lock()[0]["content"].as_str().unwrap_or("").to_string();
-        assert!(sys_after.contains("technical meetings"), "expected technical system prompt, got: {sys_after}");
-        assert!(!sys_after.contains("StylePreset:"), "preset leaked into glossary: {sys_after}");
+        let sys_after = captured_msgs.lock()[0]["content"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        assert!(
+            sys_after.contains("technical meetings"),
+            "expected technical system prompt, got: {sys_after}"
+        );
+        assert!(
+            !sys_after.contains("StylePreset:"),
+            "preset leaked into glossary: {sys_after}"
+        );
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);

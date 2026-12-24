@@ -6,7 +6,7 @@
 
 ### Pure-Rust Real-Time Live Subtitle Translation · Native `transcribe.cpp` · 21 Pinned GGUF Models · Movie Glass Overlay
 
-**A fast, focused Windows desktop live-translation studio built with Rust, Tauri v2, SolidJS, authentic [Sea Glass UI](https://github.com/danielsolo707/sea-glass-ui), pure-Rust [`transcribe.cpp`](https://github.com/anomalyco/transcribe.cpp) + Silero VAD v6.2 (zero Python!), headless LM Studio auto-connect, and 35+ encrypted Cloud APIs.**
+**A fast, focused Windows desktop live-translation studio built with Rust, Tauri v2, SolidJS, authentic [Sea Glass UI](https://github.com/danielsolo707/sea-glass-ui), pure-Rust [`transcribe.cpp`](https://github.com/anomalyco/transcribe.cpp) + Silero VAD v6.2 (zero Python runtime!), headless LM Studio auto-connect, and a 341-provider cloud catalog with OAuth, multi-account DPAPI Vault v2 & usage budgets.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-45c9c1.svg?style=flat-square)](LICENSE)
 [![Engine: Pure Rust](https://img.shields.io/badge/Speech%20Engine-transcribe.cpp%20(Pure%20Rust)-e5845e.svg?style=flat-square)](crates/engine-transcribe/)
@@ -43,7 +43,7 @@ Most live subtitle apps either force you into slow Python/Electron bundles eatin
 | **Model Integrity & Catalog** | **21 pinned Hex GGUF models** + SHA-256 receipts + resumable `.gguf.partial` | Unverified HF snapshots |
 | **Local Cache Interop** | **Read-only reuse of `%LOCALAPPDATA%\hex\models\`** + HF cache scan + `Add model file...` | Duplicate multi-GB downloads |
 | **Local LLM Translation** | **Headless LM Studio auto-start & auto-load** (`lms`) + Ollama / `llama-server` | Manual server setup |
-| **Cloud Translation / ASR** | **35+ OpenCode Cloud Providers** encrypted via **Windows DPAPI** | Single vendor lock-in |
+| **Cloud Translation / ASR** | **341 providers / 11,957 models** (embedded models.dev v2 catalog) · multi-account **DPAPI Vault v2** · OAuth presets · custom endpoints | Single vendor lock-in |
 | **Right-to-Left (Persian/Arabic)** | **First-class native RTL + BiDi** (`Vazirmatn` + `dir="auto"`) | Broken punctuation / LTR only |
 | **GPU Prerequisite UX** | **In-app Vulkan SDK probe, warning, resumable LunarG downloader & `winget` launcher** | Cryptic build/runtime failures |
 
@@ -53,7 +53,7 @@ Most live subtitle apps either force you into slow Python/Electron bundles eatin
 
 Inspired by and directly matching [**Hex**](https://github.com/anomalyco/hex)'s native architecture (`anomalyco/transcribe.cpp` v0.6.0):
 
-- **Zero Python Processes**: Speech-to-text and Voice Activity Detection run entirely in-process inside the Rust daemon via `crates/engine-transcribe`; the repository contains no Python code at all (the legacy GPU worker was deleted in v0.2.0). Typical RAM use measured in real use is **~42 MB**.
+- **No Runtime Python**: Speech-to-text and Voice Activity Detection run entirely in-process inside the Rust daemon via `crates/engine-transcribe`; the app requires no Python runtime or subprocesses (the legacy GPU worker was deleted in v0.2.0; the only Python file in the repository is the optional developer-only icon-generation script `scripts/gen_app_icon.py`). Typical RAM use measured in real use is **~42 MB**.
 - **21 Pinned GGUF Models**: Exact HuggingFace repo, commit revision, byte size, SHA-256 hash, speed/accuracy benchmarks, and Hex's exact `choices_for_language(lang)` 3-column comparison matrix (`Parakeet Unified English`, `Qwen3-ASR 0.6B / 1.7B`, `Whisper large-v3-turbo`, `Cohere Transcribe 2`, `GigaAM v3`, `Granite Speech 5`, and more).
 - **Silero VAD v6.2 GGUF (`1.2 MB`)**: Ultra-fast speech gate drops silence, music, and digital noise before calling ASR (`MIN_SPEECH_MS = 160`, `THRESHOLD = 0.4`).
 - **Read-Only Shared Hex Cache**: Models already verified in `%LOCALAPPDATA%\hex\models\` appear immediately as **`Shared from Hex`** without re-downloading or modifying Hex's directory.
@@ -77,29 +77,32 @@ Inspired by and directly matching [**Hex**](https://github.com/anomalyco/hex)'s 
 ```mermaid
 flowchart TB
     subgraph UI["Layer 1: Tauri v2 + SolidJS + Authentic Sea Glass UI"]
-        MAIN["Focused Studio Window\n(Live · Compute & Models · 5-Tab Settings + Ctrl+K Search)"]
+        MAIN["Focused Studio Window\n(Live · Compute & Models · 5-Tab Settings + Ctrl+K Quick Switcher)"]
         PICKER["Hex-Style 21-Model Picker (Portal)\n(3-Col Compare · All 21 Models · Add model file... · Integrity)"]
         OVL["Movie Glass Overlay\n(Draggable · Click-Through · Day/Dusk Sync · BiDi RTL)"]
         WEB["OBS Browser Source (SSE) & LAN Mobile QR Companion"]
     end
 
-    subgraph RUST["Layer 2: Native Rust Engine Daemon (Zero Python!)"]
+    subgraph RUST["Layer 2: Native Rust Engine Daemon (Zero Python Runtime!)"]
         AUD["engine-audio (cpal WASAPI)\nLoopback + Mic · 16kHz Resampler · Adaptive VAD · Peak Meter"]
         ASR["engine-transcribe (transcribe.cpp v0.6.0)\n21 Pinned GGUFs · Silero VAD v6.2 · GGUF Header Scanner · SHA-256 Downloader"]
         CORE["engine-core\nLocalAgreement-2 · Consensus Lock · Hallucination Filter · Redactor"]
-        WIN["engine-native-win (Pure WinRT / COM / Win32)\nCoreAudio Per-App Sessions · Movie Hotkeys · DPAPI Vault · Win32 Dialogs"]
-        DB["engine-storage\nSQLite WAL + FTS5 BM25 · SRT/VTT/JSONL/TXT Export · MCP stdio"]
+        PROV["engine-providers (models.dev v2 catalog)\n341 Providers · 11,957 Models · Multi-Account DPAPI Vault v2 · OAuth PKCE/Device · Budgets"]
+        WIN["engine-native-win (Pure WinRT / COM / Win32)\nCoreAudio Per-App Sessions · Movie Hotkeys · DPAPI · Win32 Dialogs"]
+        DB["engine-storage\nSQLite WAL + FTS5 BM25 · Usage/Cost Ledger · SRT/VTT/JSONL/TXT Export · MCP stdio"]
     end
 
     subgraph MESH["Layer 3: Translation Backends"]
         T1["Local LLM\nHeadless LM Studio (lms) · Ollama · llama-server GGUF"]
-        T2["Cloud APIs (OpenCode Registry)\n35+ Providers · DPAPI Vault · Automatic Fallback"]
+        T2["Cloud APIs (models.dev catalog)\n341 Providers · OAuth / API Keys · Automatic Fallback"]
     end
 
     UI <-->|"HTTP / SSE / Tauri IPC"| RUST
     RUST <-->|"Local HTTP SSE Streaming"| T1
-    RUST <-->|"HTTPS (Clean Headers + Fallback)"| T2
+    RUST <-->|"HTTPS (Clean Headers + SSRF Guard + Fallback)"| T2
 ```
+
+**Cloud Provider Engine (`crates/engine-providers`)**: embeds the **models.dev v2 catalog** (**341 providers**, **11,957 models**, **15,253 API endpoints**, **334 validated monochrome SVG logos**) plus a voice overlay; multi-account **DPAPI Vault v2** (lossless v1 migration, 429/402 cooldown rotation); OAuth 2.0 presets (OpenRouter PKCE, ChatGPT browser/device, GitHub Copilot, GitLab, xAI, Poe, DigitalOcean); multi-protocol request/SSE handling; SSRF-guarded custom OpenAI/Anthropic-compatible endpoints; usage-cost ledger with session/daily budget caps and Privacy Mode.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete crate map, REST/SSE API contract, SQLite FTS5 schema, and security model.
 
@@ -160,15 +163,24 @@ SeaVoice consumes [`danielsolo707/sea-glass-ui`](https://github.com/danielsolo70
 
 ```powershell
 # TypeScript typecheck, package tests & production UI build
-bun x tsc --noEmit
-bun test packages/
-bun run --cwd apps/desktop build
+bun run typecheck
+bun run test:ts
+bun run build:ui
 
 # Automated Sea Glass UI compliance audit
-node scripts/audit-seaglass.mjs
+bun run audit:seaglass
 
-# Pure-Rust workspace unit tests
-cargo test -p engine-core -p engine-audio -p engine-native-win -p engine-transcribe -p engine-daemon
+# Pure-Rust workspace unit & integration tests
+# (includes engine-providers, engine-storage, engine-local-models & transcribe.cpp)
+cargo test --workspace --exclude seavoice-desktop
+
+# Desktop (Tauri) compile check
+cargo check -p seavoice-desktop
+
+# Headless Golden Eval suite (static check or full suite against the built daemon)
+bun run eval:golden --static-only
+cargo build -p seavoice-cli
+bun run eval:golden --bin target/debug/seavoice.exe
 ```
 
 ---
@@ -180,6 +192,9 @@ seavoice serve --addr 127.0.0.1:8787              # Headless daemon + OBS Source
 seavoice serve --addr 0.0.0.0:8787 --allow-lan    # Enable LAN Mobile QR Companion
 seavoice mcp                                      # Read-only stdio MCP server for local transcripts
 seavoice search "keyword"                         # BM25 FTS5 full-text search
+seavoice catalog providers --modality chat        # Browse embedded models.dev v2 catalog
+seavoice auth list                                # List DPAPI Vault v2 accounts (redacted hints only)
+seavoice usage --range today                      # Cloud token, audio & estimated USD usage summary
 ```
 
 ---
@@ -190,7 +205,7 @@ SeaVoice is licensed under the **MIT License** ([LICENSE](LICENSE)).
 
 - [**sea-glass-ui**](https://github.com/danielsolo707/sea-glass-ui) (MIT) — Optical frosted glass design system, rooms, Dusk mode & Web Audio Foley.
 - [**transcribe.cpp**](https://github.com/anomalyco/transcribe.cpp) & [**Hex**](https://github.com/anomalyco/hex) (MIT) — Pure-Rust GGML speech inference, Silero VAD v6.2, pinned GGUF catalog & model comparison UX.
-- [**OpenCode**](https://github.com/anomalyco/opencode) & [**models.dev**](https://github.com/anomalyco/models.dev) (MIT) — Multi-provider AI engine & live model catalog.
+- [**OpenCode**](https://github.com/anomalyco/opencode) & [**models.dev**](https://github.com/anomalyco/models.dev) (MIT) — Multi-provider engine patterns & embedded models.dev v2 model catalog.
 - [**LiveTranslate**](https://github.com/danielsolo707/SeaVoice) — Inspiration for streaming movie subtitles, presets, and overlay interaction patterns.
 
 ---

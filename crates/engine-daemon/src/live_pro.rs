@@ -6,7 +6,7 @@
 //! - Pure-Rust single-process RSS & GPU VRAM memory monitor
 
 use crate::{DaemonState, LiveSubtitleLine};
-use engine_core::{detect_repetition_loop, redact_secrets};
+use engine_core::{detect_repetition_loop, redact_secrets, translation_leaks_cjk};
 use engine_local_models::{chunk_exceeds_cap, download_lock_for, READ_TIMEOUT};
 use engine_transcribe::catalog::{build_catalog_status_reports, models_root};
 use engine_transcribe::{
@@ -131,7 +131,8 @@ pub async fn download_asr_model_native(
 
     match res {
         Ok(path) => {
-            let mb = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+            let mb =
+                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
             st.log_event(
                 "info",
                 "download",
@@ -155,7 +156,10 @@ pub async fn download_asr_model_native(
                 "download",
                 format!("Download failed for '{model_id}'"),
                 Some(redact_secrets(&e)),
-                Some("Check internet/VPN access to huggingface.co or hf-mirror.com and click Retry.".into()),
+                Some(
+                    "Check internet/VPN access to huggingface.co or hf-mirror.com and click Retry."
+                        .into(),
+                ),
             );
         }
     }
@@ -244,6 +248,14 @@ pub fn build_translation_system_prompt(
     };
 
     let mut out = base;
+    // Rules shared by every preset (custom included): live segmentation cuts
+    // lines mid-sentence and small local models like to echo the source script.
+    if !src_name.eq_ignore_ascii_case(tgt_name) {
+        out.push_str(&format!(
+            "\n- Write the entire line in {tgt_name}. Never copy {src_name} words or characters into the output (transliterate names instead).\n\
+             - A line may be a fragment cut mid-sentence by live audio segmentation (the recognizer may still add a final period). Translate only what is there as a natural fragment; do not invent the missing part and do not repeat text from earlier lines."
+        ));
+    }
     let tgt_low = tgt_name.to_ascii_lowercase();
     if tgt_low.contains("persian") || tgt_low.contains("farsi") {
         out.push_str("\nPersian orthography: use standard Persian letters (ی, ک instead of Arabic ي, ك), proper half-space (ZWNJ, e.g. نمی‌خواهم، می‌رود), and natural spoken Persian subtitle phrasing.");
@@ -282,7 +294,16 @@ pub fn clean_subtitle_translation(original: &str, raw: &str, target_lang: &str) 
     let mut s = crate::strip_thinking_tags(raw);
     let orig_trim = original.trim();
     let orig_low = orig_trim.to_ascii_lowercase();
-    for prefix in ["translation:", "subtitle:", "output:", "ترجمه:", "译文：", "译文:", "訳：", "訳:"] {
+    for prefix in [
+        "translation:",
+        "subtitle:",
+        "output:",
+        "ترجمه:",
+        "译文：",
+        "译文:",
+        "訳：",
+        "訳:",
+    ] {
         if s.to_ascii_lowercase().starts_with(prefix) && !orig_low.starts_with(prefix) {
             s = s[prefix.len()..].trim().to_string();
             break;
@@ -331,8 +352,9 @@ pub fn translation_cache_key(
     original: &str,
 ) -> String {
     use sha2::{Digest, Sha256};
-    let glossary_json = serde_json::to_string(&crate::pipeline::sanitize_glossary_pairs(glossary_pairs))
-        .unwrap_or_default();
+    let glossary_json =
+        serde_json::to_string(&crate::pipeline::sanitize_glossary_pairs(glossary_pairs))
+            .unwrap_or_default();
     let mut hasher = Sha256::new();
     for field in [
         provider_id.trim(),
@@ -351,66 +373,19 @@ pub fn translation_cache_key(
     format!("{digest}|{}", original.trim())
 }
 
-fn process_sse_line_bytes(
-    line_bytes: &[u8],
-    raw_acc: &mut String,
-    st: &DaemonState,
-    utterance_id: u64,
-    speaker: &str,
-    original: &str,
-    source_lang: &str,
-    target_lang: &str,
-    t0: Instant,
-    ttft_recorded: &mut bool,
-    last_emit: &mut Instant,
-) -> bool {
-    let line = String::from_utf8_lossy(line_bytes).trim().to_string();
-    let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-        return false;
-    };
-    if data == "[DONE]" || data.is_empty() {
-        return false;
-    }
-    if let Ok(val) = serde_json::from_str::<Value>(data) {
-        if let Some(delta) = val["choices"][0]["delta"]["content"].as_str() {
-            raw_acc.push_str(delta);
-            let cleaned = clean_subtitle_translation(original, raw_acc, target_lang);
-            if detect_repetition_loop(&cleaned) {
-                st.log_event(
-                    "warn",
-                    "translate",
-                    "Stopped streaming translation due to model repetition loop",
-                    Some(cleaned.chars().take(120).collect()),
-                    Some("Try lowering temperature or switching translation model.".into()),
-                );
-                return true;
-            }
-            if !cleaned.is_empty() {
-                if !*ttft_recorded {
-                    *ttft_recorded = true;
-                    st.last_translate_ttft_ms.store(
-                        t0.elapsed().as_millis() as u64,
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                }
-                if last_emit.elapsed() >= Duration::from_millis(65) {
-                    *last_emit = Instant::now();
-                    let _ = st.tx.send(LiveSubtitleLine {
-                        id: utterance_id,
-                        speaker: speaker.into(),
-                        original: original.to_string(),
-                        translation: cleaned,
-                        lang: source_lang.to_string(),
-                        partial: true,
-                    });
-                }
-            }
-        }
-    }
-    false
-}
+// ── 3. Real SSE Streaming Translation (routed through `engine-providers`) ──
 
-// ── 3. Real SSE Streaming Translation with Multi-Turn Context, LRU Cache & Repetition Guard ──
+/// Error prefix carrying a best-effort (mostly target-language) translation when the
+/// model leaked source-script characters even after a retry. The live pipeline still
+/// tries the fallback chain first and only shows this text if nothing better exists.
+pub const WRONG_SCRIPT_ERR_PREFIX: &str = "WRONG_SCRIPT_BEST_EFFORT:";
+
+pub fn best_effort_from_err(err: &str) -> Option<String> {
+    err.strip_prefix(WRONG_SCRIPT_ERR_PREFIX)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
 
 pub async fn translate_with_streaming_and_context(
     st: &DaemonState,
@@ -424,8 +399,9 @@ pub async fn translate_with_streaming_and_context(
 ) -> Result<(String, u64, bool), String> {
     let cfg = st.pipeline_cfg.lock().clone();
     let preset = cfg.prompt_preset.clone();
+    let pid = engine_providers::canonical_provider_alias(&cfg.translation_provider_id);
     let cache_key = translation_cache_key(
-        &cfg.translation_provider_id,
+        &pid,
         &cfg.translation_model,
         &source_lang.to_lowercase(),
         &target_lang.to_lowercase(),
@@ -443,53 +419,6 @@ pub async fn translate_with_streaming_and_context(
     st.translate_cache_misses
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    // If streaming disabled or Anthropic protocol, use standard sync path WITH dialogue context.
-    if !cfg.streaming || matches!(cfg.translation_provider_id.as_str(), "anthropic" | "anthropic-compatible") {
-        let t0 = Instant::now();
-        let req = crate::TranslateApiReq {
-            provider_id: cfg.translation_provider_id.clone(),
-            model: Some(cfg.translation_model.clone()),
-            base_url: None,
-            api_key: None,
-            text: original.to_string(),
-            source_lang: Some(source_lang.to_string()),
-            target_lang: target_lang.to_string(),
-            glossary: Some(glossary.to_string()),
-            publish: Some(false),
-        };
-        let out = crate::execute_translation_with_context(st, &req, Some(context_pairs), None).await?;
-        if detect_repetition_loop(&out) {
-            return Err("Model entered a repetition loop (RepetitionError)".into());
-        }
-        let elapsed = t0.elapsed().as_millis() as u64;
-        st.last_translate_ms
-            .store(elapsed, std::sync::atomic::Ordering::Relaxed);
-        st.last_translate_ttft_ms
-            .store(elapsed, std::sync::atomic::Ordering::Relaxed);
-        st.translation_cache.lock().put(cache_key, out.clone());
-        return Ok((out, elapsed, false));
-    }
-
-    let stored = st.vault.get_provider(&cfg.translation_provider_id).ok().flatten();
-    let api_key = stored.as_ref().map(|c| c.api_key.clone()).unwrap_or_default();
-    let local_llm_url = if cfg.translation_provider_id == "local-gguf" {
-        st.llm_mgr.lock().base_url()
-    } else {
-        None
-    };
-    let base_url = local_llm_url
-        .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()))
-        .unwrap_or_else(|| crate::default_base_url(&cfg.translation_provider_id).to_string());
-    let base = base_url.trim_end_matches('/');
-    let model = if !cfg.translation_model.trim().is_empty() {
-        cfg.translation_model.clone()
-    } else {
-        stored
-            .as_ref()
-            .and_then(|c| c.default_model.clone())
-            .unwrap_or_else(|| "qwen2.5-7b-instruct".into())
-    };
-
     let src_name = crate::human_lang_name(source_lang);
     let tgt_name = crate::human_lang_name(target_lang);
     let sys = build_translation_system_prompt(
@@ -501,164 +430,126 @@ pub async fn translate_with_streaming_and_context(
         &cfg.glossary_pairs,
     );
 
-    let mut messages = vec![json!({ "role": "system", "content": sys })];
+    let mut messages = Vec::new();
     let max_ctx = cfg.context_turns.min(12) as usize;
     if max_ctx > 0 && !context_pairs.is_empty() {
         let start = context_pairs.len().saturating_sub(max_ctx);
         for (orig_c, tr_c) in &context_pairs[start..] {
-            messages.push(json!({ "role": "user", "content": orig_c }));
-            messages.push(json!({ "role": "assistant", "content": tr_c }));
+            messages.push(engine_providers::ChatMessage {
+                role: "user".into(),
+                content: orig_c.clone(),
+            });
+            messages.push(engine_providers::ChatMessage {
+                role: "assistant".into(),
+                content: tr_c.clone(),
+            });
         }
     }
-    messages.push(json!({ "role": "user", "content": original }));
-
-    let m_low = model.to_lowercase();
-    let is_gpt5 = m_low.starts_with("gpt-5") || m_low.starts_with("o1") || m_low.starts_with("o3") || m_low.starts_with("o4");
-    let mut body = json!({
-        "model": model,
-        "messages": messages,
-        "stream": true,
+    messages.push(engine_providers::ChatMessage {
+        role: "user".into(),
+        content: original.to_string(),
     });
-    if is_gpt5 {
-        body["max_completion_tokens"] = json!(512);
-    } else {
-        body["max_tokens"] = json!(512);
-        body["temperature"] = json!(0.22);
-    }
 
-    let client = if crate::is_loopback_url(base) {
-        &st.local_http
-    } else {
-        &st.http
-    };
-
-    let t0 = Instant::now();
-    let mut builder = client
-        .post(format!("{base}/chat/completions"))
-        .timeout(Duration::from_secs(20))
-        .json(&body);
-    if !api_key.is_empty() {
-        builder = builder.bearer_auth(&api_key);
-    } else if matches!(
-        cfg.translation_provider_id.as_str(),
-        "lmstudio" | "ollama" | "local-gguf"
-    ) {
-        builder = builder.bearer_auth("lm-studio");
-    }
-
-    let resp = match builder.send().await {
-        Ok(r) => r,
-        Err(_e) if cfg.translation_provider_id == "lmstudio" => {
-            crate::ensure_lmstudio_ready_and_loaded(st, base, &model).await?;
-            client
-                .post(format!("{base}/chat/completions"))
-                .timeout(Duration::from_secs(20))
-                .bearer_auth("lm-studio")
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| redact_secrets(&e.to_string()))?
-        }
-        Err(e) => return Err(redact_secrets(&e.to_string())),
-    };
-
-    if !resp.status().is_success() {
-        let code = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "HTTP {code}: {}",
-            engine_core::redact_and_truncate(&text, engine_core::REDACT_MAX_ERROR_CHARS)
-        ));
-    }
-
-    let start_gen = st.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
-    let mut stream = resp.bytes_stream();
-    let mut raw_acc = String::new();
-    let mut raw_sse_buf: Vec<u8> = Vec::new();
-    let mut last_emit = Instant::now();
-    let mut ttft_recorded = false;
-    let mut aborted_loop = false;
-    let mut reset_cancelled = false;
-
-    'stream: loop {
-        if st.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != start_gen {
-            reset_cancelled = true;
-            break 'stream;
-        }
-        let next_chunk = match tokio::time::timeout(Duration::from_secs(12), stream.next()).await {
-            Ok(Some(c)) => c,
-            Ok(None) => break 'stream,
-            Err(_) => {
-                drop(stream);
-                return Err("Streaming translation stalled (>12s without next token)".into());
-            }
-        };
-        let bytes = next_chunk.map_err(|e| redact_secrets(&e.to_string()))?;
-        raw_sse_buf.extend_from_slice(&bytes);
-
-        while let Some(nl) = raw_sse_buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = raw_sse_buf.drain(..=nl).collect();
-            if process_sse_line_bytes(
-                &line_bytes,
-                &mut raw_acc,
-                st,
-                utterance_id,
-                speaker,
-                original,
-                source_lang,
-                target_lang,
-                t0,
-                &mut ttft_recorded,
-                &mut last_emit,
-            ) {
-                aborted_loop = true;
-                break 'stream;
-            }
-        }
-    }
-    drop(stream);
-
-    if reset_cancelled {
-        return Err("cancelled by live reset".into());
-    }
-    if aborted_loop {
-        return Err("Model entered a repetition loop (RepetitionError)".into());
-    }
-    // Flush a final SSE `data:` line even when the upstream stream ends without a trailing `\n`.
-    if !raw_sse_buf.is_empty()
-        && process_sse_line_bytes(
-            &raw_sse_buf,
-            &mut raw_acc,
-            st,
-            utterance_id,
-            speaker,
-            original,
-            source_lang,
-            target_lang,
-            t0,
-            &mut ttft_recorded,
-            &mut last_emit,
-        )
-    {
-        return Err("Model entered a repetition loop (RepetitionError)".into());
-    }
-
-    let final_clean = clean_subtitle_translation(original, &raw_acc, target_lang);
+    let mref = engine_providers::ModelRef::new(&pid, cfg.translation_model.clone())
+        .with_variant(cfg.translation_variant.clone());
+    let stream_ctx = cfg
+        .streaming
+        .then_some((utterance_id, speaker, original, target_lang));
+    // Also honor legacy v1 vault credentials seamlessly during transition.
+    let v1_key = st
+        .vault
+        .get_provider(&cfg.translation_provider_id)
+        .ok()
+        .flatten()
+        .map(|c| c.api_key)
+        .filter(|s| !s.is_empty());
+    let v1_base = st
+        .vault
+        .get_provider(&cfg.translation_provider_id)
+        .ok()
+        .flatten()
+        .and_then(|c| c.base_url);
+    let messages_retry = messages.clone();
+    let sys_retry = format!(
+        "{sys}\n\nIMPORTANT: your previous answer contained {src_name} characters. Answer again with the translation written ONLY in {tgt_name}, using no {src_name} characters at all."
+    );
+    let outcome = crate::providers_api::execute_routed_text(
+        st,
+        "live_translate",
+        &mref,
+        sys,
+        messages,
+        stream_ctx,
+        &cfg.live_variant_policy,
+        true,
+        v1_key.as_deref(),
+        v1_base.as_deref(),
+    )
+    .await?;
+    let mut final_clean = clean_subtitle_translation(original, &outcome.text, target_lang);
     if final_clean.is_empty() {
-        return Err("Empty streaming translation response".into());
+        return Err("Empty translation response".into());
     }
     if detect_repetition_loop(&final_clean) {
         return Err("Model entered a repetition loop (RepetitionError)".into());
     }
-    let elapsed = t0.elapsed().as_millis() as u64;
-    st.last_translate_ms
-        .store(elapsed, std::sync::atomic::Ordering::Relaxed);
-    if !ttft_recorded {
-        st.last_translate_ttft_ms
-            .store(elapsed, std::sync::atomic::Ordering::Relaxed);
+    let mut outcome = outcome;
+    if translation_leaks_cjk(target_lang, &final_clean) {
+        // Small local models (e.g. 7B) sometimes paraphrase in the source
+        // language or leave a source word inside the line. Retry once with a
+        // stricter instruction before handing over to the fallback chain.
+        let first_try = final_clean.clone();
+        let retry = crate::providers_api::execute_routed_text(
+            st,
+            "live_translate",
+            &mref,
+            sys_retry,
+            messages_retry,
+            stream_ctx,
+            &cfg.live_variant_policy,
+            true,
+            v1_key.as_deref(),
+            v1_base.as_deref(),
+        )
+        .await;
+        let retry_clean = retry
+            .as_ref()
+            .map(|o| clean_subtitle_translation(original, &o.text, target_lang))
+            .unwrap_or_default();
+        if !retry_clean.is_empty()
+            && !detect_repetition_loop(&retry_clean)
+            && !translation_leaks_cjk(target_lang, &retry_clean)
+        {
+            final_clean = retry_clean;
+            if let Ok(o) = retry {
+                outcome = o;
+            }
+        } else {
+            // Prefer a line that is mostly in the target language over the raw
+            // original if every fallback fails too.
+            let best = [retry_clean, first_try]
+                .into_iter()
+                .filter(|s| !s.is_empty() && !detect_repetition_loop(s))
+                .min_by_key(|s| engine_core::count_cjk(s));
+            let mostly_target = best.as_ref().is_some_and(|s| {
+                let total = s.chars().filter(|c| c.is_alphanumeric()).count().max(1);
+                let cjk = engine_core::count_cjk(s);
+                cjk * 4 <= total
+            });
+            return Err(match best.filter(|_| mostly_target) {
+                Some(b) => format!("{WRONG_SCRIPT_ERR_PREFIX}{b}"),
+                None => format!("Translation came back in the source script instead of {tgt_name}"),
+            });
+        }
     }
-    st.translation_cache.lock().put(cache_key, final_clean.clone());
-    Ok((final_clean, elapsed, false))
+    st.last_translate_ms
+        .store(outcome.latency_ms, std::sync::atomic::Ordering::Relaxed);
+    st.last_translate_ttft_ms
+        .store(outcome.ttft_ms, std::sync::atomic::Ordering::Relaxed);
+    st.translation_cache
+        .lock()
+        .put(cache_key, final_clean.clone());
+    Ok((final_clean, outcome.latency_ms, false))
 }
 
 // ── 4. Multi-Sentence Translation Latency Benchmark ──
@@ -668,7 +559,10 @@ pub async fn run_translation_benchmark(st: &DaemonState, target_lang: &str) -> V
     let samples = [
         ("zh", "开放时间早上9点至下午5点。"),
         ("ja", "今日はとてもいい天気ですね、映画を見に行きましょう。"),
-        ("en", "Hold on, I think we just found the hidden door behind the library."),
+        (
+            "en",
+            "Hold on, I think we just found the hidden door behind the library.",
+        ),
     ];
     let mut results = Vec::new();
     let mut total_ms = 0u64;
@@ -700,7 +594,11 @@ pub async fn run_translation_benchmark(st: &DaemonState, target_lang: &str) -> V
         }
     }
 
-    let avg_ms = if ok_count > 0 { total_ms / ok_count as u64 } else { 0 };
+    let avg_ms = if ok_count > 0 {
+        total_ms / ok_count as u64
+    } else {
+        0
+    };
     json!({
         "ok": ok_count > 0,
         "provider_id": cfg.translation_provider_id,
@@ -764,7 +662,14 @@ pub fn export_entries_format(entries: &[engine_storage::TranscriptEntry], format
             .join("\n"),
         _ => entries
             .iter()
-            .map(|e| format!("[{}] {}\n{}", e.lang.to_uppercase(), e.original, e.translation))
+            .map(|e| {
+                format!(
+                    "[{}] {}\n{}",
+                    e.lang.to_uppercase(),
+                    e.original,
+                    e.translation
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n\n"),
     }
@@ -835,7 +740,14 @@ pub fn export_lines_format(lines: &[LiveSubtitleLine], format: &str) -> String {
             .join("\n"),
         _ => lines
             .iter()
-            .map(|ln| format!("[{}] {}\n{}", ln.lang.to_uppercase(), ln.original, ln.translation))
+            .map(|ln| {
+                format!(
+                    "[{}] {}\n{}",
+                    ln.lang.to_uppercase(),
+                    ln.original,
+                    ln.translation
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n\n"),
     }
@@ -882,7 +794,8 @@ pub async fn collect_memory_snapshot(st: &DaemonState) -> Value {
     let vram_total = hw.vram_total_mb;
     let vram_free = hw.vram_free_mb;
     let vram_used = vram_total.saturating_sub(vram_free);
-    let ceiling_warn = daemon_rss >= 4096.0 || (vram_total > 0 && (vram_used * 100 / vram_total) >= 92);
+    let ceiling_warn =
+        daemon_rss >= 4096.0 || (vram_total > 0 && (vram_used * 100 / vram_total) >= 92);
 
     json!({
         "ok": true,
@@ -921,10 +834,18 @@ pub fn save_live_session_bundle(data_dir: &Path, lines: &[LiveSubtitleLine]) -> 
     Some(all_path.to_string_lossy().into_owned())
 }
 
-pub async fn summarize_live_lines(st: &DaemonState, lines: &[LiveSubtitleLine], target_lang: &str) -> Value {
+pub async fn summarize_live_lines(
+    st: &DaemonState,
+    lines: &[LiveSubtitleLine],
+    target_lang: &str,
+) -> Value {
     let finals: Vec<&LiveSubtitleLine> = lines
         .iter()
-        .filter(|l| !l.partial && l.id != 0 && (!l.translation.trim().is_empty() || !l.original.trim().is_empty()))
+        .filter(|l| {
+            !l.partial
+                && l.id != 0
+                && (!l.translation.trim().is_empty() || !l.original.trim().is_empty())
+        })
         .collect();
     if finals.is_empty() {
         return json!({
@@ -1018,7 +939,13 @@ fn find_vulkan_sdk_install() -> Option<String> {
         // Check LunarG registry key so freshly installed SDKs are detected immediately
         // even before env vars propagate to a running desktop process.
         if let Ok(out) = std::process::Command::new("reg")
-            .args(["query", r"HKLM\SOFTWARE\LunarG\VulkanSDK", "/s", "/v", "InstallDir"])
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\LunarG\VulkanSDK",
+                "/s",
+                "/v",
+                "InstallDir",
+            ])
             .creation_flags(0x0800_0000)
             .output()
         {
@@ -1067,7 +994,8 @@ fn check_build_tools_available() -> bool {
         if !has_cmake {
             return false;
         }
-        let vswhere = Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
+        let vswhere =
+            Path::new(r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe");
         if vswhere.is_file() {
             if let Ok(out) = std::process::Command::new(vswhere)
                 .args([
@@ -1116,7 +1044,9 @@ fn check_winget_available() -> bool {
 }
 
 pub fn vulkan_installer_path(data_dir: &Path) -> std::path::PathBuf {
-    data_dir.join("installers").join("VulkanSDK-latest-windows.exe")
+    data_dir
+        .join("installers")
+        .join("VulkanSDK-latest-windows.exe")
 }
 
 pub fn detect_system_prereqs(data_dir: &Path) -> Value {
@@ -1222,12 +1152,19 @@ pub async fn download_vulkan_sdk_native(
     let dest = vulkan_installer_path(&st.data_dir);
     if let Some(parent) = dest.parent() {
         if let Err(e) = tokio::fs::create_dir_all(parent).await {
-            emit("error", 0, 0, format!("Cannot create installers folder: {e}"));
+            emit(
+                "error",
+                0,
+                0,
+                format!("Cannot create installers folder: {e}"),
+            );
             return;
         }
     }
     let partial = std::path::PathBuf::from(format!("{}.partial", dest.display()));
-    let _download_guard = download_lock_for(&partial.to_string_lossy()).lock_owned().await;
+    let _download_guard = download_lock_for(&partial.to_string_lossy())
+        .lock_owned()
+        .await;
 
     let client = match reqwest::Client::builder()
         .user_agent("SeaVoice/0.1 (VulkanSDK-Setup)")
@@ -1273,13 +1210,27 @@ pub async fn download_vulkan_sdk_native(
         Ok(r) if r.status().is_success() || r.status() == reqwest::StatusCode::PARTIAL_CONTENT => r,
         Ok(r) => {
             let msg = format!("LunarG returned HTTP {}", r.status());
-            st.log_event("error", "vulkan-sdk", msg.clone(), None, Some(format!("Download manually from {VULKAN_SDK_OFFICIAL_PAGE}")));
+            st.log_event(
+                "error",
+                "vulkan-sdk",
+                msg.clone(),
+                None,
+                Some(format!("Download manually from {VULKAN_SDK_OFFICIAL_PAGE}")),
+            );
             emit("error", existing, 0, msg);
             return;
         }
         Err(e) => {
             let msg = format!("Failed to reach LunarG: {}", redact_secrets(&e.to_string()));
-            st.log_event("error", "vulkan-sdk", msg.clone(), None, Some(format!("Check internet/VPN or open {VULKAN_SDK_OFFICIAL_PAGE}")));
+            st.log_event(
+                "error",
+                "vulkan-sdk",
+                msg.clone(),
+                None,
+                Some(format!(
+                    "Check internet/VPN or open {VULKAN_SDK_OFFICIAL_PAGE}"
+                )),
+            );
             emit("error", existing, 0, msg);
             return;
         }
@@ -1298,10 +1249,19 @@ pub async fn download_vulkan_sdk_native(
     let mut done = if resumed { existing } else { 0 };
 
     let mut out = if resumed {
-        match tokio::fs::OpenOptions::new().append(true).open(&partial).await {
+        match tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&partial)
+            .await
+        {
             Ok(f) => f,
             Err(e) => {
-                emit("error", done, total_expected, format!("Cannot open partial file: {e}"));
+                emit(
+                    "error",
+                    done,
+                    total_expected,
+                    format!("Cannot open partial file: {e}"),
+                );
                 return;
             }
         }
@@ -1309,7 +1269,12 @@ pub async fn download_vulkan_sdk_native(
         match tokio::fs::File::create(&partial).await {
             Ok(f) => f,
             Err(e) => {
-                emit("error", 0, total_expected, format!("Cannot create installer file: {e}"));
+                emit(
+                    "error",
+                    0,
+                    total_expected,
+                    format!("Cannot create installer file: {e}"),
+                );
                 return;
             }
         }
@@ -1326,13 +1291,26 @@ pub async fn download_vulkan_sdk_native(
             Ok(None) => break,
             Err(_) => {
                 let _ = out.flush().await;
-                emit("error", done, total_expected, format!("Download stalled: no data for {}s (partial kept for resume).", READ_TIMEOUT.as_secs()));
+                emit(
+                    "error",
+                    done,
+                    total_expected,
+                    format!(
+                        "Download stalled: no data for {}s (partial kept for resume).",
+                        READ_TIMEOUT.as_secs()
+                    ),
+                );
                 return;
             }
         };
         if cancel.load(Ordering::Relaxed) {
             let _ = out.flush().await;
-            emit("cancelled", done, total_expected, "Vulkan SDK download paused (partial kept).".into());
+            emit(
+                "cancelled",
+                done,
+                total_expected,
+                "Vulkan SDK download paused (partial kept).".into(),
+            );
             return;
         }
         match chunk_res {
@@ -1340,11 +1318,21 @@ pub async fn download_vulkan_sdk_native(
                 if chunk_exceeds_cap(done, chunk.len() as u64, byte_cap) {
                     drop(out);
                     let _ = std::fs::remove_file(&partial);
-                    emit("error", done, total_expected, "Oversize stream: exceeds declared installer size.".into());
+                    emit(
+                        "error",
+                        done,
+                        total_expected,
+                        "Oversize stream: exceeds declared installer size.".into(),
+                    );
                     return;
                 }
                 if let Err(e) = out.write_all(&chunk).await {
-                    emit("error", done, total_expected, format!("Disk write error: {e}"));
+                    emit(
+                        "error",
+                        done,
+                        total_expected,
+                        format!("Disk write error: {e}"),
+                    );
                     return;
                 }
                 let n = chunk.len() as u64;
@@ -1374,7 +1362,12 @@ pub async fn download_vulkan_sdk_native(
     drop(out);
 
     // Quick Windows PE magic verification ("MZ") without loading the entire 265 MB installer into RAM
-    emit("verifying", done, total_expected, "Verifying Vulkan SDK installer...".into());
+    emit(
+        "verifying",
+        done,
+        total_expected,
+        "Verifying Vulkan SDK installer...".into(),
+    );
     let valid_pe = (|| {
         use std::io::Read;
         let len = std::fs::metadata(&partial).ok()?.len();
@@ -1389,18 +1382,31 @@ pub async fn download_vulkan_sdk_native(
     .unwrap_or(false);
     if !valid_pe {
         let _ = std::fs::remove_file(&partial);
-        emit("error", 0, total_expected, "Downloaded file was not a valid Windows installer.".into());
+        emit(
+            "error",
+            0,
+            total_expected,
+            "Downloaded file was not a valid Windows installer.".into(),
+        );
         return;
     }
 
     if let Err(e) = tokio::fs::rename(&partial, &dest).await {
-        emit("error", done, total_expected, format!("Failed to finalize installer: {e}"));
+        emit(
+            "error",
+            done,
+            total_expected,
+            format!("Failed to finalize installer: {e}"),
+        );
         return;
     }
     st.log_event(
         "info",
         "vulkan-sdk",
-        format!("Downloaded official Vulkan SDK {latest_ver} installer ({:.1} MB)", done as f64 / (1024.0 * 1024.0)),
+        format!(
+            "Downloaded official Vulkan SDK {latest_ver} installer ({:.1} MB)",
+            done as f64 / (1024.0 * 1024.0)
+        ),
         Some(dest.to_string_lossy().into_owned()),
         Some("Click 'Run Installer' to complete setup with Windows UAC.".into()),
     );

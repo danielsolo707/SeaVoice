@@ -224,7 +224,10 @@ pub(crate) async fn api_media_file(
                             (header::CONTENT_TYPE, mime.to_string()),
                             (header::ACCEPT_RANGES, "bytes".to_string()),
                             (header::CONTENT_LENGTH, len.to_string()),
-                            (header::CONTENT_RANGE, format!("bytes {start}-{end}/{total}")),
+                            (
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{total}"),
+                            ),
                         ],
                         buf,
                     )
@@ -290,43 +293,65 @@ pub(crate) async fn api_pipeline_diagnostics(
         return code.into_response();
     }
     let cfg = st.pipeline_cfg.lock().clone();
-    let connected = st.vault.list_connected_ids().unwrap_or_default();
+    let mut connected = st.vault.list_connected_ids().unwrap_or_default();
+    for id in st.vault_v2.connected_provider_ids() {
+        if !connected.contains(&id) {
+            connected.push(id);
+        }
+    }
     let eng_status = st.transcribe.status();
     let local_worker = eng_status.loaded || cfg.asr_tier == "local";
     let llm_running = st.llm_mgr.lock().is_running();
     let last_err = st.last_pipeline_error.lock().clone();
 
+    let has_prov_auth = |pid: &str| {
+        let canon = engine_providers::canonical_provider_alias(pid);
+        if connected
+            .iter()
+            .any(|id| engine_providers::canonical_provider_alias(id) == canon)
+        {
+            return true;
+        }
+        if cfg.privacy_mode {
+            return false;
+        }
+        st.catalog
+            .get_provider(&canon)
+            .is_some_and(|p| !engine_providers::detected_env_names(&p.env).is_empty())
+    };
     let asr_ready = if cfg.asr_tier == "local" {
         eng_status.loaded
     } else if cfg.asr_tier == "cloud-gpu" {
         true
     } else {
-        connected.iter().any(|id| id == &cfg.asr_provider_id)
+        has_prov_auth(&cfg.asr_provider_id)
     };
     let mt_ready = if cfg.translation_provider_id == "local-gguf" {
         llm_running
-    } else if matches!(
-        cfg.translation_provider_id.as_str(),
-        "lmstudio" | "ollama" | "openai-compatible"
-    ) {
+    } else if matches!(cfg.translation_provider_id.as_str(), "lmstudio" | "ollama")
+        || st
+            .vault_v2
+            .get_custom_provider(&cfg.translation_provider_id)
+            .is_some()
+    {
         true
     } else {
-        connected.iter().any(|id| id == &cfg.translation_provider_id)
+        has_prov_auth(&cfg.translation_provider_id)
     };
 
     let hint = if !asr_ready && !mt_ready {
         format!(
-            "Connect '{}' + '{}' in Cloud APIs Vault, OR click Start Local RTX 4070 CUDA Worker for offline ASR.",
+            "Connect '{}' + '{}' in Cloud APIs Vault, or switch to Local Native Engine (transcribe.cpp + LM Studio/Ollama).",
             cfg.asr_provider_id, cfg.translation_provider_id
         )
     } else if !asr_ready {
         format!(
-            "ASR '{}' needs a saved API key in Cloud APIs Vault (or switch Live ASR Backend to Local GPU Worker).",
+            "ASR '{}' needs a saved API key (or env var) in Cloud APIs Vault, or switch to Local Native Engine.",
             cfg.asr_provider_id
         )
     } else if !mt_ready {
         format!(
-            "Translator '{}' needs a saved API key in Cloud APIs Vault (or launch local llama-server).",
+            "Translator '{}' needs a saved API key (or env var) in Cloud APIs Vault, or launch a local server.",
             cfg.translation_provider_id
         )
     } else {

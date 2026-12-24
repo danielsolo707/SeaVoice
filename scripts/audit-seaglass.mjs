@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Automated Sea Glass UI Compliance Audit for SeaVoice.
- * Verifies the Sea Glass Compliance Contract from master_v2_architecture_plan.md:
+ * Verifies the Sea Glass Compliance Contract (see docs/ARCHITECTURE.md and README.md):
  * 1. Official sea-glass.css and sea-glass-components.css are directly shipped & imported.
  * 2. Zero hardcoded hex colors (#rgb/#rrggbb) in SeaVoice custom app stylesheets.
  * 3. All 3 rooms (sea, dune, mineral) + Dusk mode are preserved.

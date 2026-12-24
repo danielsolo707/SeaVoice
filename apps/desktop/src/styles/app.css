@@ -371,6 +371,8 @@
 .sv-splash-card,
 .sv-splash-card.sg {
   width: min(460px, calc(100vw - 32px));
+  max-height: calc(100vh - 36px);
+  overflow-y: auto;
   padding: 24px 26px;
   border-radius: 28px 24px 30px 24px;
   display: flex;
@@ -485,6 +487,7 @@
   inset-block-end: 18px;
   inset-inline-end: 18px;
   z-index: 1200;
+  max-width: min(440px, calc(100vw - 36px));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -496,6 +499,9 @@
   translate: 0 0;
   scale: 1;
   pointer-events: auto;
+  white-space: normal;
+  word-break: break-word;
+  padding-block: 10px;
 }
 
 /* ==========================================================================
@@ -1054,7 +1060,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
   appearance: none;
   border: none;
   background: none;
-  color: var(--sg-handle);
+  color: var(--sg-mint-i);
   font: inherit;
   font-size: 12px;
   font-weight: 700;
@@ -1062,8 +1068,13 @@ input[type="range"]::-webkit-slider-thumb:hover {
   padding: 2px 4px;
 }
 
-.sv-link-btn:hover {
+.sv-link-btn:hover:not(:disabled) {
   text-decoration: underline;
+}
+
+.sv-link-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .sv-local-discovery {
@@ -1310,7 +1321,7 @@ html:has(.sv-overlay-body) {
 }
 
 .sv-ov-pill.is-active {
-  background: var(--sg-handle);
+  background: var(--sg-mint-a);
   color: var(--sg-mint-i);
 }
 
@@ -1530,14 +1541,9 @@ html:has(.sv-overlay-body) {
   font-weight: 800;
   padding: 2px 6px;
   border-radius: 6px;
-  background: color-mix(in srgb, var(--sg-blue-a) 45%, rgba(255, 255, 255, 0.16));
-  color: var(--sg-blue-a);
-  flex: none;
-}
-
-[data-sg-mode="day"] .sv-stream-lang {
-  background: color-mix(in srgb, var(--sg-blue-a) 75%, transparent);
+  background: color-mix(in srgb, var(--sg-blue-a) 82%, transparent);
   color: var(--sg-blue-i);
+  flex: none;
 }
 
 .sv-stream-orig {
@@ -1828,7 +1834,8 @@ html:has(.sv-overlay-body) {
   display: flex;
   flex-direction: column;
   border-radius: 18px;
-  overflow: hidden;
+  padding: 4px;
+  box-sizing: border-box;
 }
 
 .sv-compare-col {
@@ -1945,10 +1952,12 @@ html:has(.sv-overlay-body) {
 
   .sv-settings-body {
     grid-template-columns: 1fr;
+    grid-template-rows: auto minmax(0, 1fr);
   }
 
   .sv-settings-nav {
     flex-direction: row;
+    flex-wrap: wrap;
     overflow-x: auto;
     border-inline-end: none;
     border-bottom: 1px solid color-mix(in srgb, currentColor 11%, transparent);
@@ -1956,9 +1965,21 @@ html:has(.sv-overlay-body) {
     padding-bottom: 8px;
   }
 
+  .sv-settings-search {
+    flex: 1 0 100%;
+  }
+
   .sv-theme-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.sv-settings-pane .g-seg {
+  max-width: 560px;
+}
+
+.sv-field .sv-gselect {
+  width: 100%;
 }
 
 /* Honest first-run empty state (no fake sample subtitles) */
@@ -2082,16 +2103,8 @@ html:has(.sv-overlay-body) {
     box-shadow 0.18s ease;
 }
 
-[data-sg-mode="dusk"] .sv-gselect {
-  color: var(--sg-white-a);
-  background:
-    linear-gradient(180deg, color-mix(in srgb, var(--sg-white-a) 16%, transparent), color-mix(in srgb, var(--sg-white-a) 8%, transparent));
-  border-color: color-mix(in srgb, var(--sg-white-a) 18%, transparent);
-  box-shadow:
-    0 3px 10px -4px rgba(0, 0, 0, 0.45),
-    inset 0 1px 0 color-mix(in srgb, var(--sg-white-a) 20%, transparent);
-}
-
+/* Note: Sea Glass keeps .sg--white/.sg--card/.sg--gray pastel & bright in Dusk mode,
+ * so GlassSelect triggers keep crisp dark --sg-gray-i ink on light frosted glass in BOTH Day & Dusk! */
 .sv-gselect--md {
   height: 38px;
 }
@@ -2177,14 +2190,11 @@ html:has(.sv-overlay-body) {
   box-shadow: none;
 }
 
-[data-sg-mode="dusk"] .sv-lang-pair .sv-gselect {
-  color: var(--sg-gray-i);
-}
-
-/* Floating frosted Sea Glass popover menu */
+/* Floating frosted Sea Glass popover menu (pastel frosted glass in BOTH Day & Dusk,
+ * matching every Sea Glass card/modal surface — sits cleanly below Exit modal z-index: 1300). */
 .sv-gselect-menu,
 .sv-gselect-menu.sg {
-  z-index: 2000;
+  z-index: 1250;
   padding: 6px;
   border-radius: 18px;
   display: flex;
@@ -2206,17 +2216,6 @@ html:has(.sv-overlay-body) {
   -webkit-backdrop-filter: blur(22px) saturate(1.3);
   backdrop-filter: blur(22px) saturate(1.3);
   animation: sv-gselect-in 0.16s var(--sg-spring-pop) both;
-}
-
-[data-sg-mode="dusk"] .sv-gselect-menu,
-[data-sg-mode="dusk"] .sv-gselect-menu.sg {
-  color: var(--sg-white-a);
-  background:
-    linear-gradient(180deg, rgba(28, 33, 42, 0.96), rgba(20, 24, 32, 0.97));
-  border-color: rgba(255, 255, 255, 0.16);
-  box-shadow:
-    0 22px 48px -12px rgba(0, 0, 0, 0.65),
-    inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 @keyframes sv-gselect-in {
@@ -2246,11 +2245,6 @@ html:has(.sv-overlay-body) {
   font: inherit;
   font-size: 12px;
   outline: none;
-}
-
-[data-sg-mode="dusk"] .sv-gselect-menu__input {
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--sg-white-a);
 }
 
 .sv-gselect-menu__input:focus {
@@ -2301,21 +2295,10 @@ html:has(.sv-overlay-body) {
   color: var(--sg-gray-i);
 }
 
-[data-sg-mode="dusk"] .sv-gselect-opt.is-active,
-[data-sg-mode="dusk"] .sv-gselect-opt:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.12);
-  color: var(--sg-white-a);
-}
-
 .sv-gselect-opt.is-selected {
   font-weight: 750;
   background: color-mix(in srgb, var(--sg-mint-a) 72%, transparent);
   color: var(--sg-mint-i);
-}
-
-[data-sg-mode="dusk"] .sv-gselect-opt.is-selected {
-  background: color-mix(in srgb, var(--sg-handle) 28%, transparent);
-  color: var(--sg-mint-a);
 }
 
 .sv-gselect-opt:disabled {
@@ -2363,4 +2346,966 @@ html:has(.sv-overlay-body) {
 .sv-live-toolbar .sv-gselect--sm,
 .sv-cue-actions .sv-gselect--sm {
   height: 40px;
+}
+
+/* ── Cloud Providers Hub, Models Picker, Connect Dialog & Quick Switcher ──
+ * Pure Sea Glass tokens only (zero hardcoded hex colors).
+ * Sea Glass cards remain bright pastel glass in Dusk mode, so keep dark pigment ink
+ * and dark monochrome SVG logos in BOTH Day & Dusk! */
+
+.sv-plogo {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  border-radius: 10px;
+  background: color-mix(in srgb, currentColor 7%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  overflow: hidden;
+}
+
+.sv-plogo__img {
+  display: block;
+  object-fit: contain;
+  opacity: 0.9;
+}
+
+.sv-plogo__mono {
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  opacity: 0.78;
+  line-height: 1;
+}
+
+.sv-active-strip {
+  padding: 12px 16px;
+}
+
+.sv-active-strip__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+  gap: 12px;
+  align-items: center;
+}
+
+.sv-active-strip__item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sv-modal-backdrop--top {
+  align-items: flex-start;
+  padding-top: min(14vh, 110px);
+}
+
+.sv-pmodal,
+.sv-cpick-modal,
+.sv-manage-modal,
+.sv-qswitch-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 20px;
+  border-radius: 24px;
+  max-height: min(86vh, 760px);
+  overflow: hidden;
+  box-sizing: border-box;
+  width: min(760px, calc(100vw - 28px));
+}
+
+.sv-cpick-modal {
+  width: min(820px, calc(100vw - 28px));
+}
+
+.sv-manage-modal {
+  width: min(720px, calc(100vw - 28px));
+}
+
+.sv-qswitch-modal {
+  width: min(580px, calc(100vw - 28px));
+  max-height: min(calc(86vh - 20px), 700px);
+  padding: 14px;
+}
+
+.sv-pmodal__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sv-pmodal__title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.sv-pmodal__body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  min-height: 0;
+  padding-inline-end: 2px;
+}
+
+.sv-pmodal__tabs {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sv-pmodal__tab {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 650;
+  padding: 6px 12px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.sv-pmodal__tab:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--sg-mint-a) 45%, transparent);
+}
+
+.sv-pmodal__tab.is-active {
+  background: color-mix(in srgb, var(--sg-mint-a) 78%, transparent);
+  border-color: var(--sg-handle);
+  color: var(--sg-mint-i);
+}
+
+.sv-pmodal__tab:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sv-pmodal__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  align-items: start;
+}
+
+.sv-pmodal__note {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  font-size: 12.5px;
+  background: color-mix(in srgb, var(--sg-blue-a) 38%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sg-blue-b) 55%, transparent);
+  color: var(--sg-blue-i);
+}
+
+.sv-pmodal__note.is-error {
+  background: color-mix(in srgb, var(--sg-coral-a) 48%, transparent);
+  border-color: color-mix(in srgb, var(--sg-coral-b) 65%, transparent);
+  color: var(--sg-coral-i);
+}
+
+.sv-pmodal__note.is-ok {
+  background: color-mix(in srgb, var(--sg-green-a) 48%, transparent);
+  border-color: color-mix(in srgb, var(--sg-green-b) 65%, transparent);
+  color: var(--sg-green-i);
+}
+
+.sv-pmodal__note.is-warn {
+  background: color-mix(in srgb, var(--sg-amber-a) 52%, transparent);
+  border-color: color-mix(in srgb, var(--sg-amber-b) 65%, transparent);
+  color: var(--sg-amber-i);
+}
+
+.sv-pmodal__adv {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.sv-pmodal__report {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  font-size: 12.5px;
+}
+
+.sv-pmodal__report.is-ok {
+  background: color-mix(in srgb, var(--sg-green-a) 45%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sg-green-b) 65%, transparent);
+}
+
+.sv-pmodal__report.is-err {
+  background: color-mix(in srgb, var(--sg-coral-a) 45%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sg-coral-b) 65%, transparent);
+}
+
+.sv-pmodal__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.sv-cpick__controls {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sv-cpick__filters {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sv-cpick__pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.sv-pill-btn {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 650;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.sv-pill-btn--xs {
+  font-size: 10.5px;
+  padding: 2px 7px;
+}
+
+.sv-pill-btn:hover {
+  background: color-mix(in srgb, var(--sg-mint-a) 45%, transparent);
+}
+
+.sv-pill-btn.is-active {
+  background: color-mix(in srgb, var(--sg-mint-a) 78%, transparent);
+  border-color: var(--sg-handle);
+  color: var(--sg-mint-i);
+}
+
+.sv-cpick__list,
+.sv-manage__list,
+.sv-qswitch__list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  min-height: 0;
+  flex: 1 1 auto;
+  padding-inline-end: 3px;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, currentColor 24%, transparent) transparent;
+}
+
+.sv-cpick__section {
+  font-size: 10.5px;
+  font-weight: 750;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  opacity: 0.58;
+  padding: 8px 6px 2px;
+}
+
+.sv-cpick__row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 13px;
+  cursor: pointer;
+  transition: background 0.12s ease;
+  border: 1px solid transparent;
+}
+
+.sv-cpick__row:hover,
+.sv-cpick__row.is-active {
+  background: color-mix(in srgb, var(--sg-mint-a) 40%, transparent);
+}
+
+.sv-cpick__row.is-current {
+  border-color: var(--sg-handle);
+}
+
+.sv-cpick__main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sv-cpick__name {
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sv-cpick__meta {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  opacity: 0.72;
+}
+
+.sv-cpick__right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.sv-cpick__variants {
+  display: flex;
+  gap: 3px;
+}
+
+.sv-cpick__empty,
+.sv-cpick__more {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  opacity: 0.7;
+}
+
+.sv-star-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.42;
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.sv-star-btn:hover,
+.sv-star-btn.is-fav {
+  opacity: 1;
+  color: var(--sg-amber-i);
+}
+
+.sv-hl {
+  background: color-mix(in srgb, var(--sg-amber-a) 85%, transparent);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+/* Manage Models bulk visibility tree */
+.sv-manage__group {
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  background: color-mix(in srgb, currentColor 3%, transparent);
+  overflow: hidden;
+}
+
+.sv-manage__group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.sv-manage__caret {
+  display: inline-block;
+  font-size: 11px;
+  opacity: 0.6;
+  transition: transform 0.14s ease;
+}
+
+.sv-manage__caret.is-open {
+  transform: rotate(90deg);
+}
+
+[dir="rtl"] .sv-manage__caret:not(.is-open) {
+  transform: scaleX(-1);
+}
+
+.sv-manage__rows {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.sv-manage__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-block: 6px;
+  padding-inline: 26px 14px;
+  cursor: pointer;
+  user-select: none;
+  font-size: 12px;
+  transition: background 0.1s ease;
+}
+
+.sv-manage__row:hover {
+  background: color-mix(in srgb, var(--sg-mint-a) 30%, transparent);
+}
+
+.sv-manage__row.is-hidden {
+  opacity: 0.5;
+}
+
+.sv-manage__model-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.sv-mini-switch {
+  width: 30px;
+  height: 17px;
+  border-radius: 999px;
+  background: color-mix(in srgb, currentColor 18%, transparent);
+  position: relative;
+  flex: none;
+  transition: background 0.14s ease;
+}
+
+.sv-mini-switch.is-on {
+  background: var(--sg-handle);
+}
+
+.sv-mini-switch__thumb {
+  position: absolute;
+  top: 2px;
+  inset-inline-start: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--sg-white-a);
+  transition: transform 0.14s ease;
+}
+
+.sv-mini-switch.is-on .sv-mini-switch__thumb {
+  transform: translateX(13px);
+}
+
+[dir="rtl"] .sv-mini-switch.is-on .sv-mini-switch__thumb {
+  transform: translateX(-13px);
+}
+
+/* Quick Switcher (Ctrl+K) */
+.sv-qswitch__input {
+  font-size: 14px;
+  padding: 10px 14px;
+}
+
+.sv-qswitch__row {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 12px;
+  cursor: pointer;
+}
+
+.sv-qswitch__row:hover,
+.sv-qswitch__row.is-active {
+  background: color-mix(in srgb, var(--sg-mint-a) 45%, transparent);
+}
+
+.sv-qswitch__body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.sv-qswitch__title {
+  font-size: 13px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sv-qswitch__sub {
+  font-size: 11px;
+  opacity: 0.68;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sv-failover-pill {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--sg-amber-a) 82%, transparent);
+  color: var(--sg-amber-i);
+  white-space: nowrap;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sv-pmodal__models {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 360px;
+  overflow-y: auto;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+}
+
+/* ==========================================================================
+   Refined thin capsule scrollbars for modal lists & dropdowns
+   ========================================================================== */
+
+/* Note: intentionally omit `scrollbar-width` so WebView2 honors ::-webkit-scrollbar
+   (see .sv-stream-scroll note above), giving a 7px arrowless capsule thumb. */
+
+.sv-pmodal__body::-webkit-scrollbar,
+.sv-pmodal__models::-webkit-scrollbar,
+.sv-cpick__list::-webkit-scrollbar,
+.sv-manage__list::-webkit-scrollbar,
+.sv-qswitch__list::-webkit-scrollbar,
+.sv-gselect-menu__list::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.sv-pmodal__body::-webkit-scrollbar-button,
+.sv-pmodal__models::-webkit-scrollbar-button,
+.sv-cpick__list::-webkit-scrollbar-button,
+.sv-manage__list::-webkit-scrollbar-button,
+.sv-qswitch__list::-webkit-scrollbar-button,
+.sv-gselect-menu__list::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+.sv-pmodal__body::-webkit-scrollbar-thumb,
+.sv-pmodal__models::-webkit-scrollbar-thumb,
+.sv-cpick__list::-webkit-scrollbar-thumb,
+.sv-manage__list::-webkit-scrollbar-thumb,
+.sv-qswitch__list::-webkit-scrollbar-thumb,
+.sv-gselect-menu__list::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--sg-gray-i) 24%, transparent);
+}
+
+.sv-pmodal__body::-webkit-scrollbar-thumb:hover,
+.sv-pmodal__models::-webkit-scrollbar-thumb:hover,
+.sv-cpick__list::-webkit-scrollbar-thumb:hover,
+.sv-manage__list::-webkit-scrollbar-thumb:hover,
+.sv-qswitch__list::-webkit-scrollbar-thumb:hover,
+.sv-gselect-menu__list::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--sg-gray-i) 38%, transparent);
+}
+
+.sv-pmodal__body::-webkit-scrollbar-track,
+.sv-pmodal__models::-webkit-scrollbar-track,
+.sv-cpick__list::-webkit-scrollbar-track,
+.sv-manage__list::-webkit-scrollbar-track,
+.sv-qswitch__list::-webkit-scrollbar-track,
+.sv-gselect-menu__list::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ==========================================================================
+   Provider Connect Dialog — mature proportions & crisp controls
+   ========================================================================== */
+
+.sv-pmodal.sg {
+  width: min(560px, calc(100vw - 28px));
+  max-height: min(86vh, 740px);
+  padding: 18px 20px 16px;
+  gap: 12px;
+  border-radius: 20px;
+  text-align: start;
+  align-items: stretch;
+  box-sizing: border-box;
+}
+
+.sv-pmodal.sv-pmodal--wide {
+  width: min(860px, calc(100vw - 28px));
+}
+
+.sv-pmodal__head {
+  align-items: center;
+  gap: 10px;
+}
+
+.sv-pmodal__identity {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.sv-pmodal__identity-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sv-pmodal__title {
+  font-size: 16px;
+  font-weight: 750;
+  letter-spacing: -0.015em;
+}
+
+.sv-pmodal__head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.sv-pmodal__tabs {
+  display: flex;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 4px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  padding: 4px;
+  border-radius: 12px;
+  background: color-mix(in srgb, currentColor 5%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+}
+
+.sv-pmodal__tab {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 650;
+  padding: 7px 14px;
+  border-radius: 9px;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.sv-pmodal__tab:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--sg-white-a) 65%, transparent);
+}
+
+.sv-pmodal__tab.is-active {
+  background: var(--sg-white-a);
+  border-color: color-mix(in srgb, currentColor 14%, transparent);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--sg-gray-i) 18%, transparent);
+}
+
+.sv-pmodal__tab.is-locked {
+  opacity: 0.55;
+}
+
+.sv-pmodal__lock {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.sv-pmodal__body {
+  gap: 12px;
+}
+
+.sv-pmodal .sv-field {
+  min-width: 0;
+}
+
+.sv-pmodal__grid {
+  gap: 12px;
+}
+
+/* Crisp flat buttons inside the connect dialog (no oversized glass shadow blobs) */
+.sv-btn {
+  --sv-btn-bg: color-mix(in srgb, var(--sg-white-a) 78%, transparent);
+  --sv-btn-fg: var(--sg-gray-i);
+  --sv-btn-bd: color-mix(in srgb, currentColor 16%, transparent);
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--sv-btn-bd);
+  background: var(--sv-btn-bg);
+  color: var(--sv-btn-fg);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--sg-gray-i) 14%, transparent);
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, transform 0.14s ease;
+}
+
+.sv-btn::before,
+.sv-btn::after {
+  content: none;
+}
+
+.sv-btn svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.sv-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--sg-white-a) 95%, transparent);
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--sg-gray-i) 16%, transparent);
+}
+
+.sv-btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.sv-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sv-btn--sm {
+  min-height: 30px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+.sv-btn--primary {
+  background: color-mix(in srgb, var(--sg-mint-a) 90%, transparent);
+  border-color: color-mix(in srgb, var(--sg-handle) 55%, transparent);
+  color: var(--sg-mint-i);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--sg-mint-i) 16%, transparent);
+}
+
+.sv-btn--primary:hover:not(:disabled) {
+  background: var(--sg-mint-a);
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--sg-mint-i) 22%, transparent);
+}
+
+.sv-btn--ghost {
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  box-shadow: none;
+}
+
+.sv-btn--ghost:hover:not(:disabled) {
+  background: color-mix(in srgb, currentColor 9%, transparent);
+  box-shadow: none;
+}
+
+.sv-btn--danger {
+  background: color-mix(in srgb, var(--sg-coral-a) 85%, transparent);
+  border-color: color-mix(in srgb, var(--sg-coral-b) 70%, transparent);
+  color: var(--sg-coral-i);
+  box-shadow: none;
+}
+
+.sv-btn--danger-text {
+  color: var(--sg-coral-i);
+}
+
+.sv-pmodal__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid color-mix(in srgb, currentColor 10%, transparent);
+  flex-wrap: wrap;
+}
+
+/* OAuth preset cards */
+.sv-pmodal__oauth-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sv-oauth-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  background: color-mix(in srgb, currentColor 4%, transparent);
+}
+
+.sv-oauth-card__icon {
+  width: 32px;
+  height: 32px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--sg-mint-a) 70%, transparent);
+  color: var(--sg-mint-i);
+}
+
+.sv-oauth-card__icon svg {
+  width: 17px;
+  height: 17px;
+}
+
+.sv-oauth-card__main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sv-oauth-card__title {
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.sv-oauth-card__desc {
+  font-size: 11.5px;
+  opacity: 0.72;
+  line-height: 1.4;
+}
+
+.sv-oauth-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.sv-oauth-status__text {
+  font-weight: 650;
+}
+
+.sv-oauth-code {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.sv-oauth-code code {
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  padding: 3px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--sg-white-a) 85%, transparent);
+}
+
+.sv-oauth-fallback {
+  margin-top: 8px;
+  font-size: 11.5px;
+}
+
+.sv-oauth-fallback summary {
+  cursor: pointer;
+  opacity: 0.78;
+}
+
+/* Locked models gate */
+.sv-pmodal__locked {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px dashed color-mix(in srgb, currentColor 18%, transparent);
+  background: color-mix(in srgb, currentColor 4%, transparent);
+  font-size: 13px;
+}
+
+.sv-pmodal__locked .sv-pmodal__lock {
+  width: 18px;
+  height: 18px;
+}
+
+.sv-pmodal__locked > div {
+  flex: 1;
+}
+
+/* Compact model & account rows */
+.sv-pmodal__models {
+  max-height: min(50vh, 440px);
+}
+
+.sv-pmodal__model-row {
+  padding: 8px 10px;
+  gap: 10px;
+}
+
+.sv-pmodal__model-row + .sv-pmodal__model-row {
+  border-top: 1px solid color-mix(in srgb, currentColor 7%, transparent);
+}
+
+.sv-pmodal__account-row {
+  padding: 10px 12px;
+}
+
+@media (max-width: 600px) {
+  .sv-pmodal.sg,
+  .sv-pmodal.sv-pmodal--wide {
+    width: calc(100vw - 20px);
+    padding: 14px;
+  }
+  .sv-oauth-card {
+    flex-wrap: wrap;
+  }
+  .sv-oauth-card__main {
+    flex-basis: calc(100% - 44px);
+  }
 }

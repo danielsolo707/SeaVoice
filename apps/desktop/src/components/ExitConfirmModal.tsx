@@ -2,6 +2,7 @@ import { createMemo, For, onCleanup, onMount, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import type { ShutdownSummary } from "../lib/daemon.js"
+import { lockBodyScroll } from "../lib/scrollLock.js"
 
 interface Props {
   t: (k: string) => string
@@ -13,6 +14,7 @@ interface Props {
 
 export function ExitConfirmModal(props: Props) {
   onMount(() => {
+    onCleanup(lockBodyScroll())
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !props.busy) {
         e.preventDefault()

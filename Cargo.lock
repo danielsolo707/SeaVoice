@@ -1079,6 +1079,7 @@ dependencies = [
  "engine-core",
  "engine-local-models",
  "engine-native-win",
+ "engine-providers",
  "engine-storage",
  "engine-transcribe",
  "futures-util",
@@ -1128,6 +1129,28 @@ dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "engine-providers"
+version = "0.2.0"
+dependencies = [
+ "base64 0.22.1",
+ "engine-core",
+ "engine-native-win",
+ "flate2",
+ "futures-util",
+ "hex",
+ "parking_lot",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3360,7 +3383,9 @@ dependencies = [
  "clap",
  "engine-daemon",
  "engine-local-models",
+ "engine-providers",
  "engine-storage",
+ "reqwest 0.12.28",
  "serde_json",
  "tokio",
  "tracing-subscriber",

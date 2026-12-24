@@ -107,9 +107,16 @@ pub(crate) async fn api_live_retranslate(
         )
             .into_response();
     }
-    let preset_override = req.preset.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let preset_override = req
+        .preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if let Some(p) = preset_override {
-        if !matches!(p.to_ascii_lowercase().as_str(), "anime" | "daily" | "esports" | "technical" | "custom") {
+        if !matches!(
+            p.to_ascii_lowercase().as_str(),
+            "anime" | "daily" | "esports" | "technical" | "custom"
+        ) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "ok": false, "error": "invalid prompt preset" })),
@@ -167,10 +174,11 @@ pub(crate) async fn api_live_retranslate(
                 }
             }
             if let Some(sid) = st.capture.lock().active_session_id {
-                let _ = st
-                    .store
-                    .lock()
-                    .update_entry_translation_in_session(sid, &line.original, &cleaned);
+                let _ = st.store.lock().update_entry_translation_in_session(
+                    sid,
+                    &line.original,
+                    &cleaned,
+                );
             }
             let _ = st.tx.send(line.clone());
             Json(json!({
@@ -448,7 +456,10 @@ pub(crate) async fn api_models_repair(
                 st.log_event(
                     "info",
                     "integrity",
-                    format!("Deleted local speech model '{mid}' ({:.1} MB freed)", bytes as f64 / (1024.0 * 1024.0)),
+                    format!(
+                        "Deleted local speech model '{mid}' ({:.1} MB freed)",
+                        bytes as f64 / (1024.0 * 1024.0)
+                    ),
                     None,
                     None,
                 );
@@ -459,7 +470,11 @@ pub(crate) async fn api_models_repair(
                 }))
                 .into_response()
             }
-            Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": e }))).into_response(),
+            Err(e) => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "ok": false, "error": e })),
+            )
+                .into_response(),
         };
     }
 
@@ -469,7 +484,9 @@ pub(crate) async fn api_models_repair(
             prev.store(true, Ordering::SeqCst);
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        st.download_cancels.lock().insert(mid.clone(), cancel.clone());
+        st.download_cancels
+            .lock()
+            .insert(mid.clone(), cancel.clone());
         let st_bg = st.clone();
         let mid_bg = mid.clone();
         tokio::spawn(async move {
@@ -594,7 +611,8 @@ pub(crate) async fn api_system_install_vulkan(
             let _ = std::process::Command::new("cmd")
                 .args(["/c", "start", "", live_pro::VULKAN_SDK_OFFICIAL_PAGE])
                 .spawn();
-            Json(json!({ "ok": true, "opened": live_pro::VULKAN_SDK_OFFICIAL_PAGE })).into_response()
+            Json(json!({ "ok": true, "opened": live_pro::VULKAN_SDK_OFFICIAL_PAGE }))
+                .into_response()
         }
         "winget" => {
             #[cfg(windows)]
@@ -642,7 +660,10 @@ pub(crate) async fn api_system_install_vulkan(
                     "vulkan-sdk",
                     "Launched Vulkan SDK installer (awaiting Windows UAC approval)",
                     Some(installer.to_string_lossy().into_owned()),
-                    Some("Complete the setup wizard, then return to Local AI and click Rescan.".into()),
+                    Some(
+                        "Complete the setup wizard, then return to Local AI and click Rescan."
+                            .into(),
+                    ),
                 );
                 Json(json!({ "ok": true, "launched": installer.to_string_lossy() })).into_response()
             } else {
@@ -666,7 +687,8 @@ pub(crate) async fn api_system_install_vulkan(
                 live_pro::download_vulkan_sdk_native(st_bg.clone(), cancel).await;
                 st_bg.download_cancels.lock().remove("vulkan-sdk");
             });
-            Json(json!({ "ok": true, "downloading": true, "model_id": "vulkan-sdk" })).into_response()
+            Json(json!({ "ok": true, "downloading": true, "model_id": "vulkan-sdk" }))
+                .into_response()
         }
     }
 }
@@ -712,9 +734,21 @@ pub(crate) async fn api_system_install_vad(
         .await;
         if res.is_ok() {
             let _ = st_bg.transcribe.ensure_vad(&st_bg.data_dir);
-            st_bg.log_event("info", "vad", "Installed & verified Silero VAD v6.2 GGUF", None, None);
+            st_bg.log_event(
+                "info",
+                "vad",
+                "Installed & verified Silero VAD v6.2 GGUF",
+                None,
+                None,
+            );
         } else if let Err(e) = res {
-            st_bg.log_event("error", "vad", format!("Silero VAD download failed: {e}"), None, None);
+            st_bg.log_event(
+                "error",
+                "vad",
+                format!("Silero VAD download failed: {e}"),
+                None,
+                None,
+            );
         }
         st_bg.download_cancels.lock().remove("silero-vad");
     });
@@ -768,15 +802,20 @@ pub(crate) async fn api_models_add_file(
     };
     let ddir = st.data_dir.clone();
     let pbuf = PathBuf::from(&chosen_path);
-    match tokio::task::spawn_blocking(move || engine_transcribe::import_custom_model_file(&ddir, &pbuf))
-        .await
-        .unwrap_or_else(|e| Err(e.to_string()))
+    match tokio::task::spawn_blocking(move || {
+        engine_transcribe::import_custom_model_file(&ddir, &pbuf)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()))
     {
         Ok(manifest) => {
             st.log_event(
                 "info",
                 "models",
-                format!("Imported custom GGUF model '{}' ({})", manifest.name, manifest.architecture),
+                format!(
+                    "Imported custom GGUF model '{}' ({})",
+                    manifest.name, manifest.architecture
+                ),
                 Some(manifest.local_path.clone()),
                 None,
             );

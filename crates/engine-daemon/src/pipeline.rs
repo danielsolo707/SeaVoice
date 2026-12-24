@@ -6,8 +6,8 @@
 use base64::Engine;
 use engine_audio::CapturedSegment;
 use engine_core::{
-    classify_asr_segment, detokenize, is_likely_mic_echo, redact_secrets, tokenize,
-    HypothesisBuffer, LanguageConsensusLock, MeetingTurn, SpeakerChannel,
+    classify_asr_segment, is_likely_mic_echo, redact_secrets, strip_cross_segment_overlap,
+    tokenize, HypothesisBuffer, LanguageConsensusLock, MeetingTurn, SpeakerChannel,
 };
 use engine_native_win::{paste_text_at_cursor, SecureVault};
 use reqwest::multipart;
@@ -22,6 +22,20 @@ fn default_context_turns() -> u32 {
 }
 fn default_streaming_true() -> bool {
     true
+}
+fn default_variant_policy() -> String {
+    "fastest".into()
+}
+fn default_budget_action() -> String {
+    "warn".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FallbackRoute {
+    pub provider_id: String,
+    pub model: String,
+    #[serde(default)]
+    pub variant: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -110,6 +124,26 @@ pub struct PipelineConfig {
     pub streaming: bool,
     #[serde(default)]
     pub privacy_mode: bool,
+    #[serde(default)]
+    pub fallback_chain: Vec<FallbackRoute>,
+    #[serde(default = "default_variant_policy")]
+    pub live_variant_policy: String, // "fastest" | "balanced" | "quality" | "explicit"
+    #[serde(default)]
+    pub translation_variant: Option<String>,
+    #[serde(default)]
+    pub lookup_ref: Option<String>,
+    #[serde(default)]
+    pub retranslate_ref: Option<String>,
+    #[serde(default)]
+    pub budget_session_usd: Option<f64>,
+    #[serde(default)]
+    pub budget_daily_usd: Option<f64>,
+    #[serde(default = "default_budget_action")]
+    pub budget_action: String, // "warn" | "fallback-local" | "pause-cloud"
+    #[serde(default)]
+    pub request_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }
 
 impl Default for PipelineConfig {
@@ -134,6 +168,16 @@ impl Default for PipelineConfig {
             context_turns: 3,
             streaming: true,
             privacy_mode: false,
+            fallback_chain: Vec::new(),
+            live_variant_policy: "fastest".into(),
+            translation_variant: None,
+            lookup_ref: None,
+            retranslate_ref: None,
+            budget_session_usd: None,
+            budget_daily_usd: None,
+            budget_action: "warn".into(),
+            request_timeout_ms: None,
+            proxy_url: None,
         }
     }
 }
@@ -173,22 +217,215 @@ pub struct AsrTranscription {
     pub language: String,
 }
 
-fn default_asr_base_url(provider_id: &str) -> &'static str {
-    match provider_id {
-        "openai" => "https://api.openai.com/v1",
-        "groq" => "https://api.groq.com/openai/v1",
-        "fireworks" => "https://api.fireworks.ai/inference/v1",
-        "deepinfra" => "https://api.deepinfra.com/v1/openai",
-        "deepgram" => "https://api.deepgram.com/v1",
-        "soniox" => "https://stt-rt.soniox.com",
-        _ => "http://127.0.0.1:8890",
+struct AsrEndpoint {
+    base: String,
+    api_key: String,
+    auth_mode: Option<String>,
+    extra_headers: std::collections::BTreeMap<String, String>,
+}
+
+fn insert_extra_headers(
+    headers: &mut reqwest::header::HeaderMap,
+    extra: &std::collections::BTreeMap<String, String>,
+) {
+    for (k, v) in extra {
+        let key = k.trim();
+        if key.is_empty() || key.eq_ignore_ascii_case("content-type") {
+            continue;
+        }
+        if let (Ok(name), Ok(value)) = (
+            reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+            reqwest::header::HeaderValue::from_str(v),
+        ) {
+            headers.insert(name, value);
+        }
     }
 }
 
-/// Dispatch WAV audio to configured 3-Tier ASR (Cloud API: Groq/OpenAI/Deepgram, Local, or Cloud GPU Worker).
+fn set_header_str(
+    headers: &mut reqwest::header::HeaderMap,
+    name: reqwest::header::HeaderName,
+    value: String,
+) {
+    if let Ok(val) = reqwest::header::HeaderValue::from_str(&value) {
+        headers.insert(name, val);
+    }
+}
+
+fn resolve_asr_endpoint(
+    vault: &SecureVault,
+    vault_v2: Option<&engine_providers::VaultV2>,
+    catalog: Option<&engine_providers::CatalogStore>,
+    provider_id: &str,
+    override_base_url: Option<&str>,
+    privacy_mode: bool,
+) -> Result<AsrEndpoint, String> {
+    let canon = engine_providers::canonical_provider_alias(provider_id);
+    let env_keys = catalog
+        .and_then(|c| c.get_provider(&canon))
+        .map(|p| p.env)
+        .unwrap_or_default();
+    let v2_cred = vault_v2.and_then(|v| v.get_active_credential(&canon, &env_keys, !privacy_mode));
+    let custom_def = vault_v2.and_then(|v| v.get_custom_provider(&canon));
+    let v1_stored = vault
+        .get_provider(provider_id)
+        .ok()
+        .flatten()
+        .or_else(|| vault.get_provider(&canon).ok().flatten());
+
+    let base = override_base_url
+        .map(String::from)
+        .or_else(|| v2_cred.as_ref().and_then(|c| c.base_url.clone()))
+        .or_else(|| custom_def.as_ref().map(|c| c.base_url.clone()))
+        .or_else(|| v1_stored.as_ref().and_then(|c| c.base_url.clone()))
+        .or_else(|| catalog.and_then(|c| c.get_provider(&canon).and_then(|p| p.default_base_url)))
+        .or_else(|| match canon.as_str() {
+            "deepgram" => Some("https://api.deepgram.com/v1".into()),
+            "soniox" => Some("https://stt-rt.soniox.com".into()),
+            "groq" => Some("https://api.groq.com/openai/v1".into()),
+            "openai" => Some("https://api.openai.com/v1".into()),
+            "fireworks-ai" => Some("https://api.fireworks.ai/inference/v1".into()),
+            "deepinfra" => Some("https://api.deepinfra.com/v1/openai".into()),
+            "mistral" => Some("https://api.mistral.ai/v1".into()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:8890".into());
+    let base = base.trim_end_matches('/').to_string();
+    let is_local = matches!(
+        canon.as_str(),
+        "lmstudio" | "ollama" | "local-gguf" | "transcribe-cpp" | "local-worker"
+    ) || crate::is_loopback_url(&base);
+    if privacy_mode && !is_local {
+        return Err(format!(
+            "Privacy Mode is ON: cloud ASR '{canon}' is blocked."
+        ));
+    }
+    let api_key = v2_cred
+        .as_ref()
+        .map(|c| c.api_key.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| v1_stored.as_ref().map(|c| c.api_key.clone()))
+        .unwrap_or_default();
+    let auth_mode = v2_cred
+        .as_ref()
+        .and_then(|c| c.auth_header_mode.clone())
+        .or_else(|| custom_def.as_ref().map(|c| c.auth_header_mode.clone()));
+    let mut extra_headers = custom_def
+        .as_ref()
+        .map(|c| c.extra_headers.clone())
+        .unwrap_or_default();
+    if let Some(cred) = v2_cred.as_ref() {
+        extra_headers.extend(cred.extra_headers.clone());
+    }
+    Ok(AsrEndpoint {
+        base,
+        api_key,
+        auth_mode,
+        extra_headers,
+    })
+}
+
+async fn refresh_asr_oauth_if_needed(
+    http: &reqwest::Client,
+    vault_v2: Option<&engine_providers::VaultV2>,
+    oauth: Option<&engine_providers::OAuthManager>,
+    catalog: Option<&engine_providers::CatalogStore>,
+    provider_id: &str,
+    privacy_mode: bool,
+) -> Result<(), String> {
+    let (Some(vault_v2), Some(oauth)) = (vault_v2, oauth) else {
+        return Ok(());
+    };
+    let canon = engine_providers::canonical_provider_alias(provider_id);
+    let env_keys = catalog
+        .and_then(|c| c.get_provider(&canon))
+        .map(|p| p.env)
+        .unwrap_or_default();
+    let Some(cred) = vault_v2.get_active_credential(&canon, &env_keys, !privacy_mode) else {
+        return Ok(());
+    };
+    let Some(token) = cred.oauth.as_ref() else {
+        return Ok(());
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if token.expires_at_ms == 0 || token.expires_at_ms > now_ms.saturating_add(5 * 60 * 1000) {
+        return Ok(());
+    }
+    let Some(aid) = cred.account_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(preset) = engine_providers::oauth_presets::oauth_presets_full_for(&canon)
+        .into_iter()
+        .find(|p| p.info.token_url.is_some())
+    else {
+        return Ok(());
+    };
+    let token_url = preset.info.token_url.unwrap_or_default();
+    let client_id = preset.client_id.unwrap_or_default();
+    oauth
+        .refresh_if_needed(vault_v2, http, aid, &token_url, &client_id)
+        .await
+        .map(|_| ())
+        .map_err(|e| engine_providers::redact_text(&e))
+}
+
+/// Dispatch WAV audio to configured 3-Tier ASR (Cloud API via CatalogStore + VaultV2, Local, or Cloud GPU Worker).
 pub async fn transcribe_wav_bytes(
     http: &reqwest::Client,
     vault: &SecureVault,
+    cfg: &PipelineConfig,
+    wav_bytes: Vec<u8>,
+    override_base_url: Option<&str>,
+    worker_token: Option<&str>,
+) -> Result<AsrTranscription, String> {
+    transcribe_wav_bytes_routed(
+        http,
+        vault,
+        None,
+        None,
+        cfg,
+        wav_bytes,
+        override_base_url,
+        worker_token,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn transcribe_wav_bytes_routed(
+    http: &reqwest::Client,
+    vault: &SecureVault,
+    vault_v2: Option<&engine_providers::VaultV2>,
+    catalog: Option<&engine_providers::CatalogStore>,
+    cfg: &PipelineConfig,
+    wav_bytes: Vec<u8>,
+    override_base_url: Option<&str>,
+    worker_token: Option<&str>,
+) -> Result<AsrTranscription, String> {
+    transcribe_wav_bytes_routed_with_oauth(
+        http,
+        vault,
+        vault_v2,
+        catalog,
+        None,
+        cfg,
+        wav_bytes,
+        override_base_url,
+        worker_token,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn transcribe_wav_bytes_routed_with_oauth(
+    http: &reqwest::Client,
+    vault: &SecureVault,
+    vault_v2: Option<&engine_providers::VaultV2>,
+    catalog: Option<&engine_providers::CatalogStore>,
+    oauth: Option<&engine_providers::OAuthManager>,
     cfg: &PipelineConfig,
     wav_bytes: Vec<u8>,
     override_base_url: Option<&str>,
@@ -227,21 +464,50 @@ pub async fn transcribe_wav_bytes(
             ));
         }
         let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-        let text = v["outputs"]["text"].as_str().unwrap_or("").trim().to_string();
+        let text = v["outputs"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
         let lang = v["outputs"]["language"]
             .as_str()
             .unwrap_or(&cfg.asr_language)
             .to_string();
-        return Ok(AsrTranscription { text, language: lang });
+        return Ok(AsrTranscription {
+            text,
+            language: lang,
+        });
     }
 
-    let stored = vault.get_provider(&cfg.asr_provider_id).ok().flatten();
-    let api_key = stored.as_ref().map(|c| c.api_key.clone()).unwrap_or_default();
-    let base = override_base_url
-        .map(String::from)
-        .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()))
-        .unwrap_or_else(|| default_asr_base_url(&cfg.asr_provider_id).to_string());
-    let base = base.trim_end_matches('/');
+    let _ = resolve_asr_endpoint(
+        vault,
+        vault_v2,
+        catalog,
+        &cfg.asr_provider_id,
+        override_base_url,
+        cfg.privacy_mode,
+    )?;
+    refresh_asr_oauth_if_needed(
+        http,
+        vault_v2,
+        oauth,
+        catalog,
+        &cfg.asr_provider_id,
+        cfg.privacy_mode,
+    )
+    .await?;
+    let endpoint = resolve_asr_endpoint(
+        vault,
+        vault_v2,
+        catalog,
+        &cfg.asr_provider_id,
+        override_base_url,
+        cfg.privacy_mode,
+    )?;
+    let base = endpoint.base;
+    let api_key = endpoint.api_key;
+    let auth_mode = endpoint.auth_mode;
+    let extra_headers = endpoint.extra_headers;
 
     // Deepgram raw WAV endpoint
     if cfg.asr_provider_id == "deepgram" {
@@ -251,10 +517,20 @@ pub async fn transcribe_wav_bytes(
         } else {
             url.push_str("&detect_language=true");
         }
+        let mut hdrs = reqwest::header::HeaderMap::new();
+        insert_extra_headers(&mut hdrs, &extra_headers);
+        set_header_str(
+            &mut hdrs,
+            reqwest::header::AUTHORIZATION,
+            format!("Token {api_key}"),
+        );
+        hdrs.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("audio/wav"),
+        );
         let resp = http
             .post(&url)
-            .header("Authorization", format!("Token {api_key}"))
-            .header("Content-Type", "audio/wav")
+            .headers(hdrs)
             .body(wav_bytes)
             .send()
             .await
@@ -277,10 +553,13 @@ pub async fn transcribe_wav_bytes(
             .as_str()
             .unwrap_or(&cfg.asr_language)
             .to_string();
-        return Ok(AsrTranscription { text, language: lang });
+        return Ok(AsrTranscription {
+            text,
+            language: lang,
+        });
     }
 
-    // OpenAI / Groq / Fireworks / DeepInfra / Compatible multipart /audio/transcriptions
+    // OpenAI / Groq / Fireworks / Mistral / DeepInfra / Alibaba / Custom multipart /audio/transcriptions
     let part = multipart::Part::bytes(wav_bytes)
         .file_name("segment.wav")
         .mime_str("audio/wav")
@@ -296,10 +575,37 @@ pub async fn transcribe_wav_bytes(
         form = form.text("prompt", cfg.vocabulary.clone());
     }
 
-    let mut req = http.post(format!("{base}/audio/transcriptions")).multipart(form);
+    let mut hdrs = reqwest::header::HeaderMap::new();
+    insert_extra_headers(&mut hdrs, &extra_headers);
     if !api_key.is_empty() {
-        req = req.bearer_auth(&api_key);
+        match auth_mode.as_deref() {
+            Some("x-api-key") => set_header_str(
+                &mut hdrs,
+                reqwest::header::HeaderName::from_static("x-api-key"),
+                api_key.clone(),
+            ),
+            Some("api-key") => set_header_str(
+                &mut hdrs,
+                reqwest::header::HeaderName::from_static("api-key"),
+                api_key.clone(),
+            ),
+            Some("token") => set_header_str(
+                &mut hdrs,
+                reqwest::header::AUTHORIZATION,
+                format!("Token {api_key}"),
+            ),
+            Some("none") => {}
+            _ => set_header_str(
+                &mut hdrs,
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {api_key}"),
+            ),
+        }
     }
+    let req = http
+        .post(format!("{base}/audio/transcriptions"))
+        .headers(hdrs)
+        .multipart(form);
     let resp = req
         .send()
         .await
@@ -318,7 +624,10 @@ pub async fn transcribe_wav_bytes(
         .as_str()
         .unwrap_or(&cfg.asr_language)
         .to_string();
-    Ok(AsrTranscription { text, language: lang })
+    Ok(AsrTranscription {
+        text,
+        language: lang,
+    })
 }
 
 /// Sequence-ordered dialogue context buffer keyed by `utterance_id` so parallel
@@ -385,7 +694,9 @@ pub async fn process_captured_segment(
                 .await
                 .unwrap_or(true);
                 if !active {
-                    tracing::debug!("Per-app gate skipped segment: '{app_name}' is not emitting audio");
+                    tracing::debug!(
+                        "Per-app gate skipped segment: '{app_name}' is not emitting audio"
+                    );
                     return;
                 }
             }
@@ -393,6 +704,15 @@ pub async fn process_captured_segment(
     }
 
     let cfg = state.pipeline_cfg.lock().clone();
+    // A final segment closes the current utterance: drop its partial-hypothesis
+    // state up front so an early return below (empty ASR, VAD reject, breaker
+    // open) can never leak stale confirmed tokens into the NEXT utterance.
+    if !seg.partial {
+        match seg.channel {
+            SpeakerChannel::Them => hyp_them.reset(),
+            SpeakerChannel::You => hyp_you.reset(),
+        }
+    }
     // Run lightweight Silero VAD v6.2 pre-gate for ALL ASR tiers (local + cloud WS/REST)
     // outside the OS audio callback so music/clicks/SFX never trigger partials or waste cloud quota.
     // Fails open (`true`) whenever Silero VAD isn't loaded yet.
@@ -408,7 +728,9 @@ pub async fn process_captured_segment(
         // Adaptive CPU partial gating: allow live partials on GPU or fast CPU models (<750ms last run),
         // skipping only when a heavy CPU model is falling behind real time.
         let status = state.transcribe.status();
-        let last_ms = state.last_asr_elapsed_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let last_ms = state
+            .last_asr_elapsed_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
         if seg.partial && !status.is_gpu && last_ms >= 750 {
             return;
         }
@@ -446,32 +768,72 @@ pub async fn process_captured_segment(
             Err(e) => {
                 let bstate = state.watchdog.asr_breaker.lock().record_failure();
                 let msg = format!("Rust ASR (transcribe.cpp/{}) error: {e}", cfg.asr_model);
-                state.watchdog.mark_error("asr", if bstate == crate::BreakerState::Open { "degraded" } else { "healthy" }, &msg);
+                state.watchdog.mark_error(
+                    "asr",
+                    if bstate == crate::BreakerState::Open {
+                        "degraded"
+                    } else {
+                        "healthy"
+                    },
+                    &msg,
+                );
                 *state.last_pipeline_error.lock() = Some(msg.clone());
                 state.log_event(
                     "error",
                     "asr",
                     msg.clone(),
                     None,
-                    Some("Open Settings → Local AI to verify a GGUF speech model is loaded.".into()),
+                    Some(
+                        "Open Settings → Local AI to verify a GGUF speech model is loaded.".into(),
+                    ),
                 );
                 tracing::debug!("{msg}");
                 return;
             }
         }
     } else if cfg.asr_tier == "cloud-api" && cfg.asr_provider_id == "deepgram" && cfg.streaming {
-        // Low-latency Deepgram Nova-3 WebSocket streaming with automatic REST fallback.
-        let stored = state.vault.get_provider("deepgram").ok().flatten();
-        let api_key = stored.as_ref().map(|c| c.api_key.clone()).unwrap_or_default();
-        let base = stored
-            .as_ref()
-            .and_then(|c| c.base_url.clone())
-            .unwrap_or_else(|| default_asr_base_url("deepgram").to_string());
-        let ws_url = crate::ws_asr::deepgram_ws_url(&base, &cfg.asr_model, &cfg.asr_language, &cfg.vocabulary);
+        // Enforce Privacy Mode hard lock + resolve via VaultV2 / CatalogStore
+        if let Err(e) = refresh_asr_oauth_if_needed(
+            &state.http,
+            Some(&state.vault_v2),
+            Some(&state.oauth),
+            Some(&state.catalog),
+            "deepgram",
+            cfg.privacy_mode,
+        )
+        .await
+        {
+            *state.last_pipeline_error.lock() = Some(e);
+            return;
+        }
+        let endpoint = match resolve_asr_endpoint(
+            &state.vault,
+            Some(&state.vault_v2),
+            Some(&state.catalog),
+            "deepgram",
+            None,
+            cfg.privacy_mode,
+        ) {
+            Ok(ep) => ep,
+            Err(e) => {
+                *state.last_pipeline_error.lock() = Some(e);
+                return;
+            }
+        };
+        let base = endpoint.base;
+        let api_key = endpoint.api_key;
+        let ws_url = crate::ws_asr::deepgram_ws_url(
+            &base,
+            &cfg.asr_model,
+            &cfg.asr_language,
+            &cfg.vocabulary,
+        );
         let st_partial = state.clone();
         let uid = seg.utterance_id;
         let seg_dur = seg.duration_sec;
-        let ws_start_gen = state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
+        let ws_start_gen = state
+            .live_reset_gen
+            .load(std::sync::atomic::Ordering::Relaxed);
         let spk = match seg.channel {
             SpeakerChannel::You => "you",
             SpeakerChannel::Them => "them",
@@ -482,7 +844,11 @@ pub async fn process_captured_segment(
             &seg.samples,
             &cfg.asr_language,
             move |text, lang| {
-                if st_partial.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != ws_start_gen {
+                if st_partial
+                    .live_reset_gen
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != ws_start_gen
+                {
                     return;
                 }
                 if classify_asr_segment(&text, seg_dur).is_err() {
@@ -509,7 +875,19 @@ pub async fn process_captured_segment(
             Err(ws_err) => {
                 tracing::debug!("Deepgram WS failed ({ws_err}); falling back to REST");
                 let wav = encode_wav_16k_mono(&seg.samples, seg.sample_rate);
-                match transcribe_wav_bytes(&state.http, &state.vault, &cfg, wav, None, None).await {
+                match transcribe_wav_bytes_routed_with_oauth(
+                    &state.http,
+                    &state.vault,
+                    Some(&state.vault_v2),
+                    Some(&state.catalog),
+                    Some(&state.oauth),
+                    &cfg,
+                    wav,
+                    None,
+                    None,
+                )
+                .await
+                {
                     Ok(res) if !res.text.is_empty() => {
                         *state.last_pipeline_error.lock() = None;
                         state.touch_last_speech();
@@ -526,18 +904,43 @@ pub async fn process_captured_segment(
             }
         }
     } else if cfg.asr_tier == "cloud-api" && cfg.asr_provider_id == "soniox" && cfg.streaming {
-        // Low-latency Soniox Real-Time WebSocket streaming (`pcm_s16le` 16 kHz + context terms).
-        let stored = state.vault.get_provider("soniox").ok().flatten();
-        let api_key = stored.as_ref().map(|c| c.api_key.clone()).unwrap_or_default();
-        let base = stored
-            .as_ref()
-            .and_then(|c| c.base_url.clone())
-            .unwrap_or_else(|| default_asr_base_url("soniox").to_string());
+        // Enforce Privacy Mode hard lock + resolve via VaultV2 / CatalogStore
+        if let Err(e) = refresh_asr_oauth_if_needed(
+            &state.http,
+            Some(&state.vault_v2),
+            Some(&state.oauth),
+            Some(&state.catalog),
+            "soniox",
+            cfg.privacy_mode,
+        )
+        .await
+        {
+            *state.last_pipeline_error.lock() = Some(e);
+            return;
+        }
+        let endpoint = match resolve_asr_endpoint(
+            &state.vault,
+            Some(&state.vault_v2),
+            Some(&state.catalog),
+            "soniox",
+            None,
+            cfg.privacy_mode,
+        ) {
+            Ok(ep) => ep,
+            Err(e) => {
+                *state.last_pipeline_error.lock() = Some(e);
+                return;
+            }
+        };
+        let base = endpoint.base;
+        let api_key = endpoint.api_key;
         let ws_url = crate::ws_asr::soniox_ws_url(&base);
         let st_partial = state.clone();
         let uid = seg.utterance_id;
         let seg_dur = seg.duration_sec;
-        let ws_start_gen = state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
+        let ws_start_gen = state
+            .live_reset_gen
+            .load(std::sync::atomic::Ordering::Relaxed);
         let spk = match seg.channel {
             SpeakerChannel::You => "you",
             SpeakerChannel::Them => "them",
@@ -550,7 +953,11 @@ pub async fn process_captured_segment(
             &cfg.asr_language,
             &cfg.vocabulary,
             move |text, lang| {
-                if st_partial.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != ws_start_gen {
+                if st_partial
+                    .live_reset_gen
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != ws_start_gen
+                {
                     return;
                 }
                 if classify_asr_segment(&text, seg_dur).is_err() {
@@ -590,13 +997,20 @@ pub async fn process_captured_segment(
     } else {
         let wav = encode_wav_16k_mono(&seg.samples, seg.sample_rate);
         let stored_token = state.worker_cfg.lock().auth_token.clone();
-        match transcribe_wav_bytes(
+        match transcribe_wav_bytes_routed_with_oauth(
             &state.http,
             &state.vault,
+            Some(&state.vault_v2),
+            Some(&state.catalog),
+            Some(&state.oauth),
             &cfg,
             wav,
             None,
-            if stored_token.is_empty() { None } else { Some(stored_token.as_str()) },
+            if stored_token.is_empty() {
+                None
+            } else {
+                Some(stored_token.as_str())
+            },
         )
         .await
         {
@@ -614,7 +1028,10 @@ pub async fn process_captured_segment(
                     "asr",
                     msg.clone(),
                     None,
-                    Some("Check your cloud ASR API key or switch to Local Native Rust Engine.".into()),
+                    Some(
+                        "Check your cloud ASR API key or switch to Local Native Rust Engine."
+                            .into(),
+                    ),
                 );
                 tracing::debug!("{msg}");
                 return;
@@ -639,7 +1056,11 @@ pub async fn process_captured_segment(
         let tokens = tokenize(&asr.text);
         let _ = hyp.insert(&tokens);
         let stable = hyp.confirmed_text();
-        let display_orig = if stable.is_empty() { asr.text.clone() } else { stable };
+        let display_orig = if stable.is_empty() {
+            asr.text.clone()
+        } else {
+            stable
+        };
         state.record_and_broadcast(crate::LiveSubtitleLine {
             id: seg.utterance_id,
             speaker: speaker.into(),
@@ -651,23 +1072,34 @@ pub async fn process_captured_segment(
         return;
     }
 
-    let tokens = tokenize(&asr.text);
-    let _ = hyp.insert(&tokens);
-    let _ = hyp.flush();
-    let finalized_text = {
-        let confirmed = hyp.confirmed_text();
-        hyp.reset();
-        if confirmed.trim().is_empty() {
-            asr.text
-        } else {
-            let clean = detokenize(&tokenize(&confirmed));
-            if clean.len() + 4 < asr.text.len() {
-                asr.text
-            } else {
-                clean
+    // The final pass transcribes exactly this segment's samples, so it is the
+    // authoritative text. Do NOT prefer the LocalAgreement text confirmed from
+    // partials: partial snapshots cover the whole pre-cut buffer, so after a
+    // backtrack (max-duration) cut they contain words that physically belong to
+    // the next segment -> the same words were shown twice ("…你确实是" +
+    // "你确实是…", "…张颂，你清楚，" + "张颂，你清楚，…").
+    hyp.reset();
+    let mut finalized_text = asr.text.trim().to_string();
+
+    // Safety net for words straddling a cut: if this segment directly follows
+    // the previous one (no real pause in between) and repeats its tail, trim the
+    // repeated head.
+    if seg.channel == SpeakerChannel::Them {
+        if let Some(prev) = recent_them.last() {
+            let since_prev = crate::unix_now() - prev.ts_sec;
+            let adjacent = since_prev <= seg.duration_sec as f64 + 1.5;
+            if adjacent {
+                if let Some(trimmed) = strip_cross_segment_overlap(&prev.text, &finalized_text) {
+                    tracing::debug!(
+                        "Trimmed cross-segment overlap: '{}' -> '{}'",
+                        finalized_text,
+                        trimmed
+                    );
+                    finalized_text = trimmed;
+                }
             }
         }
-    };
+    }
 
     // Battle-tested LiveTranslate Hallucination, Noise & Speech-Rate Filter
     if let Err(reason) = classify_asr_segment(&finalized_text, seg.duration_sec) {
@@ -676,7 +1108,9 @@ pub async fn process_captured_segment(
     }
 
     let now = crate::unix_now();
-    if seg.channel == SpeakerChannel::You && is_likely_mic_echo(&finalized_text, now, recent_them, 2.5) {
+    if seg.channel == SpeakerChannel::You
+        && is_likely_mic_echo(&finalized_text, now, recent_them, 2.5)
+    {
         tracing::debug!("Echo guard suppressed mic bleed: {}", finalized_text);
         return;
     }
@@ -703,7 +1137,10 @@ pub async fn process_captured_segment(
                 eff_target = rule.target_lang;
             }
             if !rule.prompt_preset.is_empty() {
-                eff_vocab = format!("{eff_vocab} | AppTone({}): {}", fg.process_name, rule.prompt_preset);
+                eff_vocab = format!(
+                    "{eff_vocab} | AppTone({}): {}",
+                    fg.process_name, rule.prompt_preset
+                );
             }
         }
     }
@@ -735,7 +1172,9 @@ pub async fn process_captured_segment(
     };
     let same_lang = !eff_target.is_empty()
         && eff_source != "auto"
-        && eff_source.to_lowercase().starts_with(&eff_target.to_lowercase());
+        && eff_source
+            .to_lowercase()
+            .starts_with(&eff_target.to_lowercase());
 
     if same_lang {
         let line = crate::LiveSubtitleLine {
@@ -767,7 +1206,9 @@ pub async fn process_captured_segment(
     let utterance_id = seg.utterance_id;
     let channel = seg.channel;
     let seg_dur_sec = seg.duration_sec as f64;
-    let start_gen = state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
+    let start_gen = state
+        .live_reset_gen
+        .load(std::sync::atomic::Ordering::Relaxed);
     let speaker_owned = speaker.to_string();
     let ctx_snapshot = context_pairs.lock().snapshot();
 
@@ -776,7 +1217,11 @@ pub async fn process_captured_segment(
             Ok(p) => p,
             Err(_) => return,
         };
-        if state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != start_gen {
+        if state
+            .live_reset_gen
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != start_gen
+        {
             return;
         }
         let mut translation_ok = false;
@@ -797,72 +1242,110 @@ pub async fn process_captured_segment(
                 tr
             }
             Err(primary_err) => {
-                if state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != start_gen {
+                if state
+                    .live_reset_gen
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    != start_gen
+                {
                     return;
                 }
-                // Automatic Fallback Chain (only if fallback provider is configured & distinct)
-                let fb_opt = cfg
-                    .fallback_provider_id
-                    .clone()
-                    .filter(|id| !id.trim().is_empty() && id != &cfg.translation_provider_id);
-                if let Some(fb_id) = fb_opt {
-                    let fb_has_cred = matches!(fb_id.as_str(), "lmstudio" | "ollama" | "local-gguf")
-                        || state.vault.get_provider(&fb_id).ok().flatten().is_some();
-                    if fb_has_cred {
-                        state.log_event(
-                            "warn",
-                            "translate",
-                            format!("Primary '{}' failed; falling back to '{}'", cfg.translation_provider_id, fb_id),
-                            Some(primary_err.clone()),
-                            None,
-                        );
-                        let fb_req = crate::TranslateApiReq {
-                            provider_id: fb_id.clone(),
-                            model: cfg.fallback_model.clone(),
-                            base_url: None,
-                            api_key: None,
-                            text: finalized_text.clone(),
-                            source_lang: Some(eff_source.clone()),
-                            target_lang: eff_target.clone(),
-                            glossary: Some(eff_vocab.clone()),
-                            publish: Some(false),
-                        };
-                        match crate::execute_translation_with_context(&state, &fb_req, Some(&ctx_snapshot), None).await {
-                            Ok(tr) if !tr.is_empty() && !engine_core::detect_repetition_loop(&tr) => {
-                                translation_ok = true;
-                                tr
-                            }
-                            _ => {
-                                let msg = format!(
-                                    "Translation ({} + fallback {}) failed: {primary_err}",
-                                    cfg.translation_provider_id, fb_id
-                                );
-                                *state.last_pipeline_error.lock() = Some(msg.clone());
-                                state.log_event(
-                                    "error",
-                                    "translate",
-                                    msg,
-                                    None,
-                                    Some("Check that LM Studio or your fallback provider is online & loaded.".into()),
-                                );
-                                finalized_text.clone()
-                            }
-                        }
-                    } else {
-                        let msg = format!(
-                            "Translation ({}) failed: {primary_err}",
-                            cfg.translation_provider_id
-                        );
-                        *state.last_pipeline_error.lock() = Some(msg.clone());
-                        state.log_event(
-                            "error",
-                            "translate",
-                            msg,
-                            None,
-                            Some("Check that LM Studio or your selected translation provider is online & has a model loaded.".into()),
-                        );
-                        finalized_text.clone()
+                // Multi-hop Automatic Fallback Chain (respects Privacy Mode hard lock!)
+                let mut chain: Vec<FallbackRoute> = cfg
+                    .fallback_chain
+                    .iter()
+                    .filter(|r| !r.provider_id.trim().is_empty())
+                    .cloned()
+                    .collect();
+                if chain.is_empty() {
+                    if let Some(fb_id) = cfg
+                        .fallback_provider_id
+                        .clone()
+                        .filter(|id| !id.trim().is_empty() && id != &cfg.translation_provider_id)
+                    {
+                        chain.push(FallbackRoute {
+                            provider_id: fb_id,
+                            model: cfg.fallback_model.clone().unwrap_or_default(),
+                            variant: None,
+                        });
                     }
+                }
+                let mut picked = None;
+                for hop in &chain {
+                    let fb_id = engine_providers::canonical_provider_alias(&hop.provider_id);
+                    if fb_id
+                        == engine_providers::canonical_provider_alias(&cfg.translation_provider_id)
+                    {
+                        continue;
+                    }
+                    let is_local = matches!(fb_id.as_str(), "lmstudio" | "ollama" | "local-gguf");
+                    if cfg.privacy_mode && !is_local {
+                        continue;
+                    }
+                    let env_keys = state
+                        .catalog
+                        .get_provider(&fb_id)
+                        .map(|p| p.env)
+                        .unwrap_or_default();
+                    let has_cred = is_local
+                        || state.vault.get_provider(&fb_id).ok().flatten().is_some()
+                        || state
+                            .vault_v2
+                            .get_active_credential(&fb_id, &env_keys, !cfg.privacy_mode)
+                            .is_some();
+                    if !has_cred {
+                        continue;
+                    }
+                    state.log_event(
+                        "warn",
+                        "translate",
+                        format!(
+                            "Primary '{}' failed; falling back to '{}'",
+                            cfg.translation_provider_id, fb_id
+                        ),
+                        Some(primary_err.clone()),
+                        None,
+                    );
+                    state.emit_provider_event(
+                        "route.failover",
+                        serde_json::json!({ "from": cfg.translation_provider_id, "to": fb_id, "model": hop.model }),
+                    );
+                    let fb_req = crate::TranslateApiReq {
+                        provider_id: fb_id.clone(),
+                        model: (!hop.model.trim().is_empty()).then(|| hop.model.clone()),
+                        base_url: None,
+                        api_key: None,
+                        text: finalized_text.clone(),
+                        source_lang: Some(eff_source.clone()),
+                        target_lang: eff_target.clone(),
+                        glossary: Some(eff_vocab.clone()),
+                        publish: Some(false),
+                    };
+                    if let Ok(tr) = crate::execute_translation_with_context(
+                        &state,
+                        &fb_req,
+                        Some(&ctx_snapshot),
+                        None,
+                    )
+                    .await
+                    {
+                        if !tr.is_empty()
+                            && !engine_core::detect_repetition_loop(&tr)
+                            && !engine_core::translation_leaks_cjk(&eff_target, &tr)
+                        {
+                            picked = Some(tr);
+                            break;
+                        }
+                    }
+                }
+                if let Some(tr) = picked {
+                    translation_ok = true;
+                    tr
+                } else if let Some(best) = crate::live_pro::best_effort_from_err(&primary_err) {
+                    // Primary produced a usable-but-impure line (e.g. one leaked
+                    // source word) and no fallback could do better: show it
+                    // rather than the untranslated original, but keep it out of
+                    // the dialogue context so it cannot steer later lines.
+                    best
                 } else {
                     let msg = format!(
                         "Translation ({}) failed: {primary_err}",
@@ -874,7 +1357,7 @@ pub async fn process_captured_segment(
                         "translate",
                         msg,
                         None,
-                        Some("Check that LM Studio or your selected translation provider is online & has a model loaded.".into()),
+                        Some("Check your API key, rate limits, fallback chain, or local server status.".into()),
                     );
                     finalized_text.clone()
                 }
@@ -882,7 +1365,11 @@ pub async fn process_captured_segment(
             Ok(_) => finalized_text.clone(),
         };
 
-        if state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != start_gen {
+        if state
+            .live_reset_gen
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != start_gen
+        {
             return;
         }
         // Keep chronological dialogue context from both Them and You (when translation succeeded)

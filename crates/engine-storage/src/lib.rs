@@ -51,6 +51,66 @@ pub struct MeetingChapter {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UsageEventRow {
+    pub id: i64,
+    pub session_id: Option<i64>,
+    pub ts: f64,
+    pub task: String,
+    pub provider_id: String,
+    pub account_id: Option<String>,
+    pub model_id: String,
+    pub variant: Option<String>,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub audio_seconds: f64,
+    pub cost_usd: f64,
+    pub latency_ms: i64,
+    pub ttft_ms: i64,
+    pub status: String,
+    pub error_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProviderUsageBucket {
+    pub provider_id: String,
+    pub requests: i64,
+    pub cost_usd: f64,
+    pub total_tokens: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageSummary {
+    pub requests: i64,
+    pub errors: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub audio_seconds: f64,
+    pub cost_usd: f64,
+    pub avg_latency_ms: f64,
+    pub by_provider: Vec<ProviderUsageBucket>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelPrefRow {
+    pub model_key: String,
+    #[serde(default)]
+    pub favorite: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub last_used_at: f64,
+    #[serde(default)]
+    pub default_live_variant: Option<String>,
+    #[serde(default)]
+    pub default_quality_variant: Option<String>,
+}
+
 /// Normalize text for multilingual full-text search:
 /// - Unifies Arabic/Persian Yeh & Kaf variants (`ي/ى -> ی`, `ك -> ک`, `ۀ -> ه`)
 /// - Strips Arabic diacritics, tatweel, zero-width non-joiner (ZWNJ), ZWSP, BiDi marks & BOM
@@ -150,6 +210,37 @@ impl SeaVoiceStore {
                  title TEXT NOT NULL,
                  updated_at REAL NOT NULL,
                  payload_json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS usage_events (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id INTEGER,
+                 ts REAL NOT NULL,
+                 task TEXT NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 account_id TEXT,
+                 model_id TEXT NOT NULL,
+                 variant TEXT,
+                 input_tokens INTEGER NOT NULL DEFAULT 0,
+                 output_tokens INTEGER NOT NULL DEFAULT 0,
+                 reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                 cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                 cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                 audio_seconds REAL NOT NULL DEFAULT 0.0,
+                 cost_usd REAL NOT NULL DEFAULT 0.0,
+                 latency_ms INTEGER NOT NULL DEFAULT 0,
+                 ttft_ms INTEGER NOT NULL DEFAULT 0,
+                 status TEXT NOT NULL DEFAULT 'ok',
+                 error_kind TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts);
+             CREATE INDEX IF NOT EXISTS idx_usage_session ON usage_events(session_id);
+             CREATE TABLE IF NOT EXISTS model_prefs (
+                 model_key TEXT PRIMARY KEY,
+                 favorite INTEGER NOT NULL DEFAULT 0,
+                 hidden INTEGER NOT NULL DEFAULT 0,
+                 last_used_at REAL NOT NULL DEFAULT 0.0,
+                 default_live_variant TEXT,
+                 default_quality_variant TEXT
              );",
         )?;
 
@@ -544,6 +635,186 @@ impl SeaVoiceStore {
         } else {
             Ok(None)
         }
+    }
+
+    pub fn add_usage_event(&self, ev: &UsageEventRow) -> Result<i64, StorageError> {
+        self.conn.execute(
+            "INSERT INTO usage_events(
+                session_id, ts, task, provider_id, account_id, model_id, variant,
+                input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens,
+                audio_seconds, cost_usd, latency_ms, ttft_ms, status, error_kind
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+            params![
+                ev.session_id,
+                ev.ts,
+                ev.task,
+                ev.provider_id,
+                ev.account_id,
+                ev.model_id,
+                ev.variant,
+                ev.input_tokens,
+                ev.output_tokens,
+                ev.reasoning_tokens,
+                ev.cache_read_tokens,
+                ev.cache_write_tokens,
+                ev.audio_seconds,
+                ev.cost_usd,
+                ev.latency_ms,
+                ev.ttft_ms,
+                ev.status,
+                ev.error_kind,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn usage_total_cost(&self, since_ts: f64, session_id: Option<i64>) -> Result<f64, StorageError> {
+        let cost: f64 = match session_id {
+            Some(sid) => self.conn.query_row(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) FROM usage_events WHERE ts >= ?1 AND session_id = ?2",
+                params![since_ts, sid],
+                |r| r.get(0),
+            )?,
+            None => self.conn.query_row(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) FROM usage_events WHERE ts >= ?1",
+                params![since_ts],
+                |r| r.get(0),
+            )?,
+        };
+        Ok(cost)
+    }
+
+    pub fn usage_summary(&self, since_ts: f64, session_id: Option<i64>) -> Result<UsageSummary, StorageError> {
+        let (requests, errors, in_tok, out_tok, r_tok, cr_tok, aud_sec, cost_usd, avg_lat): (i64, i64, i64, i64, i64, i64, f64, f64, f64) = match session_id {
+            Some(sid) => self.conn.query_row(
+                "SELECT COUNT(*), SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END),
+                        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                        COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cache_read_tokens),0),
+                        COALESCE(SUM(audio_seconds),0.0), COALESCE(SUM(cost_usd),0.0),
+                        COALESCE(AVG(NULLIF(latency_ms, 0)), 0.0)
+                 FROM usage_events WHERE ts >= ?1 AND session_id = ?2",
+                params![since_ts, sid],
+                |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0), r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+            )?,
+            None => self.conn.query_row(
+                "SELECT COUNT(*), SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END),
+                        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+                        COALESCE(SUM(reasoning_tokens),0), COALESCE(SUM(cache_read_tokens),0),
+                        COALESCE(SUM(audio_seconds),0.0), COALESCE(SUM(cost_usd),0.0),
+                        COALESCE(AVG(NULLIF(latency_ms, 0)), 0.0)
+                 FROM usage_events WHERE ts >= ?1",
+                params![since_ts],
+                |r| Ok((r.get(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0), r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)),
+            )?,
+        };
+        let mut by_provider = Vec::new();
+        let sql = if session_id.is_some() {
+            "SELECT provider_id, COUNT(*), COALESCE(SUM(cost_usd),0.0), COALESCE(SUM(input_tokens + output_tokens),0)
+             FROM usage_events WHERE ts >= ?1 AND session_id = ?2 GROUP BY provider_id ORDER BY 3 DESC, 2 DESC"
+        } else {
+            "SELECT provider_id, COUNT(*), COALESCE(SUM(cost_usd),0.0), COALESCE(SUM(input_tokens + output_tokens),0)
+             FROM usage_events WHERE ts >= ?1 GROUP BY provider_id ORDER BY 3 DESC, 2 DESC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| Ok(ProviderUsageBucket {
+            provider_id: r.get(0)?,
+            requests: r.get(1)?,
+            cost_usd: r.get(2)?,
+            total_tokens: r.get(3)?,
+        });
+        let rows = if let Some(sid) = session_id {
+            stmt.query_map(params![since_ts, sid], map_row)?.collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map(params![since_ts], map_row)?.collect::<Result<Vec<_>, _>>()?
+        };
+        by_provider.extend(rows);
+        Ok(UsageSummary {
+            requests,
+            errors,
+            input_tokens: in_tok,
+            output_tokens: out_tok,
+            reasoning_tokens: r_tok,
+            cache_read_tokens: cr_tok,
+            audio_seconds: aud_sec,
+            cost_usd,
+            avg_latency_ms: avg_lat,
+            by_provider,
+        })
+    }
+
+    pub fn list_usage_events(&self, session_id: Option<i64>, limit: usize) -> Result<Vec<UsageEventRow>, StorageError> {
+        let map_row = |r: &rusqlite::Row<'_>| Ok(UsageEventRow {
+            id: r.get(0)?,
+            session_id: r.get(1)?,
+            ts: r.get(2)?,
+            task: r.get(3)?,
+            provider_id: r.get(4)?,
+            account_id: r.get(5)?,
+            model_id: r.get(6)?,
+            variant: r.get(7)?,
+            input_tokens: r.get(8)?,
+            output_tokens: r.get(9)?,
+            reasoning_tokens: r.get(10)?,
+            cache_read_tokens: r.get(11)?,
+            cache_write_tokens: r.get(12)?,
+            audio_seconds: r.get(13)?,
+            cost_usd: r.get(14)?,
+            latency_ms: r.get(15)?,
+            ttft_ms: r.get(16)?,
+            status: r.get(17)?,
+            error_kind: r.get(18)?,
+        });
+        let sql = if session_id.is_some() {
+            "SELECT id,session_id,ts,task,provider_id,account_id,model_id,variant,input_tokens,output_tokens,reasoning_tokens,cache_read_tokens,cache_write_tokens,audio_seconds,cost_usd,latency_ms,ttft_ms,status,error_kind FROM usage_events WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2"
+        } else {
+            "SELECT id,session_id,ts,task,provider_id,account_id,model_id,variant,input_tokens,output_tokens,reasoning_tokens,cache_read_tokens,cache_write_tokens,audio_seconds,cost_usd,latency_ms,ttft_ms,status,error_kind FROM usage_events ORDER BY id DESC LIMIT ?1"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let out = if let Some(sid) = session_id {
+            stmt.query_map(params![sid, limit as i64], map_row)?.collect::<Result<Vec<_>, _>>()?
+        } else {
+            stmt.query_map(params![limit as i64], map_row)?.collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(out)
+    }
+
+    pub fn list_model_prefs(&self) -> Result<Vec<ModelPrefRow>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT model_key, favorite, hidden, last_used_at, default_live_variant, default_quality_variant FROM model_prefs",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ModelPrefRow {
+                model_key: r.get(0)?,
+                favorite: r.get::<_, i64>(1)? != 0,
+                hidden: r.get::<_, i64>(2)? != 0,
+                last_used_at: r.get(3)?,
+                default_live_variant: r.get(4)?,
+                default_quality_variant: r.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn upsert_model_pref(&self, pref: &ModelPrefRow) -> Result<(), StorageError> {
+        self.conn.execute(
+            "INSERT INTO model_prefs(model_key, favorite, hidden, last_used_at, default_live_variant, default_quality_variant)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(model_key) DO UPDATE SET
+               favorite = excluded.favorite,
+               hidden = excluded.hidden,
+               last_used_at = excluded.last_used_at,
+               default_live_variant = excluded.default_live_variant,
+               default_quality_variant = excluded.default_quality_variant",
+            params![
+                pref.model_key,
+                i64::from(pref.favorite),
+                i64::from(pref.hidden),
+                pref.last_used_at,
+                pref.default_live_variant,
+                pref.default_quality_variant,
+            ],
+        )?;
+        Ok(())
     }
 }
 

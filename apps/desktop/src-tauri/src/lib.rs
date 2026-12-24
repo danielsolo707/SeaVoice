@@ -169,6 +169,36 @@ fn get_daemon_token(state: tauri::State<'_, OverlayLockState>) -> Option<String>
         .and_then(|g| g.as_ref().map(|d| d.auth_token.clone()))
 }
 
+/// Open an external http(s) URL in the default browser. WebView2 blocks
+/// `window.open` for external links, so delegate to the OS shell handler.
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = tauri::Url::parse(&url).map_err(|e| format!("invalid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("only http/https URLs are allowed".into());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", parsed.as_str()])
+            .spawn()
+            .map_err(|e| format!("failed to open browser: {e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let cmd = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(cmd)
+            .arg(parsed.as_str())
+            .spawn()
+            .map_err(|e| format!("failed to open browser: {e}"))?;
+    }
+    Ok(())
+}
+
 fn position_overlay_for_style(win: &tauri::WebviewWindow, style: &str) {
     let (w, h): (f64, f64) = if style == "stream" {
         (520.0, 340.0)
@@ -676,6 +706,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_daemon_url,
             get_daemon_token,
+            open_external_url,
             toggle_overlay,
             set_overlay_visible,
             set_overlay_style_geometry,

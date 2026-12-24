@@ -6,6 +6,7 @@ members = [
     "crates/engine-storage",
     "crates/engine-local-models",
     "crates/engine-native-win",
+    "crates/engine-providers",
     "crates/engine-transcribe",
     "crates/engine-daemon",
     "apps/cli",
@@ -25,6 +26,7 @@ engine-audio = { path = "crates/engine-audio" }
 engine-storage = { path = "crates/engine-storage" }
 engine-local-models = { path = "crates/engine-local-models" }
 engine-native-win = { path = "crates/engine-native-win" }
+engine-providers = { path = "crates/engine-providers" }
 engine-transcribe = { path = "crates/engine-transcribe" }
 engine-daemon = { path = "crates/engine-daemon" }
 
@@ -32,6 +34,7 @@ axum = { version = "0.8", features = ["ws", "macros"] }
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 cpal = "0.15"
+flate2 = "1.1"
 futures-util = "0.3"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
@@ -50,6 +53,7 @@ tower-http = { version = "0.6", features = ["cors"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"
+url = "2.5"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

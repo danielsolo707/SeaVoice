@@ -16,3 +16,7 @@ models/
 logs/
 transcripts/
 .instance.lock
+.playwright-mcp/
+.workbuddy-ai/
+.env
+.env.*

@@ -1,8 +1,8 @@
 import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import {
-  DAEMON_BASE,
   daemon,
+  subscribeDaemonEvent,
   type DiscoveredLocalModel,
   type DiscoveredLocalProvider,
   type DownloadProgress,
@@ -14,6 +14,15 @@ import {
   type WorkerStatus,
 } from "../lib/daemon.js"
 import { SpeechModelPickerModal } from "./SpeechModelPickerModal.js"
+
+// Module-level snapshot so switching tabs never flashes "0 verified on disk" / "No LM Studio models found".
+let cachedProviders: DiscoveredLocalProvider[] = []
+let cachedPipeCfg: PipelineConfig | null = null
+let cachedWorkerStat: WorkerStatus | null = null
+let cachedHw: HardwareInfo | null = null
+let cachedVerifiedAsr: VerifiedAsrModel[] = []
+let cachedMemSnap: MemorySnapshot | null = null
+let cachedPrereqs: SystemPrereqs | null = null
 
 interface Props {
   t: (k: string) => string
@@ -37,13 +46,13 @@ function formatBytes(bytes?: number | null): string {
 }
 
 export function LocalProvidersPanel(props: Props) {
-  const [providers, setProviders] = createSignal<DiscoveredLocalProvider[]>([])
-  const [pipeCfg, setPipeCfg] = createSignal<PipelineConfig | null>(null)
-  const [workerStat, setWorkerStat] = createSignal<WorkerStatus | null>(null)
-  const [hw, setHw] = createSignal<HardwareInfo | null>(null)
-  const [verifiedAsr, setVerifiedAsr] = createSignal<VerifiedAsrModel[]>([])
-  const [memSnap, setMemSnap] = createSignal<MemorySnapshot | null>(null)
-  const [prereqs, setPrereqs] = createSignal<SystemPrereqs | null>(null)
+  const [providers, setProviders] = createSignal<DiscoveredLocalProvider[]>(cachedProviders)
+  const [pipeCfg, setPipeCfg] = createSignal<PipelineConfig | null>(cachedPipeCfg)
+  const [workerStat, setWorkerStat] = createSignal<WorkerStatus | null>(cachedWorkerStat)
+  const [hw, setHw] = createSignal<HardwareInfo | null>(cachedHw)
+  const [verifiedAsr, setVerifiedAsr] = createSignal<VerifiedAsrModel[]>(cachedVerifiedAsr)
+  const [memSnap, setMemSnap] = createSignal<MemorySnapshot | null>(cachedMemSnap)
+  const [prereqs, setPrereqs] = createSignal<SystemPrereqs | null>(cachedPrereqs)
   const [vulkanProg, setVulkanProg] = createSignal<DownloadProgress | null>(null)
   const [vadProg, setVadProg] = createSignal<DownloadProgress | null>(null)
   const [llamaProg, setLlamaProg] = createSignal<DownloadProgress | null>(null)
@@ -76,40 +85,129 @@ export function LocalProvidersPanel(props: Props) {
     })
   }
 
+  const invalidateLocalCaches = () => {
+    cachedProviders = []
+    cachedPipeCfg = null
+    cachedWorkerStat = null
+    cachedHw = null
+    cachedVerifiedAsr = []
+    cachedMemSnap = null
+    cachedPrereqs = null
+    setProviders([])
+    setPipeCfg(null)
+    setWorkerStat(null)
+    setHw(null)
+    setVerifiedAsr([])
+    setMemSnap(null)
+    setPrereqs(null)
+    setBootstrapping(false)
+  }
+
   const refresh = async (forceDiskScan = false) => {
     setScanning(true)
     try {
       const custom = customUrl().trim()
-      const [provRes, cfgRes, wRes, hwRes, verRes, memRes, preRes] = await Promise.all([
-        daemon.localProviders({
-          ...(custom
-            ? custom.includes(":1234")
-              ? { lmstudio_url: custom }
-              : { custom_url: custom }
-            : {}),
-          force: forceDiskScan,
-        }),
-        daemon.pipelineGet(),
-        daemon.workerStatus(),
-        daemon.hardware(),
-        daemon.modelsVerify(),
-        daemon.systemMemory(),
-        daemon.systemPrereqs(),
-      ])
-      const provs = provRes?.providers ?? []
-      if (provRes?.ok) {
-        setProviders(provs)
-        setBootstrapping(Boolean(provRes.bootstrap_in_progress))
+      // Fire each query independently so fast results (models/verify 6ms, prereqs 160ms) render immediately
+      // instead of blocking the entire panel behind LM Studio / Ollama HTTP probing!
+      const pProv = daemon.localProviders({
+        ...(custom
+          ? custom.includes(":1234")
+            ? { lmstudio_url: custom }
+            : { custom_url: custom }
+          : {}),
+        force: forceDiskScan,
+      }).then((provRes) => {
+        if (provRes?.ok) {
+          cachedProviders = provRes.providers ?? []
+          setProviders(cachedProviders)
+          setBootstrapping(Boolean(provRes.bootstrap_in_progress))
+          emitStatus(cachedProviders, pipeCfg(), workerStat(), Boolean(provRes.bootstrap_in_progress))
+        } else {
+          // Daemon unreachable or returned an error: never report stale cached providers as online.
+          cachedProviders = []
+          setProviders([])
+          setBootstrapping(false)
+          emitStatus([], pipeCfg(), null, false)
+        }
+        return provRes
+      })
+      const pCfg = daemon.pipelineGet().then((cfgRes) => {
+        if (cfgRes) {
+          cachedPipeCfg = cfgRes
+          setPipeCfg(cfgRes)
+        } else {
+          cachedPipeCfg = null
+          setPipeCfg(null)
+        }
+        return cfgRes
+      })
+      const pWorker = daemon.workerStatus().then((wRes) => {
+        if (wRes) {
+          cachedWorkerStat = wRes
+          setWorkerStat(wRes)
+        } else {
+          cachedWorkerStat = null
+          setWorkerStat(null)
+        }
+        return wRes
+      })
+      const pHw = daemon.hardware().then((hwRes) => {
+        if (hwRes) {
+          cachedHw = hwRes
+          setHw(hwRes)
+        } else {
+          cachedHw = null
+          setHw(null)
+        }
+        return hwRes
+      })
+      const pVer = daemon.modelsVerify().then((verRes) => {
+        if (verRes?.ok) {
+          cachedVerifiedAsr = verRes.models
+          setVerifiedAsr(verRes.models)
+        } else {
+          cachedVerifiedAsr = []
+          setVerifiedAsr([])
+        }
+        return verRes
+      })
+      const pMem = daemon.systemMemory().then((memRes) => {
+        if (memRes?.ok) {
+          cachedMemSnap = memRes
+          setMemSnap(memRes)
+        } else {
+          cachedMemSnap = null
+          setMemSnap(null)
+        }
+        return memRes
+      })
+      const pPre = daemon.systemPrereqs().then((preRes) => {
+        if (preRes?.ok) {
+          cachedPrereqs = preRes
+          setPrereqs(preRes)
+        } else {
+          cachedPrereqs = null
+          setPrereqs(null)
+        }
+        return preRes
+      })
+
+      const [provRes, cfgRes, wRes] = await Promise.all([pProv, pCfg, pWorker, pHw, pVer, pMem, pPre])
+      const provOk = Boolean(provRes?.ok)
+      const provs = provOk ? (provRes?.providers ?? []) : []
+      if (!provOk) {
+        cachedProviders = []
+        setProviders([])
+        setBootstrapping(false)
       }
-      if (cfgRes) setPipeCfg(cfgRes)
-      if (wRes) setWorkerStat(wRes)
-      if (hwRes) setHw(hwRes)
-      if (verRes?.ok) setVerifiedAsr(verRes.models)
-      if (memRes?.ok) setMemSnap(memRes)
-      if (preRes?.ok) setPrereqs(preRes)
-      emitStatus(provs, cfgRes, wRes, Boolean(provRes?.bootstrap_in_progress))
-      return { provs, cfg: cfgRes, wStat: wRes, inProgress: Boolean(provRes?.bootstrap_in_progress) }
+      const cfg = cfgRes ?? cachedPipeCfg
+      const wStat = wRes ?? cachedWorkerStat
+      const inProgress = provOk && Boolean(provRes?.bootstrap_in_progress)
+      emitStatus(provs, cfg, wStat, inProgress)
+      return { provs, cfg, wStat, inProgress }
     } catch (e) {
+      invalidateLocalCaches()
+      emitStatus([], null, null, false)
       setInlineError({
         title: "Failed to query SeaVoice daemon",
         detail: e instanceof Error ? e.message : String(e),
@@ -153,7 +251,7 @@ export function LocalProvidersPanel(props: Props) {
       if (refreshed) {
         emitStatus(refreshed.provs, refreshed.cfg, refreshed.wStat, refreshed.inProgress)
       } else {
-        emitStatus(providers(), pipeCfg(), workerStat(), false)
+        emitStatus([], null, null, false)
       }
     } finally {
       setBootstrapping(false)
@@ -161,20 +259,33 @@ export function LocalProvidersPanel(props: Props) {
     }
   }
 
-  onMount(async () => {
-    const init = await refresh(false)
-    const waitTimer = setInterval(() => {
-      if (bootstrapping()) {
-        void refresh(false)
-      }
-    }, 2500)
-    let es: EventSource | null = null
-    try {
-      es = new EventSource(`${DAEMON_BASE}/api/models/progress`)
-      es.onmessage = (ev) => {
+  onMount(() => {
+    let disposed = false
+    let waitTimer: ReturnType<typeof setInterval> | undefined
+    let offProg: (() => void) | null = null
+
+    onCleanup(() => {
+      disposed = true
+      if (waitTimer) clearInterval(waitTimer)
+      waitTimer = undefined
+      offProg?.()
+      offProg = null
+    })
+
+    void (async () => {
+      const init = await refresh(false)
+      if (disposed) return
+
+      waitTimer = setInterval(() => {
+        if (bootstrapping()) {
+          void refresh(false)
+        }
+      }, 2500)
+      const sub = subscribeDaemonEvent("progress", (raw) => {
+        if (disposed) return
         let prog: DownloadProgress
         try {
-          prog = JSON.parse(ev.data) as DownloadProgress
+          prog = JSON.parse(raw) as DownloadProgress
         } catch {
           return
         }
@@ -216,23 +327,24 @@ export function LocalProvidersPanel(props: Props) {
             void refresh(false)
           }
         }
+      })
+      if (disposed) {
+        if (waitTimer) clearInterval(waitTimer)
+        waitTimer = undefined
+        sub()
+        return
       }
-    } catch {
-      /* daemon optional */
-    }
-    onCleanup(() => {
-      clearInterval(waitTimer)
-      es?.close()
-    })
+      offProg = sub
 
-    if (props.autoBootstrap && init && !init.inProgress) {
-      const lm = init.provs.find((p) => p.id === "lmstudio")
-      const needsGpu = !init.wStat?.reachable
-      const needsLm = lm && !lm.online && (lm.cli_available || lm.models.length > 0)
-      if (needsGpu || needsLm) {
-        void runSmartBootstrap(true)
+      if (props.autoBootstrap && init && !init.inProgress) {
+        const lm = init.provs.find((p) => p.id === "lmstudio")
+        const needsGpu = !init.wStat?.reachable
+        const needsLm = lm && !lm.online && (lm.cli_available || lm.models.length > 0)
+        if (needsGpu || needsLm) {
+          void runSmartBootstrap(true)
+        }
       }
-    }
+    })()
   })
 
   const unloadAsrModel = async (asrModelId?: string) => {
