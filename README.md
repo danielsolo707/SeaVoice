@@ -25,8 +25,8 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/live-persian-dusk.png" alt="SeaVoice in Native Persian RTL and Sea Glass Dusk Mode" width="100%" />
-  <em>Native Persian (فارسی) RTL + BiDi rendering in authentic Sea Glass Dusk mode — luminous frosted pastel surfaces over a warm twilight room with 36/36 WCAG AA contrast.</em>
+  <img src="docs/images/live-english-day.png" alt="SeaVoice Live Workspace in English and Sea Glass Day Mode" width="100%" />
+  <em>English Live workspace in authentic Sea Glass UI — luminous frosted pastel surfaces with clear language controls and real-time subtitle layout.</em>
 </p>
 
 ---
