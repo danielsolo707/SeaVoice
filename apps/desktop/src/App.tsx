@@ -23,9 +23,9 @@ import { SettingsModal, type SettingsTab } from "./components/SettingsModal.js"
 import { StartupSplash, type BootStep } from "./components/StartupSplash.js"
 import { FirstRunWizard, FIRST_RUN_KEY } from "./components/FirstRunWizard.js"
 import { ExitConfirmModal } from "./components/ExitConfirmModal.js"
-import { QuickSwitcherModal } from "./components/providers/QuickSwitcherModal.js"
 import { LiveWorkspace } from "./workspaces/LiveWorkspace.js"
 import { ComputeHubWorkspace } from "./workspaces/ComputeHubWorkspace.js"
+import { formatRouteLabel } from "./components/providers/format.js"
 
 type WorkspaceId = "live" | "hub"
 
@@ -76,16 +76,15 @@ export function App() {
   const [splashVisible, setSplashVisible] = createSignal(true)
   const [splashError, setSplashError] = createSignal<string | null>(null)
   const [bootSteps, setBootSteps] = createSignal<BootStep[]>([
-    { id: "daemon", label: "SeaVoice Engine", detail: "Connecting to local daemon...", state: "loading" },
-    { id: "asr", label: "GPU Speech Recognition", detail: "Waiting for engine...", state: "pending" },
-    { id: "llm", label: "LM Studio Translator", detail: "Waiting for engine...", state: "pending" },
+    { id: "daemon", label: STRINGS[initLang].boot_daemon_label ?? "SeaVoice Engine", detail: STRINGS[initLang].boot_daemon_connecting ?? "Connecting to local daemon...", state: "loading" },
+    { id: "asr", label: STRINGS[initLang].boot_asr_label ?? "Local Speech Recognition", detail: STRINGS[initLang].boot_asr_preparing ?? "Waiting for engine...", state: "pending" },
+    { id: "llm", label: STRINGS[initLang].boot_llm_label ?? "LM Studio Translator", detail: STRINGS[initLang].boot_llm_preparing ?? "Waiting for engine...", state: "pending" },
   ])
   const [toast, setToast] = createSignal<string | null>(null)
   const [wizardVisible, setWizardVisible] = createSignal(false)
   const [exitOpen, setExitOpen] = createSignal(false)
   const [exitBusy, setExitBusy] = createSignal(false)
   const [exitSummary, setExitSummary] = createSignal<ShutdownSummary | null>(null)
-  const [quickSwitchOpen, setQuickSwitchOpen] = createSignal(false)
   let toastTimer: ReturnType<typeof setTimeout> | undefined
 
   if (qRoom) applyTheme(initTheme)
@@ -135,9 +134,9 @@ export function App() {
     setSplashVisible(true)
     setSplashError(null)
     setBootSteps([
-      { id: "daemon", label: "SeaVoice Engine", detail: "Connecting to local daemon (127.0.0.1:8787)...", state: "loading" },
-      { id: "asr", label: "Local Speech Recognition", detail: "Preparing native speech model (transcribe.cpp)...", state: "pending" },
-      { id: "llm", label: "LM Studio Translator", detail: "Preparing local translation model...", state: "pending" },
+      { id: "daemon", label: t("boot_daemon_label"), detail: t("boot_daemon_connecting"), state: "loading" },
+      { id: "asr", label: t("boot_asr_label"), detail: t("boot_asr_preparing"), state: "pending" },
+      { id: "llm", label: t("boot_llm_label"), detail: t("boot_llm_preparing"), state: "pending" },
     ])
 
     let daemonOk = false
@@ -150,11 +149,11 @@ export function App() {
       await new Promise((r) => setTimeout(r, 300))
     }
     if (!daemonOk) {
-      setStep("daemon", { state: "error", detail: "Daemon offline (UI preview mode)" })
+      setStep("daemon", { state: "error", detail: t("boot_daemon_offline") })
       setSplashVisible(false)
       return
     }
-    setStep("daemon", { state: "done", detail: "Connected · 127.0.0.1:8787" })
+    setStep("daemon", { state: "done", detail: t("boot_daemon_connected") })
 
     const [cfg, provRes, wRes] = await Promise.all([
       daemon.pipelineGet(),
@@ -165,69 +164,107 @@ export function App() {
       applyPipelineConfig(cfg)
     }
 
-    const useLocal = (cfg?.asr_tier ?? "local") === "local" || (cfg?.translation_tier ?? "local") === "local"
-    if (!useLocal) {
-      setStep("asr", { state: "done", detail: `Cloud ASR (${cfg?.asr_provider_id})` })
-      setStep("llm", { state: "done", detail: `Cloud MT (${cfg?.translation_provider_id})` })
+    const needLocalAsr = (cfg?.asr_tier ?? "local") === "local"
+    const transTier = cfg?.translation_tier ?? "local"
+    const transPid = cfg?.translation_provider_id ?? "lmstudio"
+    const needLocalLm = transTier === "local" && transPid === "lmstudio"
+    const nonLmLocalTrans = transTier === "local" && transPid !== "lmstudio"
+
+    if (!needLocalAsr && !needLocalLm) {
+      setStep("asr", { state: "done", detail: `Cloud ASR (${cfg?.asr_provider_id ?? "cloud"})` })
+      setStep("llm", {
+        state: "done",
+        detail: nonLmLocalTrans
+          ? `Local MT (${transPid})`
+          : `Cloud MT (${transPid})`,
+      })
+      setLocalOnline(false)
       setTimeout(() => setSplashVisible(false), 350)
       return
     }
 
     const lm = provRes?.providers?.find((p) => p.id === "lmstudio")
-    const asrAlreadyLoaded = (wRes?.health?.loaded_models?.length ?? 0) > 0
-    const lmAlreadyLoaded = Boolean(lm?.online && lm.models.some((m) => m.loaded))
+    const asrAlreadyLoaded = !needLocalAsr || (wRes?.health?.loaded_models?.length ?? 0) > 0
+    const lmAlreadyLoaded = !needLocalLm || Boolean(lm?.online && lm.models.some((m) => m.loaded))
+
+    if (!needLocalLm) {
+      setLocalOnline(false)
+    }
 
     if (asrAlreadyLoaded && lmAlreadyLoaded) {
       setStep("asr", {
         state: "done",
-        detail: `${wRes?.health?.gpu_name ?? "GPU"} · ${wRes?.health?.loaded_models?.join(", ")}`,
+        detail: needLocalAsr
+          ? `${wRes?.health?.gpu_name ?? "GPU"} · ${wRes?.health?.loaded_models?.join(", ")}`
+          : `Cloud ASR (${cfg?.asr_provider_id ?? "cloud"})`,
       })
       setStep("llm", {
         state: "done",
-        detail: `LM Studio · ${cfg?.translation_model || lm?.models[0]?.id || "ready"}`,
+        detail: needLocalLm
+          ? `LM Studio · ${cfg?.translation_model || lm?.models[0]?.id || "ready"}`
+          : nonLmLocalTrans
+            ? `Local MT (${transPid})`
+            : `Cloud MT (${transPid})`,
       })
-      setLocalOnline(true)
+      if (needLocalLm) setLocalOnline(true)
       setTimeout(() => setSplashVisible(false), 350)
       return
     }
 
     setStep("asr", {
       state: asrAlreadyLoaded ? "done" : "loading",
-      detail: asrAlreadyLoaded
-        ? `${wRes?.health?.gpu_name ?? "GPU"} · ${wRes?.health?.loaded_models?.join(", ")}`
-        : "Loading Native Rust engine (transcribe.cpp + Silero VAD v6.2)...",
+      detail: !needLocalAsr
+        ? `Cloud ASR (${cfg?.asr_provider_id ?? "cloud"})`
+        : asrAlreadyLoaded
+          ? `${wRes?.health?.gpu_name ?? "GPU"} · ${wRes?.health?.loaded_models?.join(", ")}`
+          : t("boot_asr_loading"),
     })
     setStep("llm", {
       state: lmAlreadyLoaded ? "done" : "loading",
-      detail: lmAlreadyLoaded
-        ? `LM Studio · ${cfg?.translation_model || "ready"}`
-        : "Starting LM Studio headless server & loading translation model...",
+      detail: !needLocalLm
+        ? nonLmLocalTrans
+          ? `Local MT (${transPid})`
+        : `Cloud MT (${transPid})`
+        : lmAlreadyLoaded
+          ? `LM Studio · ${cfg?.translation_model || "ready"}`
+          : t("boot_llm_starting"),
     })
 
     setLocalStarting(true)
     try {
-      const boot = await daemon.localBootstrap({ start_gpu_worker: true, start_lmstudio: true })
+      const boot = await daemon.localBootstrap({
+        start_gpu_worker: needLocalAsr && !asrAlreadyLoaded,
+        start_lmstudio: needLocalLm && !lmAlreadyLoaded,
+      })
       if (boot.ok && boot.data) {
         if (boot.data.config) applyPipelineConfig(boot.data.config)
         const wh = boot.data.worker_health
         const loadedAsr = wh?.loaded_models?.join(", ") || boot.data.config?.asr_model || "ready"
+        const asrOk = !needLocalAsr || asrAlreadyLoaded || Boolean(boot.data.gpu_worker_ready)
+        const llmOk = !needLocalLm || lmAlreadyLoaded || Boolean(boot.data.lmstudio_ready)
         setStep("asr", {
-          state: boot.data.gpu_worker_ready ? "done" : "error",
-          detail: boot.data.gpu_worker_ready
-            ? `${wh?.gpu_name ?? "Local Engine"} · ${loadedAsr}`
-            : "Local speech model not loaded (open Local AI → Prerequisites)",
+          state: asrOk ? "done" : "error",
+          detail: !needLocalAsr
+            ? `Cloud ASR (${cfg?.asr_provider_id ?? "cloud"})`
+            : asrOk
+              ? `${wh?.gpu_name ?? wRes?.health?.gpu_name ?? "Local Engine"} · ${loadedAsr}`
+              : t("boot_asr_missing"),
         })
         setStep("llm", {
-          state: boot.data.lmstudio_ready ? "done" : "error",
-          detail: boot.data.lmstudio_ready
-            ? `LM Studio · ${boot.data.lmstudio_model || "loaded"}`
-            : "LM Studio offline (open Settings → Local AI to inspect)",
+          state: llmOk ? "done" : "error",
+          detail: !needLocalLm
+            ? nonLmLocalTrans
+              ? `Local MT (${transPid})`
+              : `Cloud MT (${transPid})`
+            : llmOk
+              ? `LM Studio · ${boot.data.lmstudio_model || cfg?.translation_model || "loaded"}`
+              : t("boot_llm_offline"),
         })
-        setLocalOnline(Boolean(boot.data.lmstudio_ready))
+        if (needLocalLm) setLocalOnline(Boolean(boot.data.lmstudio_ready || lmAlreadyLoaded))
         if (boot.data.warnings && boot.data.warnings.length > 0) {
-          // Don't trap the user behind a blurred splash screen if one engine is ready;
+          // Don't trap the user behind a blurred splash screen if at least one active engine is ready;
           // let them enter immediately with a clear toast pointing to Local AI setup.
-          if (boot.data.gpu_worker_ready || boot.data.lmstudio_ready) {
+          if (asrOk || llmOk) {
             setSplashVisible(false)
             showToast(boot.data.warnings[0] ?? "Open Local AI to finish setup")
           } else {
@@ -292,18 +329,6 @@ export function App() {
     window.addEventListener("seavoice-close-requested", closeListener)
     void markExitHandlerReady()
     onCleanup(() => window.removeEventListener("seavoice-close-requested", closeListener))
-    const onGlobalKey = (e: KeyboardEvent) => {
-      if (!((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k")) return
-      if (settingsOpen() || wizardVisible() || exitOpen()) return
-      // Don't open the quick switcher over an aria-modal dialog (hub provider modals,
-      // live workspace dialogs, etc.). When the quick switcher itself is open, allow
-      // Ctrl+K to toggle it closed.
-      if (!quickSwitchOpen() && document.querySelector('[aria-modal="true"]')) return
-      e.preventDefault()
-      setQuickSwitchOpen((v) => !v)
-    }
-    window.addEventListener("keydown", onGlobalKey)
-    onCleanup(() => window.removeEventListener("keydown", onGlobalKey))
     void runStartupSequence().then(() => maybeShowFirstRunWizard())
     const statusPoll = setInterval(() => void syncLocalStatus(), 10000)
     onCleanup(() => clearInterval(statusPoll))
@@ -332,7 +357,7 @@ export function App() {
       return `Ollama${cfg.translation_model ? ` · ${cfg.translation_model}` : ""}`
     }
     if (cfg?.translation_provider_id && cfg?.translation_model) {
-      return `${cfg.translation_provider_id} · ${cfg.translation_model}`
+      return formatRouteLabel(cfg.translation_provider_id, cfg.translation_model)
     }
     return activeTier() === "local" ? t("tier_local") : t("tier_cloud_api")
   }
@@ -386,8 +411,12 @@ export function App() {
                   : "blue",
               { button: true, ripple: true },
             )} g-btn g-btn--sm sv-status-chip`}
-            title={t("set_tab_local")}
-            onClick={() => openSettings("local")}
+            title={t("ws_hub")}
+            onClick={() => {
+              const tier = pipeSummary()?.translation_tier === "cloud-api" ? "cloud-api" : "local"
+              setActiveTier(tier)
+              setWorkspace("hub")
+            }}
           >
             <span
               class={`sv-status-dot ${
@@ -429,7 +458,6 @@ export function App() {
               setActiveTier(tier === "cloud-api" ? "cloud-api" : "local")
               setWorkspace("hub")
             }}
-            onOpenQuickSwitcher={() => setQuickSwitchOpen(true)}
             onToast={showToast}
           />
         </Show>
@@ -445,6 +473,7 @@ export function App() {
               setLocalStarting(st.starting)
             }}
             onOpenRuntimeSettings={() => openSettings("local")}
+            onOpenFallbackSettings={() => openSettings("fallback")}
             onToast={showToast}
           />
         </Show>
@@ -540,22 +569,6 @@ export function App() {
               },
             )
           }}
-        />
-      </Show>
-
-      <Show when={quickSwitchOpen()}>
-        <QuickSwitcherModal
-          open={quickSwitchOpen()}
-          pipeSummary={pipeSummary()}
-          t={t}
-          onClose={() => setQuickSwitchOpen(false)}
-          onPipelineChanged={applyPipelineConfig}
-          onOpenHub={(tier) => {
-            setActiveTier(tier)
-            setWorkspace("hub")
-          }}
-          onOpenSettings={openSettings}
-          onToast={showToast}
         />
       </Show>
 

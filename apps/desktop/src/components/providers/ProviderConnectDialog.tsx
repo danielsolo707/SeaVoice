@@ -11,6 +11,7 @@ import {
   type VerifyReport,
 } from "../../lib/daemon.js"
 import { lockBodyScroll } from "../../lib/scrollLock.js"
+import { registerModalLayer } from "../../lib/focusTrap.js"
 import { GlassSelect } from "../GlassSelect.js"
 import { ProviderLogo } from "./ProviderLogo.js"
 import { formatContext, formatCostPair, isModelExplicitlyFree, modalityLabel } from "./format.js"
@@ -48,7 +49,7 @@ function KeyIcon() {
 
 function ExternalIcon() {
   return (
-    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <svg width="13" height="13" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M11 4h5v5M16 4l-7.5 7.5" />
       <path d="M15 12v3a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h3" />
     </svg>
@@ -199,6 +200,7 @@ export function ProviderConnectDialog(props: Props) {
   let modelsSeq = 0
   let presetsSeq = 0
   let detailSeq = 0
+  let cardRef: HTMLDivElement | undefined
 
   const loadProviderModels = async (pid: string, accountId?: string | null) => {
     const seq = ++modelsSeq
@@ -667,16 +669,7 @@ export function ProviderConnectDialog(props: Props) {
 
   createEffect(() => {
     if (!props.open) return
-    const onWinKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return
-      // Let an open GlassSelect dropdown consume Escape first.
-      if (document.querySelector(".sv-gselect-menu")) return
-      e.preventDefault()
-      e.stopImmediatePropagation()
-      handleClose()
-    }
-    window.addEventListener("keydown", onWinKey, true)
-    onCleanup(() => window.removeEventListener("keydown", onWinKey, true))
+    onCleanup(registerModalLayer(() => cardRef, () => handleClose()))
   })
 
   return (
@@ -690,7 +683,8 @@ export function ProviderConnectDialog(props: Props) {
             }}
           >
             <div
-              class={`${glassClass("white", { still: true })} sv-modal sv-pmodal ${step() === "models" ? "sv-pmodal--wide" : ""}`}
+              ref={cardRef}
+              class={`${glassClass("white", { still: true })} sv-pmodal ${step() === "models" ? "sv-pmodal--wide" : ""}`}
               role="dialog"
               aria-modal="true"
               aria-label={`${props.t("pc_aria_connect")} ${prov().name}`}
@@ -867,6 +861,14 @@ export function ProviderConnectDialog(props: Props) {
                                 onClick={() => void removeAccount(prov(), acc)}
                               >
                                 {props.t("pc_remove_confirm")}
+                              </button>
+                              <button
+                                type="button"
+                                class="sv-btn sv-btn--ghost sv-btn--sm"
+                                disabled={accountBusyId() !== null}
+                                onClick={() => setConfirmRemoveId(null)}
+                              >
+                                {props.t("hub_cancel")}
                               </button>
                             </Show>
                           </div>
@@ -1055,29 +1057,6 @@ export function ProviderConnectDialog(props: Props) {
                     )}
                   </Show>
 
-                  <div class="sv-pmodal__footer">
-                    <span class="sv-muted" style={{ "font-size": "11.5px" }}>
-                      {modelsUnlocked() ? props.t("pc_models_unlocked_hint") : props.t("pc_connect_first")}
-                    </span>
-                    <div class="sv-row" style={{ gap: "8px" }}>
-                      <button
-                        type="button"
-                        disabled={testing()}
-                        class="sv-btn sv-btn--ghost"
-                        onClick={() => void runTest()}
-                      >
-                        {testing() ? props.t("pc_testing") : props.t("pc_test_connection")}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={busy()}
-                        class="sv-btn sv-btn--primary"
-                        onClick={() => void saveAccount()}
-                      >
-                        {busy() ? props.t("pc_saving") : editingId() ? props.t("pc_save_changes") : props.t("pc_save_pick")}
-                      </button>
-                    </div>
-                  </div>
                 </Show>
 
                 {/* STEP 3: PRESET-DRIVEN OAUTH */}
@@ -1255,19 +1234,6 @@ export function ProviderConnectDialog(props: Props) {
                       </div>
                     )}
                   </Show>
-
-                  <Show when={oauthAttempt()}>
-                    <div class="sv-pmodal__footer">
-                      <span />
-                      <button
-                        type="button"
-                        class="sv-btn sv-btn--ghost"
-                        onClick={() => abortOauth()}
-                      >
-                        {props.t("pc_oauth_cancel")}
-                      </button>
-                    </div>
-                  </Show>
                 </Show>
 
                 {/* STEP 4: CONNECTED MODELS PICKER */}
@@ -1279,7 +1245,6 @@ export function ProviderConnectDialog(props: Props) {
                         <LockIcon />
                         <div>
                           <strong>{props.t("pc_connect_first")}</strong>
-                          <div class="sv-muted">{props.t("pc_models_locked")}</div>
                         </div>
                         <button type="button" class="sv-btn sv-btn--primary sv-btn--sm" onClick={() => setStep("auth")}>
                           {props.t("pc_tab_api_key")}
@@ -1383,6 +1348,43 @@ export function ProviderConnectDialog(props: Props) {
                   </Show>
                 </Show>
               </div>
+              <Show when={step() === "auth"}>
+                <div class="sv-pmodal__footer">
+                  <span class="sv-muted" style={{ "font-size": "11.5px" }}>
+                    {modelsUnlocked() ? props.t("pc_models_unlocked_hint") : props.t("pc_connect_first")}
+                  </span>
+                  <div class="sv-row" style={{ gap: "8px" }}>
+                    <button
+                      type="button"
+                      disabled={testing()}
+                      class="sv-btn sv-btn--ghost"
+                      onClick={() => void runTest()}
+                    >
+                      {testing() ? props.t("pc_testing") : props.t("pc_test_connection")}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy()}
+                      class="sv-btn sv-btn--primary"
+                      onClick={() => void saveAccount()}
+                    >
+                      {busy() ? props.t("pc_saving") : editingId() ? props.t("pc_save_changes") : props.t("pc_save_pick")}
+                    </button>
+                  </div>
+                </div>
+              </Show>
+              <Show when={step() === "oauth" && oauthAttempt()}>
+                <div class="sv-pmodal__footer">
+                  <span />
+                  <button
+                    type="button"
+                    class="sv-btn sv-btn--ghost"
+                    onClick={() => abortOauth()}
+                  >
+                    {props.t("pc_oauth_cancel")}
+                  </button>
+                </div>
+              </Show>
             </div>
           </div>
         </Portal>

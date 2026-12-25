@@ -75,6 +75,24 @@ export function parseModelRef(ref: string): { provider_id: string; model_id: str
   }
 }
 
+export function formatRouteLabel(
+  providerId: string | null | undefined,
+  model: string | null | undefined,
+  variant?: string | null,
+): string {
+  const pid = (providerId ?? "").trim()
+  const mid = (model ?? "").trim()
+  const base = !pid
+    ? mid
+    : !mid
+      ? pid
+      : mid.startsWith(`${pid}/`)
+        ? mid
+        : `${pid}/${mid}`
+  const v = (variant ?? "").trim()
+  return v ? `${base}#${v}` : base
+}
+
 export function modalityLabel(type: string): string {
   switch (type) {
     case "chat":

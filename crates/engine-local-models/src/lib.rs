@@ -498,27 +498,21 @@ pub fn resolve_bundled_runtime_root() -> Option<PathBuf> {
             if bundled.is_dir() {
                 return Some(bundled);
             }
-            #[cfg(debug_assertions)]
-            {
-                let mut cur = Some(exe_dir);
-                for _ in 0..4 {
-                    let Some(dir) = cur else { break };
-                    let dev = dir.join("build-cache").join("runtime");
-                    if dev.is_dir() {
-                        return Some(dev);
-                    }
-                    cur = dir.parent();
+            let mut cur = Some(exe_dir);
+            for _ in 0..4 {
+                let Some(dir) = cur else { break };
+                let dev = dir.join("build-cache").join("runtime");
+                if dev.is_dir() && (cfg!(debug_assertions) || dir.join("Cargo.toml").is_file()) {
+                    return Some(dev);
                 }
+                cur = dir.parent();
             }
         }
     }
-    #[cfg(debug_assertions)]
-    {
-        if let Ok(cwd) = std::env::current_dir() {
-            let dev = cwd.join("build-cache").join("runtime");
-            if dev.is_dir() {
-                return Some(dev);
-            }
+    if let Ok(cwd) = std::env::current_dir() {
+        let dev = cwd.join("build-cache").join("runtime");
+        if dev.is_dir() && (cfg!(debug_assertions) || cwd.join("Cargo.toml").is_file()) {
+            return Some(dev);
         }
     }
     None

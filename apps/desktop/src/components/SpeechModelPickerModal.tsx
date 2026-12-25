@@ -2,6 +2,7 @@ import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-j
 import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import { daemon, daemonEventSourceUrl, type DownloadProgress, type FoundModel, type VerifiedAsrModel } from "../lib/daemon.js"
+import { registerModalLayer } from "../lib/focusTrap.js"
 import { GlassSelect } from "./GlassSelect.js"
 
 interface Props {
@@ -54,6 +55,7 @@ export function SpeechModelPickerModal(props: Props) {
   const [dlProgress, setDlProgress] = createSignal<Record<string, DownloadProgress>>({})
 
   let refreshSeq = 0
+  let cardRef: HTMLDivElement | undefined
   const refresh = async (targetLang = lang()) => {
     const seq = ++refreshSeq
     setLoadingList(true)
@@ -80,14 +82,7 @@ export function SpeechModelPickerModal(props: Props) {
   onMount(() => {
     if (props.initialView) setView(props.initialView)
     void refresh()
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault()
-        e.stopImmediatePropagation()
-        props.onClose()
-      }
-    }
-    window.addEventListener("keydown", onKey, true)
+    onCleanup(registerModalLayer(() => cardRef, () => props.onClose()))
 
     let es: EventSource | null = null
     let disposed = false
@@ -129,7 +124,6 @@ export function SpeechModelPickerModal(props: Props) {
 
     onCleanup(() => {
       disposed = true
-      window.removeEventListener("keydown", onKey, true)
       es?.close()
     })
   })
@@ -554,7 +548,7 @@ export function SpeechModelPickerModal(props: Props) {
           if (e.target === e.currentTarget) props.onClose()
         }}
       >
-        <div class={`${glassClass("white", { still: true })} sv-picker-modal`}>
+        <div ref={cardRef} class={`${glassClass("white", { still: true })} sv-picker-modal`}>
           {/* Modal Header */}
           <header class="sv-settings-head">
             <div class="sv-row" style={{ gap: "10px" }}>

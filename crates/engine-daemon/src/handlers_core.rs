@@ -300,6 +300,7 @@ pub(crate) async fn api_room_translate(
         target_lang: lang.clone(),
         glossary: None,
         publish: Some(false),
+        skip_cache: None,
     };
     match execute_translation(&st, &req).await {
         Ok(tr) => {
@@ -1500,6 +1501,34 @@ pub(crate) struct TranslateApiReq {
     pub(crate) target_lang: String,
     pub(crate) glossary: Option<String>,
     pub(crate) publish: Option<bool>,
+    #[serde(default)]
+    pub(crate) skip_cache: Option<bool>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TranslateDetailedResult {
+    pub(crate) translation: String,
+    pub(crate) used_provider: String,
+    pub(crate) used_model: String,
+    pub(crate) fallback_used: bool,
+    pub(crate) cached: bool,
+    pub(crate) leak_retried: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct TranslateBatchReq {
+    pub(crate) provider_id: String,
+    pub(crate) model: Option<String>,
+    pub(crate) base_url: Option<String>,
+    pub(crate) api_key: Option<String>,
+    pub(crate) source_lang: Option<String>,
+    pub(crate) target_lang: String,
+    pub(crate) glossary: Option<String>,
+    pub(crate) items: Vec<String>,
+    #[serde(default)]
+    pub(crate) concurrency: Option<usize>,
+    #[serde(default)]
+    pub(crate) skip_cache: Option<bool>,
 }
 
 pub(crate) fn default_base_url(provider_id: &str) -> &'static str {
@@ -1717,6 +1746,228 @@ pub(crate) async fn execute_translation_with_context(
     ))
 }
 
+/// Runs translation with:
+/// 1. LRU cache lookup (when no custom key/base/context and `skip_cache != true`)
+/// 2. Source-language leak / Japanese-Chinese echo / verbatim-echo detection
+/// 3. One strict retry on primary, then automatic walk over `fallback_chain`
+pub(crate) async fn execute_translation_guarded(
+    st: &DaemonState,
+    req: &TranslateApiReq,
+) -> Result<TranslateDetailedResult, String> {
+    let pid = engine_providers::canonical_provider_alias(&req.provider_id);
+    let src_lang_raw = req.source_lang.as_deref().unwrap_or("auto");
+    let src_name = human_lang_name(src_lang_raw);
+    let tgt_name = human_lang_name(&req.target_lang);
+    let (preset, custom_p, glossary_pairs, variant_policy, tr_variant, fallback_chain) = {
+        let c = st.pipeline_cfg.lock();
+        (
+            c.prompt_preset.clone(),
+            c.custom_prompt.clone(),
+            c.glossary_pairs.clone(),
+            c.live_variant_policy.clone(),
+            c.translation_variant.clone(),
+            c.fallback_chain.clone(),
+        )
+    };
+    let stored = st.vault.get_provider(&req.provider_id).ok().flatten();
+    let eff_model = req
+        .model
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| stored.as_ref().and_then(|c| c.default_model.clone()))
+        .unwrap_or_default();
+    let explicit_key = req.api_key.clone().filter(|s| !s.is_empty());
+    let override_base = req.base_url.clone().filter(|s| !s.trim().is_empty());
+    let can_use_cache = !req.skip_cache.unwrap_or(false)
+        && explicit_key.is_none()
+        && override_base.is_none();
+    let cache_key = format!(
+        "api|{}|{}|{}|{}|{}|{}|{}",
+        pid,
+        eff_model,
+        preset,
+        src_lang_raw,
+        req.target_lang,
+        req.glossary.as_deref().unwrap_or(""),
+        req.text.trim()
+    );
+    if can_use_cache {
+        if let Some(hit) = st.translation_cache.lock().get(&cache_key) {
+            return Ok(TranslateDetailedResult {
+                translation: hit,
+                used_provider: pid,
+                used_model: eff_model,
+                fallback_used: false,
+                cached: true,
+                leak_retried: false,
+            });
+        }
+    }
+
+    let primary_res = execute_translation_with_context(st, req, None, None).await;
+    let mut leak_retried = false;
+    let mut best_clean: Option<String> = None;
+
+    if let Ok(clean) = &primary_res {
+        if !engine_core::translation_looks_untranslated(
+            src_lang_raw,
+            &req.target_lang,
+            &req.text,
+            clean,
+        ) {
+            if can_use_cache {
+                st.translation_cache.lock().put(cache_key, clean.clone());
+            }
+            return Ok(TranslateDetailedResult {
+                translation: clean.clone(),
+                used_provider: pid,
+                used_model: eff_model,
+                fallback_used: false,
+                cached: false,
+                leak_retried: false,
+            });
+        }
+        best_clean = Some(clean.clone());
+        leak_retried = true;
+
+        // Strict single retry on the primary route before paying fallback latency.
+        let sys_strict = format!(
+            "{}\n\nIMPORTANT: your previous answer leaked or echoed {src_name} text. Rewrite the entire output ONLY in {tgt_name} with zero {src_name} characters.{}",
+            live_pro::build_translation_system_prompt(
+                &preset,
+                src_name,
+                tgt_name,
+                req.glossary.as_deref(),
+                Some(&custom_p),
+                &glossary_pairs,
+            ),
+            if tgt_name.to_ascii_lowercase().contains("japanese") {
+                " Use natural Japanese with Hiragana/Katakana + Kanji, NOT Chinese."
+            } else {
+                ""
+            }
+        );
+        let retry_msg = vec![engine_providers::ChatMessage {
+            role: "user".into(),
+            content: if crate::pipeline::is_chinese_source(src_lang_raw) {
+                crate::pipeline::normalize_ta_pronouns(&req.text, &[])
+            } else {
+                req.text.clone()
+            },
+        }];
+        let mref = engine_providers::ModelRef::new(&pid, eff_model.clone()).with_variant(tr_variant);
+        let eff_key = explicit_key
+            .clone()
+            .or_else(|| stored.as_ref().map(|c| c.api_key.clone()));
+        let local_llm_url = if pid == "local-gguf" {
+            st.llm_mgr.lock().base_url()
+        } else {
+            None
+        };
+        let eff_base = override_base
+            .clone()
+            .or(local_llm_url)
+            .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()));
+        if let Ok(o) = crate::providers_api::execute_routed_text(
+            st,
+            "translate",
+            &mref,
+            sys_strict,
+            retry_msg,
+            None,
+            &variant_policy,
+            false,
+            eff_key.as_deref(),
+            eff_base.as_deref(),
+        )
+        .await
+        {
+            let retry_clean =
+                live_pro::clean_subtitle_translation(&req.text, &o.text, &req.target_lang);
+            if !engine_core::translation_looks_untranslated(
+                src_lang_raw,
+                &req.target_lang,
+                &req.text,
+                &retry_clean,
+            ) {
+                if can_use_cache {
+                    st.translation_cache
+                        .lock()
+                        .put(cache_key, retry_clean.clone());
+                }
+                return Ok(TranslateDetailedResult {
+                    translation: retry_clean,
+                    used_provider: pid,
+                    used_model: eff_model,
+                    fallback_used: false,
+                    cached: false,
+                    leak_retried: true,
+                });
+            }
+            best_clean = Some(retry_clean);
+        }
+    }
+
+    // Walk fallback chain (skipping primary and respecting Privacy Mode inside execute_routed_text).
+    let mut last_err = primary_res
+        .err()
+        .unwrap_or_else(|| format!("Translation leaked or echoed {src_name} text"));
+    for hop in fallback_chain {
+        let hop_pid = engine_providers::canonical_provider_alias(&hop.provider_id);
+        if hop_pid == pid && hop.model == eff_model {
+            continue;
+        }
+        let hop_req = TranslateApiReq {
+            provider_id: hop.provider_id.clone(),
+            model: Some(hop.model.clone()),
+            base_url: None,
+            api_key: None,
+            text: req.text.clone(),
+            source_lang: req.source_lang.clone(),
+            target_lang: req.target_lang.clone(),
+            glossary: req.glossary.clone(),
+            publish: Some(false),
+            skip_cache: Some(true),
+        };
+        match execute_translation_with_context(st, &hop_req, None, None).await {
+            Ok(fb_clean)
+                if !engine_core::translation_looks_untranslated(
+                    src_lang_raw,
+                    &req.target_lang,
+                    &req.text,
+                    &fb_clean,
+                ) =>
+            {
+                if can_use_cache {
+                    st.translation_cache.lock().put(cache_key, fb_clean.clone());
+                }
+                return Ok(TranslateDetailedResult {
+                    translation: fb_clean,
+                    used_provider: hop_pid,
+                    used_model: hop.model,
+                    fallback_used: true,
+                    cached: false,
+                    leak_retried,
+                });
+            }
+            Ok(_) => {
+                last_err = format!(
+                    "Fallback {}/{} also leaked/echoed {src_name}",
+                    hop.provider_id, hop.model
+                );
+            }
+            Err(e) => {
+                last_err = format!("{last_err} | fallback {}/{}: {e}", hop.provider_id, hop.model);
+            }
+        }
+    }
+
+    // Last resort: return error if primary failed completely, or return best_clean only with explicit leak flag?
+    // Returning error forces callers/tests to see untranslated leaks clearly instead of pretending success.
+    let _ = best_clean;
+    Err(last_err)
+}
+
 pub(crate) async fn api_translate(
     State(st): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -1725,20 +1976,29 @@ pub(crate) async fn api_translate(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    match execute_translation(&st, &req).await {
-        Ok(translated) => {
+    match execute_translation_guarded(&st, &req).await {
+        Ok(res) => {
             if req.publish.unwrap_or(false) {
                 let line = LiveSubtitleLine {
                     id: (unix_now() * 1000.0) as u64,
                     speaker: "them".into(),
                     original: req.text.clone(),
-                    translation: translated.clone(),
+                    translation: res.translation.clone(),
                     lang: req.source_lang.clone().unwrap_or_else(|| "auto".into()),
                     partial: false,
                 };
                 let _ = st.tx.send(line);
             }
-            Json(json!({ "ok": true, "translation": translated })).into_response()
+            Json(json!({
+                "ok": true,
+                "translation": res.translation,
+                "used_provider": res.used_provider,
+                "used_model": res.used_model,
+                "fallback_used": res.fallback_used,
+                "cached": res.cached,
+                "leak_retried": res.leak_retried,
+            }))
+            .into_response()
         }
         Err(err) => (
             StatusCode::BAD_GATEWAY,
@@ -1746,6 +2006,72 @@ pub(crate) async fn api_translate(
         )
             .into_response(),
     }
+}
+
+pub(crate) async fn api_translate_batch(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<TranslateBatchReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let items = req.items;
+    if items.len() > 200 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Maximum 200 items per batch" })),
+        )
+            .into_response();
+    }
+    let conc = req.concurrency.unwrap_or(4).clamp(1, 12);
+    let sem = Arc::new(tokio::sync::Semaphore::new(conc));
+    let t_batch = Instant::now();
+    let futs = items.into_iter().map(|text| {
+        let st_c = st.clone();
+        let sem_c = sem.clone();
+        let item_req = TranslateApiReq {
+            provider_id: req.provider_id.clone(),
+            model: req.model.clone(),
+            base_url: req.base_url.clone(),
+            api_key: req.api_key.clone(),
+            text,
+            source_lang: req.source_lang.clone(),
+            target_lang: req.target_lang.clone(),
+            glossary: req.glossary.clone(),
+            publish: Some(false),
+            skip_cache: req.skip_cache,
+        };
+        async move {
+            let _permit = sem_c.acquire().await;
+            let t0 = Instant::now();
+            match execute_translation_guarded(&st_c, &item_req).await {
+                Ok(res) => json!({
+                    "ok": true,
+                    "translation": res.translation,
+                    "used_provider": res.used_provider,
+                    "used_model": res.used_model,
+                    "fallback_used": res.fallback_used,
+                    "cached": res.cached,
+                    "leak_retried": res.leak_retried,
+                    "ms": t0.elapsed().as_millis() as u64,
+                }),
+                Err(err) => json!({
+                    "ok": false,
+                    "error": err,
+                    "ms": t0.elapsed().as_millis() as u64,
+                }),
+            }
+        }
+    });
+    let results = futures_util::future::join_all(futs).await;
+    Json(json!({
+        "ok": true,
+        "concurrency": conc,
+        "total_ms": t_batch.elapsed().as_millis() as u64,
+        "results": results,
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]

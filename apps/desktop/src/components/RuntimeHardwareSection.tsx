@@ -314,53 +314,53 @@ export function RuntimeHardwareSection(props: Props) {
         </div>
 
         {/* Bundled Per-Session Speaker Diarizer (WeSpeaker ResNet34-LM) */}
-        <div class="sv-list-row" style={{ "flex-wrap": "wrap", gap: "8px" }}>
-          <div class="sv-list-row__main">
-            <div class="sv-row" style={{ gap: "7px", "flex-wrap": "wrap" }}>
-              <strong>{props.t("rt_diarize_title")}</strong>
-              <span class={`sv-mini-tag ${prereqs()?.diarizer_installed ? "is-green" : "is-amber"}`}>
-                {prereqs()?.diarizer_installed
-                  ? `✓ ${diarInfo()?.loaded ? (diarInfo()?.backend || "cpu").toUpperCase() : props.t("rt_bundled")}`
-                  : props.t("pre_missing")}
+        <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "10px" }}>
+          <div class="sv-row sv-space" style={{ gap: "10px", "flex-wrap": "nowrap" }}>
+            <div class="sv-list-row__main">
+              <div class="sv-row" style={{ gap: "7px", "flex-wrap": "wrap" }}>
+                <strong>{props.t("rt_diarize_title")}</strong>
+                <span class={`sv-mini-tag ${prereqs()?.diarizer_installed ? "is-green" : "is-amber"}`}>
+                  {prereqs()?.diarizer_installed
+                    ? `✓ ${diarInfo()?.loaded ? (diarInfo()?.backend || "cpu").toUpperCase() : props.t("rt_bundled")}`
+                    : props.t("pre_missing")}
+                </span>
+              </div>
+              <span class="sv-muted" style={{ "font-size": "12px" }}>
+                {diarInfo()?.fallback || props.t("rt_diarize_desc")}
               </span>
             </div>
-            <span class="sv-muted" style={{ "font-size": "12px" }}>
-              {diarInfo()?.fallback || props.t("rt_diarize_desc")}
-            </span>
-          </div>
-          <div class="sv-row" style={{ gap: "6px", "flex-wrap": "wrap" }}>
-            <Show when={diarizeEnabled()}>
-              <div class="g-seg" role="radiogroup" aria-label={props.t("rt_sens_label")}>
-                {(
-                  [
-                    ["low", props.t("rt_sens_low")],
-                    ["balanced", props.t("rt_sens_balanced")],
-                    ["high", props.t("rt_sens_high")],
-                  ] as const
-                ).map(([id, label]) => (
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={diarizeSens() === id}
-                    class={`g-seg__item ${glassClass(diarizeSens() === id ? "teal" : "gray", { button: true, ripple: true })} ${diarizeSens() === id ? "is-sel" : ""}`}
-                    onClick={() => void saveDiarizePatch({ diarization_sensitivity: id })}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </Show>
             <button
               type="button"
               role="switch"
               aria-checked={diarizeEnabled()}
               aria-label={props.t("rt_diarize_title")}
-              class={`${glassClass(diarizeEnabled() ? "mint" : "gray", { button: true, ripple: true })} g-switch g-switch--sm ${diarizeEnabled() ? "is-on" : ""}`}
+              class={`${glassClass(diarizeEnabled() ? "mint" : "gray", { button: true, ripple: true })} g-switch ${diarizeEnabled() ? "is-on" : ""}`}
               onClick={() => void saveDiarizePatch({ diarization_enabled: !diarizeEnabled() })}
             >
               <span class="g-switch__thumb" />
             </button>
           </div>
+          <Show when={diarizeEnabled()}>
+            <div class="g-seg" role="radiogroup" aria-label={props.t("rt_sens_label")}>
+              {(
+                [
+                  ["low", props.t("rt_sens_low")],
+                  ["balanced", props.t("rt_sens_balanced")],
+                  ["high", props.t("rt_sens_high")],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={diarizeSens() === id}
+                  class={`g-seg__item ${glassClass(diarizeSens() === id ? "teal" : "gray", { button: true, ripple: true })} ${diarizeSens() === id ? "is-sel" : ""}`}
+                  onClick={() => void saveDiarizePatch({ diarization_sensitivity: id })}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </Show>
         </div>
 
         {/* Warning when a developer build lacks bundled runtimes or Vulkan build feature */}

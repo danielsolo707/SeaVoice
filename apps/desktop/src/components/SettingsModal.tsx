@@ -33,6 +33,7 @@ import {
 import { lockBodyScroll } from "../lib/scrollLock.js"
 import { registerModalLayer } from "../lib/focusTrap.js"
 import { LocalProvidersPanel } from "./LocalProvidersPanel.js"
+import { formatRouteLabel } from "./providers/format.js"
 import { RuntimeHardwareSection } from "./RuntimeHardwareSection.js"
 import { SessionHistorySection } from "./SessionHistorySection.js"
 import { SpeechModelPickerModal } from "./SpeechModelPickerModal.js"
@@ -126,8 +127,8 @@ export function SettingsModal(props: Props) {
     translation_tier: "local",
     translation_provider_id: "lmstudio",
     translation_model: "qwen2.5-7b-instruct",
-    fallback_provider_id: "openrouter",
-    fallback_model: "google/gemini-2.5-flash",
+    fallback_provider_id: null,
+    fallback_model: null,
     target_language: "fa",
     vocabulary: "SeaVoice, Sea Glass, LM Studio, Qwen3-ASR, Parakeet, Whisper",
     glossary_pairs: [],
@@ -139,44 +140,57 @@ export function SettingsModal(props: Props) {
     privacy_mode: false,
   })
 
-  const SEARCH_INDEX: ReadonlyArray<{ tab: SettingsTab; title: string; keywords: string }> = [
-    { tab: "appearance", title: "Theme Palette (Sea / Dune / Mineral)", keywords: "theme color palette room dusk day" },
-    { tab: "appearance", title: "Interface Language (EN / FA / ZH)", keywords: "language farsi persian chinese english rtl" },
-    { tab: "appearance", title: "Glass Sound (Foley)", keywords: "sound foley audio click" },
-    { tab: "local", title: "Runtime & Hardware (Auto GPU Vulkan → CPU)", keywords: "gpu cpu vulkan runtime hardware bundled llama-server vad verify device" },
-    { tab: "local", title: "Speech Model Picker & Integrity Verification", keywords: "asr whisper parakeet qwen3 gguf model integrity repair incomplete transcribe.cpp" },
-    { tab: "local", title: "LM Studio Auto-Discovery & Headless Load", keywords: "lm studio ollama llama local llm connect unload" },
-    { tab: "overlay", title: "Movie Glass Overlay (Cinema / Stream)", keywords: "overlay cinema stream glass movie subtitle font opacity" },
-    { tab: "overlay", title: "Click-Through Lock & Reset Position", keywords: "lock click through position reset swap order color" },
-    { tab: "pipeline", title: "Prompt Preset (Anime / Daily / Esports / Tech)", keywords: "prompt preset anime movie gaming technical tone" },
-    { tab: "pipeline", title: "Streaming Translation & Dialogue Context", keywords: "stream sse context turns memory latency benchmark privacy" },
-    { tab: "fallback", title: "Fallback Models & Auto-Promotion", keywords: "fallback chain promote primary failover cooldown route health" },
-    { tab: "sessions", title: "Session History, Speakers & Export", keywords: "history sessions delete rename export srt vtt ass speaker merge voice data prune" },
-    { tab: "pipeline", title: "WASAPI Audio Device & Vocabulary", keywords: "audio device speaker loopback vad glossary vocabulary" },
-    { tab: "system", title: "Global Movie Hotkeys (Ctrl+Alt+P/L/H/M/C)", keywords: "hotkey shortcut pause lock hide clear movie" },
-    { tab: "system", title: "Memory Monitor & Restart Worker", keywords: "ram vram memory leak restart worker diagnostics logs" },
-    { tab: "system", title: "OBS Browser Source, QR & AnkiConnect", keywords: "obs qr anki autostart" },
+  const SEARCH_INDEX = (): ReadonlyArray<{ tab: SettingsTab; title: string; keywords: string }> => [
+    { tab: "appearance", title: props.t("set_tab_appearance"), keywords: "theme color palette room dusk day تم رنگ پالت شب روز 主题 颜色" },
+    { tab: "appearance", title: props.t("set_interface_lang"), keywords: "language farsi persian chinese english rtl زبان فارسی انگلیسی چینی 语言 中文" },
+    { tab: "appearance", title: props.t("set_sound_title"), keywords: "sound foley audio click صدا کلیک صوتی 声音 音效" },
+    { tab: "local", title: props.t("rt_sec_title"), keywords: "gpu cpu vulkan runtime hardware bundled llama-server vad verify device سخت افزار کارت گرافیک 硬件 显卡" },
+    { tab: "local", title: props.t("pipe_speech_model"), keywords: "asr whisper parakeet qwen3 gguf model integrity repair incomplete مدل گفتار 语音 模型" },
+    { tab: "local", title: "LM Studio", keywords: "lm studio ollama llama local llm connect unload محلی مدل 本地" },
+    { tab: "overlay", title: props.t("set_tab_overlay"), keywords: "overlay cinema stream glass movie subtitle font opacity زیرنویس شیشه فیلم 悬浮窗 字幕" },
+    { tab: "overlay", title: props.t("ov_lock"), keywords: "lock click through position reset swap order color قفل کلیک موقعیت 锁定 穿透" },
+    { tab: "pipeline", title: props.t("set_tab_pipeline"), keywords: "prompt preset anime movie gaming technical tone پرامپت لحن انیمه فیلم 提示词 语气" },
+    { tab: "pipeline", title: props.t("pipe_sec_routing"), keywords: "stream sse context turns memory latency benchmark privacy حریم خصوصی استریم 隐私 流式" },
+    { tab: "fallback", title: props.t("set_tab_fallback"), keywords: "fallback chain promote primary failover cooldown route health جایگزین فالبک 备用 故障转移" },
+    { tab: "sessions", title: props.t("set_tab_sessions"), keywords: "history sessions delete rename export srt vtt ass speaker merge voice data prune تاریخچه جلسه گوینده ادغام خروجی 历史 会话 说话人 导出" },
+    { tab: "pipeline", title: props.t("dictate_vocab_title"), keywords: "audio device speaker loopback vad glossary vocabulary واژه نامه لغت 词汇 术语" },
+    { tab: "system", title: props.t("set_tab_system"), keywords: "hotkey shortcut pause lock hide clear movie ram vram memory leak restart worker diagnostics logs obs qr anki autostart میانبر حافظه ریستارت 快捷键 内存 重启 诊断" },
   ]
 
   const matchingSearchItems = () => {
     const q = searchQuery().trim().toLowerCase()
     if (!q) return []
-    return SEARCH_INDEX.filter((item) => item.title.toLowerCase().includes(q) || item.keywords.includes(q))
+    return SEARCH_INDEX().filter(
+      (item) =>
+        item.title.toLowerCase().includes(q) ||
+        props.t(`set_tab_${item.tab}`).toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q),
+    )
   }
 
   const [fbHealth, setFbHealth] = createSignal<RouteHealthEntry[]>([])
   const [fbStreak, setFbStreak] = createSignal(0)
   const [fbLastPromotion, setFbLastPromotion] = createSignal<PromotionRecord | null>(null)
   const [fbPromotionHistory, setFbPromotionHistory] = createSignal<PromotionRecord[]>([])
+  const [fbUnavailable, setFbUnavailable] = createSignal<Record<string, string>>({})
   const [fbNowMs, setFbNowMs] = createSignal(Date.now())
+  const unavailKey = (provider: string, model: string) => `${provider.trim().toLowerCase()}|${model.trim()}`
+  const unavailableReason = (provider: string, model: string) => fbUnavailable()[unavailKey(provider, model)] ?? null
   const refreshFallbackHealth = async () => {
-    const d = await daemon.pipelineDiagnostics()
+    const [d, cat] = await Promise.all([daemon.pipelineDiagnostics(), daemon.catalogStatus()])
     setFbNowMs(Date.now())
     if (d) {
       setFbHealth(d.route_health ?? [])
       setFbStreak(d.primary_fail_streak ?? 0)
       setFbLastPromotion(d.last_promotion ?? null)
       setFbPromotionHistory(d.promotion_history ?? [])
+    }
+    if (cat?.ok) {
+      const next: Record<string, string> = {}
+      for (const u of cat.unavailable_routes ?? []) {
+        next[unavailKey(u.provider_id, u.model)] = u.reason
+      }
+      setFbUnavailable(next)
     }
   }
   const routeMatchKey = (provider: string, model: string, variant?: string | null) =>
@@ -404,7 +418,7 @@ export function SettingsModal(props: Props) {
             <Show when={searchQuery().trim().length > 0 && matchingSearchItems().length === 0}>
               <div class="sv-search-results">
                 <div class="sv-muted" style={{ padding: "8px 10px", "font-size": "12px" }}>
-                  No matching settings found.
+                  {props.t("set_search_empty")}
                 </div>
               </div>
             </Show>
@@ -423,7 +437,7 @@ export function SettingsModal(props: Props) {
                     >
                       <span>{hit.title}</span>
                       <span class="sv-muted" style={{ "font-size": "10.5px" }}>
-                        {hit.tab}
+                        {props.t(`set_tab_${hit.tab}`)}
                       </span>
                     </button>
                   )}
@@ -721,7 +735,10 @@ export function SettingsModal(props: Props) {
                     max={36}
                     step={1}
                     value={overlayPrefs().font_size}
-                    onInput={(e) => void saveOverlay({ font_size: Number(e.currentTarget.value) })}
+                    onInput={(e) => {
+                      const nextSize = Number(e.currentTarget.value)
+                      void saveOverlay({ font_size: nextSize, original_font_size: null, translation_font_size: null })
+                    }}
                   />
                 </div>
                 <div class="sv-field">
@@ -1111,7 +1128,7 @@ export function SettingsModal(props: Props) {
                       <strong>{props.t("pipe_fallback_chain")}</strong>
                       <span class="sv-muted">
                         {(pipeCfg().fallback_chain ?? []).length > 0
-                          ? `${pipeCfg().fallback_chain!.length} · ${pipeCfg().fallback_chain![0].provider_id}/${pipeCfg().fallback_chain![0].model}`
+                          ? `${pipeCfg().fallback_chain!.length} · ${formatRouteLabel(pipeCfg().fallback_chain![0].provider_id, pipeCfg().fallback_chain![0].model)}`
                           : props.t("pipe_fallback_empty")}
                       </span>
                     </div>
@@ -1169,7 +1186,7 @@ export function SettingsModal(props: Props) {
                         min={0}
                         step={0.1}
                         class="sv-input sv-input--compact sv-mono"
-                        style={{ width: "88px" }}
+                        style={{ width: "108px" }}
                         placeholder="Sess $"
                         value={pipeCfg().budget_session_usd ?? ""}
                         onChange={(e) => {
@@ -1182,7 +1199,7 @@ export function SettingsModal(props: Props) {
                         min={0}
                         step={0.5}
                         class="sv-input sv-input--compact sv-mono"
-                        style={{ width: "88px" }}
+                        style={{ width: "108px" }}
                         placeholder="Day $"
                         value={pipeCfg().budget_daily_usd ?? ""}
                         onChange={(e) => {
@@ -1625,17 +1642,29 @@ export function SettingsModal(props: Props) {
               <div class="sv-hex-section">
                 <span class="sv-hex-label">{props.t("pipe_fallback_chain")}</span>
                 <div class="sv-group-card">
-                  <p class="sv-muted" style={{ "font-size": "12.5px" }}>{props.t("fb_page_desc")}</p>
+                  <div class="sv-list-row">
+                    <p class="sv-muted" style={{ "font-size": "12.5px", margin: "0" }}>{props.t("fb_page_desc")}</p>
+                  </div>
 
                   <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "6px" }}>
                     <div class="sv-row sv-space">
-                      <span class="sv-row" style={{ gap: "6px" }}>
+                      <span class="sv-row" style={{ gap: "6px", "min-width": "0" }}>
                         <span class="sv-mini-tag">{props.t("fb_primary_current")}</span>
                         <ProviderLogo id={pipeCfg().translation_provider_id} size={15} />
-                        <span class="sv-mono" dir="ltr" style={{ "font-size": "12px" }}>
-                          {pipeCfg().translation_provider_id}/{pipeCfg().translation_model}
-                          {pipeCfg().translation_variant ? `#${pipeCfg().translation_variant}` : ""}
+                        <span class="sv-mono sv-ellipsis" dir="ltr" style={{ "font-size": "12px" }}>
+                          {formatRouteLabel(
+                            pipeCfg().translation_provider_id,
+                            pipeCfg().translation_model,
+                            pipeCfg().translation_variant,
+                          )}
                         </span>
+                        <Show when={unavailableReason(pipeCfg().translation_provider_id, pipeCfg().translation_model)}>
+                          {(reason) => (
+                            <span class="sv-mini-tag is-coral" title={reason()}>
+                              Unavailable
+                            </span>
+                          )}
+                        </Show>
                       </span>
                       {(() => {
                         const ph = () =>
@@ -1688,9 +1717,16 @@ export function SettingsModal(props: Props) {
                               <span class="sv-row" style={{ gap: "6px" }}>
                                 <span class="sv-mini-tag">#{idx() + 1}</span>
                                 <ProviderLogo id={hop.provider_id} size={15} />
-                                <span class="sv-mono" dir="ltr" style={{ "font-size": "12px" }}>
-                                  {hop.provider_id}/{hop.model}{hop.variant ? `#${hop.variant}` : ""}
+                                <span class="sv-mono sv-ellipsis" dir="ltr" style={{ "font-size": "12px" }}>
+                                  {formatRouteLabel(hop.provider_id, hop.model, hop.variant)}
                                 </span>
+                                <Show when={unavailableReason(hop.provider_id, hop.model)}>
+                                  {(reason) => (
+                                    <span class="sv-mini-tag is-coral" title={reason()}>
+                                      Unavailable
+                                    </span>
+                                  )}
+                                </Show>
                                 <Show when={!connectedIds().has(hop.provider_id)}>
                                   <span class="sv-mini-tag is-coral" title="This provider is not currently connected">
                                     Disconnected
@@ -1712,6 +1748,7 @@ export function SettingsModal(props: Props) {
                                 <button
                                   type="button"
                                   class="sv-link-btn"
+                                  aria-label="Move fallback up"
                                   disabled={idx() === 0}
                                   onClick={() => {
                                     const arr = [...(pipeCfg().fallback_chain ?? [])]
@@ -1726,6 +1763,7 @@ export function SettingsModal(props: Props) {
                                 <button
                                   type="button"
                                   class="sv-link-btn"
+                                  aria-label="Move fallback down"
                                   disabled={idx() === (pipeCfg().fallback_chain ?? []).length - 1}
                                   onClick={() => {
                                     const arr = [...(pipeCfg().fallback_chain ?? [])]
@@ -1740,6 +1778,7 @@ export function SettingsModal(props: Props) {
                                 <button
                                   type="button"
                                   class="sv-link-btn"
+                                  aria-label="Remove fallback"
                                   onClick={() => {
                                     const arr = (pipeCfg().fallback_chain ?? []).filter((_, i) => i !== idx())
                                     void updatePipe(syncFallbackPatch(arr))
@@ -1790,7 +1829,7 @@ export function SettingsModal(props: Props) {
                         <span class="sv-muted" style={{ "font-size": "12px" }}>
                           {props.t("fb_last_promotion")}:{" "}
                           {fbLastPromotion()
-                            ? `${fbLastPromotion()!.from_provider_id}/${fbLastPromotion()!.from_model} → ${fbLastPromotion()!.to_provider_id}/${fbLastPromotion()!.to_model} (${formatPromotionTime(fbLastPromotion()!.ts)})`
+                            ? `${formatRouteLabel(fbLastPromotion()!.from_provider_id, fbLastPromotion()!.from_model)} → ${formatRouteLabel(fbLastPromotion()!.to_provider_id, fbLastPromotion()!.to_model)} (${formatPromotionTime(fbLastPromotion()!.ts)})`
                             : props.t("fb_none")}
                         </span>
                       }
@@ -1801,7 +1840,7 @@ export function SettingsModal(props: Props) {
                       <For each={fbPromotionHistory().slice(0, 5)}>
                         {(rec) => (
                           <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11.5px" }}>
-                            {formatPromotionTime(rec.ts)} · {rec.from_provider_id}/{rec.from_model} → {rec.to_provider_id}/{rec.to_model}
+                            {formatPromotionTime(rec.ts)} · {formatRouteLabel(rec.from_provider_id, rec.from_model)} → {formatRouteLabel(rec.to_provider_id, rec.to_model)}
                           </span>
                         )}
                       </For>
@@ -1813,6 +1852,7 @@ export function SettingsModal(props: Props) {
 
               <CloudModelPickerModal
                 open={cloudPickTarget() !== null}
+                nested
                 initialType={cloudPickTarget() === "asr" ? "transcription" : "chat"}
                 connectedProviderIds={connectedIds()}
                 forceConnectedOnly={cloudPickTarget() === "fallback"}

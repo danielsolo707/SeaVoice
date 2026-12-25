@@ -611,26 +611,19 @@ function FloatingOverlay() {
       }}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      onDblClick={() => void toggleEditMode()}
     >
       {/* Whisper-quiet hover toolbar (always visible in Stream mode, edit mode, or on hover) */}
       <div
         class={`sv-movie-bar ${hovered() || editMode() || prefs().overlay_style === "stream" ? "is-shown" : ""}`}
         aria-hidden={!(hovered() || editMode() || prefs().overlay_style === "stream")}
         data-tauri-drag-region
+        onDblClick={() => void toggleEditMode()}
       >
         <div class="sv-movie-bar__drag" data-tauri-drag-region>
           <span class={`sv-status-dot ${listening() && paused() ? "is-paused" : listening() ? "is-live" : ""}`} />
           <span class="sv-movie-bar__title" data-tauri-drag-region>
             {editMode() ? ot("ov_drag_hint", "Drag bar to move · Pull edges to resize · Esc") : "SeaVoice"}
           </span>
-          <Show when={noticePill()}>
-            {(msg) => (
-              <span class="sv-failover-pill" role="status" aria-live="polite">
-                {msg()}
-              </span>
-            )}
-          </Show>
         </div>
 
         <div class="sv-movie-bar__actions" onDblClick={(e) => e.stopPropagation()}>
@@ -711,8 +704,15 @@ function FloatingOverlay() {
           </button>
         </div>
       </div>
-
-      {/* CINEMA MODE: Clean frosted glass movie subtitle bar (LiveTranslate SubtitleWindow spirit) */}
+      <Show when={noticePill()}>
+        {(msg) => (
+          <div class="sv-movie-notice">
+            <span class="sv-failover-pill" role="status" aria-live="polite">
+              {msg()}
+            </span>
+          </div>
+        )}
+      </Show>
       <Show when={prefs().overlay_style === "cinema"}>
         <div class="sv-cinema-stage" data-tauri-drag-region>
           <Show when={latestLine()}>
@@ -840,13 +840,13 @@ function FloatingOverlay() {
       {/* Explicit resize edges & corner grips (active in Edit mode; Cinema mode keeps SE grip) */}
       <Show when={editMode()}>
         <>
-          <div class="sv-rz sv-rz--n" onPointerDown={(e) => void beginResize("n", e)} />
-          <div class="sv-rz sv-rz--s" onPointerDown={(e) => void beginResize("s", e)} />
-          <div class="sv-rz sv-rz--e" onPointerDown={(e) => void beginResize("e", e)} />
-          <div class="sv-rz sv-rz--w" onPointerDown={(e) => void beginResize("w", e)} />
-          <div class="sv-rz sv-rz--nw" onPointerDown={(e) => void beginResize("nw", e)} />
-          <div class="sv-rz sv-rz--ne" onPointerDown={(e) => void beginResize("ne", e)} />
-          <div class="sv-rz sv-rz--sw" onPointerDown={(e) => void beginResize("sw", e)} />
+          <div class="sv-rz sv-rz--n" onPointerDown={(e) => void beginResize("n", e)} onDblClick={(e) => e.stopPropagation()} />
+          <div class="sv-rz sv-rz--s" onPointerDown={(e) => void beginResize("s", e)} onDblClick={(e) => e.stopPropagation()} />
+          <div class="sv-rz sv-rz--e" onPointerDown={(e) => void beginResize("e", e)} onDblClick={(e) => e.stopPropagation()} />
+          <div class="sv-rz sv-rz--w" onPointerDown={(e) => void beginResize("w", e)} onDblClick={(e) => e.stopPropagation()} />
+          <div class="sv-rz sv-rz--nw" onPointerDown={(e) => void beginResize("nw", e)} onDblClick={(e) => e.stopPropagation()} />
+          <div class="sv-rz sv-rz--ne" onPointerDown={(e) => void beginResize("ne", e)} onDblClick={(e) => e.stopPropagation()} />
+          <div class="sv-rz sv-rz--sw" onPointerDown={(e) => void beginResize("sw", e)} onDblClick={(e) => e.stopPropagation()} />
         </>
       </Show>
       <Show when={prefs().overlay_style === "cinema" && editMode()}>

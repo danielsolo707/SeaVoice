@@ -180,6 +180,82 @@ pub(crate) struct CatalogProvidersQuery {
     pub offset: Option<usize>,
 }
 
+pub(crate) async fn sync_connected_providers_live(st: &DaemonState) -> Vec<Value> {
+    if st.pipeline_cfg.lock().privacy_mode {
+        return Vec::new();
+    }
+    let connected_ids: Vec<String> = st
+        .vault_v2
+        .connected_provider_ids()
+        .into_iter()
+        .filter(|pid| {
+            let canon = engine_providers::canonical_provider_alias(pid);
+            !engine_providers::is_local_provider_id(&canon)
+                && canon != "local-gguf"
+                && canon != "deepgram"
+                && st.vault_v2.get_custom_provider(&canon).is_none()
+        })
+        .collect();
+    if connected_ids.is_empty() {
+        return Vec::new();
+    }
+    let futs = connected_ids.into_iter().map(|pid| async move {
+        let cred = st.vault_v2.get_active_credential(&pid, &[], false);
+        let Some(cred) = cred else {
+            return json!({ "provider_id": pid, "skipped": true, "reason": "no_credential" });
+        };
+        let base = cred
+            .base_url
+            .clone()
+            .or_else(|| st.catalog.get_provider(&pid).and_then(|p| p.default_base_url))
+            .unwrap_or_default();
+        if base.trim().is_empty() || check_route_allowed(st, &pid, &base).is_err() {
+            return json!({ "provider_id": pid, "skipped": true, "reason": "no_url_or_blocked" });
+        }
+        let auth_mode = cred
+            .auth_header_mode
+            .clone()
+            .unwrap_or_else(|| "bearer".into());
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            engine_providers::discover_remote_models(
+                &st.http,
+                &st.catalog,
+                &pid,
+                &base,
+                &cred.api_key,
+                &auth_mode,
+                cred.extra_headers,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(models)) => {
+                let count = models.len();
+                let (added, deprecated) = st.catalog.merge_live_provider_models(&pid, &models);
+                json!({
+                    "provider_id": pid,
+                    "ok": true,
+                    "count": count,
+                    "added": added,
+                    "deprecated": deprecated,
+                })
+            }
+            Ok(Err(e)) => json!({
+                "provider_id": pid,
+                "ok": false,
+                "error": e.message,
+            }),
+            Err(_) => json!({
+                "provider_id": pid,
+                "ok": false,
+                "error": "timeout",
+            }),
+        }
+    });
+    futures_util::future::join_all(futs).await
+}
+
 pub(crate) async fn api_catalog_status(
     State(st): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -193,6 +269,7 @@ pub(crate) async fn api_catalog_status(
         "ok": true,
         "meta": meta,
         "custom_provider_count": custom_count,
+        "unavailable_routes": st.unavailable_routes_list(),
     }))
     .into_response()
 }
@@ -214,16 +291,44 @@ pub(crate) async fn api_catalog_refresh(
     let force = body.map(|b| b.force).unwrap_or(true);
     match st.catalog.refresh(&st.http, force).await {
         Ok((changed, meta)) => {
-            if changed {
-                st.emit_provider_event("catalog.refreshed", json!({ "provider_count": meta.provider_count, "model_count": meta.model_count }));
+            let live_synced = sync_connected_providers_live(&st).await;
+            st.validate_saved_routes_against_catalog();
+            let final_meta = st.catalog.meta();
+            let live_changed = live_synced.iter().any(|v| {
+                v["added"].as_u64().unwrap_or(0) > 0 || v["deprecated"].as_u64().unwrap_or(0) > 0
+            });
+            if changed || live_changed {
+                st.emit_provider_event(
+                    "catalog.refreshed",
+                    json!({
+                        "provider_count": final_meta.provider_count,
+                        "model_count": final_meta.model_count,
+                    }),
+                );
             }
-            Json(json!({ "ok": true, "changed": changed, "meta": meta })).into_response()
+            let _ = meta;
+            Json(json!({
+                "ok": true,
+                "changed": changed || live_changed,
+                "meta": final_meta,
+                "live_synced": live_synced,
+                "unavailable_routes": st.unavailable_routes_list(),
+            }))
+            .into_response()
         }
-        Err(err) => (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({ "ok": false, "error": err, "meta": st.catalog.meta() })),
-        )
-            .into_response(),
+        Err(err) => {
+            st.validate_saved_routes_against_catalog();
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "ok": false,
+                    "error": err,
+                    "meta": st.catalog.meta(),
+                    "unavailable_routes": st.unavailable_routes_list(),
+                })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1990,6 +2095,15 @@ pub(crate) async fn execute_routed_text(
             }
         }
 
+        let eff_max_tokens: u64 = if task == "translate" || task == "live_translate" {
+            let last_chars = messages
+                .last()
+                .map(|m| m.content.chars().count())
+                .unwrap_or(0);
+            (last_chars.saturating_mul(4) as u64).clamp(160, 512)
+        } else {
+            512
+        };
         let built = build_text_request(
             &route,
             &cred.api_key,
@@ -1997,7 +2111,7 @@ pub(crate) async fn execute_routed_text(
             &TextRequestPayload {
                 system: system.clone(),
                 messages: messages.clone(),
-                max_tokens: 512,
+                max_tokens: eff_max_tokens,
                 temperature: Some(0.22),
                 stream: want_stream && route.protocol != "converse",
                 variant: resolved_variant.clone(),
@@ -2105,6 +2219,17 @@ pub(crate) async fn execute_routed_text(
                 Some(ce.kind.as_str()),
             );
             last_err = format!("HTTP {}: {} — {}", status.as_u16(), ce.message, ce.fix_hint);
+            if status.as_u16() == 404 {
+                let mlow = ce.message.to_ascii_lowercase();
+                if mlow.contains("no longer available")
+                    || mlow.contains("not found")
+                    || mlow.contains("does not exist")
+                    || mlow.contains("no provider serves")
+                    || mlow.contains("model")
+                {
+                    st.mark_route_unavailable(&pid, &model_id, ce.message.clone());
+                }
+            }
             if ce.kind.should_rotate_account() {
                 st.emit_provider_event("route.failover", json!({ "provider_id": pid, "reason": ce.kind.as_str(), "rotating_account": true }));
                 continue;
@@ -2340,6 +2465,7 @@ pub(crate) async fn execute_routed_text(
             None,
         );
 
+        st.clear_route_unavailable(&pid, &model_id);
         return Ok(RoutedTextOutcome {
             text: final_text,
             usage,

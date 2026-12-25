@@ -822,6 +822,77 @@ pub fn is_cjk_lang(code: &str) -> bool {
     matches!(base, "zh" | "ja" | "ko" | "yue" | "wuu" | "cmn" | "chinese" | "japanese" | "korean" | "cantonese")
 }
 
+/// True when `text` contains any Japanese Hiragana or Katakana character.
+pub fn has_kana(text: &str) -> bool {
+    text.chars()
+        .any(|c| matches!(c, '\u{3040}'..='\u{309F}' | '\u{30A0}'..='\u{30FF}'))
+}
+
+fn lang_base_code(code: &str) -> String {
+    code.trim()
+        .to_ascii_lowercase()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn normalize_lang_key(code: &str) -> &str {
+    match code {
+        "zh" | "cmn" | "yue" | "wuu" | "chinese" | "cantonese" => "zh",
+        "ja" | "japanese" => "ja",
+        "ko" | "korean" => "ko",
+        "en" | "english" => "en",
+        "de" | "german" => "de",
+        "fa" | "persian" | "farsi" => "fa",
+        other => other,
+    }
+}
+
+/// Detects untranslated or source-script-leaking outputs across non-CJK AND CJK targets:
+/// - Empty output
+/// - CJK ideographs leaked into non-CJK targets (e.g. `zh` -> `en`/`de`/`fa`)
+/// - Pure Chinese echoed for Japanese (`ja` with >= 6 CJK chars and zero kana)
+/// - Verbatim source echo (ignoring whitespace/punctuation, >= 8 chars) when src != tgt
+pub fn translation_looks_untranslated(
+    source_lang: &str,
+    target_lang: &str,
+    source: &str,
+    translation: &str,
+) -> bool {
+    let tr = translation.trim();
+    if tr.is_empty() {
+        return true;
+    }
+    let src_b = lang_base_code(source_lang);
+    let tgt_b = lang_base_code(target_lang);
+    let src_k = normalize_lang_key(&src_b);
+    let tgt_k = normalize_lang_key(&tgt_b);
+    if !tgt_k.is_empty() && !src_k.is_empty() && src_k == tgt_k {
+        return false;
+    }
+    if translation_leaks_cjk(target_lang, tr) {
+        return true;
+    }
+    if tgt_k == "ja" && count_cjk(source) >= 6 && count_cjk(tr) >= 6 && !has_kana(tr) {
+        return true;
+    }
+    let src_norm: String = source
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let tr_norm: String = tr
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if src_norm.chars().count() >= 8 && src_norm == tr_norm {
+        return true;
+    }
+    false
+}
+
 /// Detects a translation that leaked the CJK source script into a non-CJK target
 /// (e.g. a small local model answering in Chinese, or `"You enjoy it but don't承认"`).
 pub fn translation_leaks_cjk(target_lang: &str, translation: &str) -> bool {
@@ -1137,5 +1208,40 @@ mod tests {
         }
         assert!(cache.get("zh->en:你好").is_none());
         assert_eq!(cache.get("k19").as_deref(), Some("v19"));
+    }
+
+    #[test]
+    fn translation_looks_untranslated_catches_leaks_ja_chinese_and_echoes() {
+        assert!(translation_looks_untranslated("zh", "fa", "你好世界", ""));
+        assert!(translation_looks_untranslated("zh", "fa", "你好世界", "سلام 世界"));
+        assert!(translation_looks_untranslated("zh", "en", "测试", "Testing 测试"));
+        // Pure Chinese echoed for Japanese (no Hiragana/Katakana) MUST be flagged!
+        assert!(translation_looks_untranslated(
+            "zh",
+            "ja",
+            "昨天晚上我把安装包重新测了一遍",
+            "昨天晚上我把安裝包重新測了一遍"
+        ));
+        // Real Japanese with kana + kanji MUST pass!
+        assert!(!translation_looks_untranslated(
+            "zh",
+            "ja",
+            "昨天晚上我把安装包重新测了一遍",
+            "昨夜、インストーラーを再テストしました。"
+        ));
+        // Verbatim echo across non-CJK languages MUST be flagged!
+        assert!(translation_looks_untranslated(
+            "en",
+            "de",
+            "Hello world from SeaVoice",
+            "hello world from seavoice!"
+        ));
+        // Same source and target language is allowed.
+        assert!(!translation_looks_untranslated(
+            "zh",
+            "zh",
+            "你好世界测试一下",
+            "你好世界测试一下"
+        ));
     }
 }

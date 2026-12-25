@@ -22,7 +22,7 @@ SeaVoice/
 │   │   │   │                       # SpeechModelPickerModal, LocalProvidersPanel, StartupSplash,
 │   │   │   │                       # FirstRunWizard, GlassSelect, ExitConfirmModal
 │   │   │   │   └── providers/      # ProviderConnectDialog, CustomProviderModal, CloudModelPickerModal,
-│   │   │   │                       # ManageModelsModal, QuickSwitcherModal (Ctrl+K), ProviderLogo, format
+│   │   │   │                       # ManageModelsModal (embedded tab), ProviderLogo, format
 │   │   │   └── workspaces/         # LiveWorkspace, ComputeHubWorkspace
 │   │   ├── public/provider-logos/  # 334 validated monochrome SVG provider logos (models.dev sync)
 │   │   └── src-tauri/              # Tauri v2 Rust host (System Tray, Global Movie Hotkeys, Single-Instance,
@@ -89,7 +89,7 @@ All routes enforce `host_allowed()` DNS-rebinding protection (localhost-only by 
 | `GET /api/local/providers` · `POST /api/local/providers/connect` · `/unload` · `POST /api/local/bootstrap` | Headless LM Studio (`lms`) discovery/auto-start, Ollama & `llama-server` |
 | `GET /api/llm/status` · `POST /api/llm/start` · `POST /api/llm/stop` | Managed local LLM (`llama-server`) lifecycle |
 | `GET /api/media/file` | Local media file streaming (sensitive read endpoint) |
-| `GET /api/catalog/status` · `POST /api/catalog/refresh` | Embedded models.dev v2 catalog metadata & ETag/SHA-256 refresh |
+| `GET /api/catalog/status` · `POST /api/catalog/refresh` | Embedded models.dev v2 catalog metadata, `ETag`/`SHA-256` refresh, live connected `/models` sync & `unavailable_routes` |
 | `GET /api/catalog/providers` · `GET /api/catalog/providers/{id}` · `GET /api/catalog/providers/{id}/models` · `GET /api/catalog/models/search` | Provider/model browsing, filters, custom providers & cross-catalog search |
 | `GET/POST /api/vault/v2/accounts` · `PATCH/DELETE /api/vault/v2/accounts/{id}` · `POST /api/vault/v2/accounts/{id}/activate` | Multi-account DPAPI Vault v2 (upsert, update, delete/failover, activate) |
 | `GET /api/vault/providers` · `POST /api/vault/connect` · `DELETE /api/vault/providers/{id}` | Legacy single-key vault compatibility (mirrored into Vault v2) |
@@ -100,12 +100,12 @@ All routes enforce `host_allowed()` DNS-rebinding protection (localhost-only by 
 | `GET /api/oauth/presets` · `POST /api/oauth/start` · `GET /api/oauth/status/{attempt}` · `POST /api/oauth/paste` · `POST /api/oauth/cancel/{attempt}` | Preset-driven OAuth 2.0 PKCE/device flows, polling, redirect-URL paste fallback & cancellation |
 | `GET/PUT /api/models/prefs` · `POST /api/models/prefs/bulk` | Per-role model preferences stored in SQLite |
 | `GET /api/usage/summary` · `GET /api/usage/events` | Token/audio/cost usage ledger summary, budget status & recent events |
-| `POST /api/translate` · `POST /api/translate/benchmark` | Multi-provider streaming/sync translation & latency benchmark |
+| `POST /api/translate` · `POST /api/translate/batch` · `POST /api/translate/benchmark` | Multi-provider guarded translation (leak/echo retry + fallback + cache), concurrent batch endpoint & latency benchmark |
 | `POST /api/anki/test` · `POST /api/anki/add` | Direct AnkiConnect v6 card creation |
 
 ## 3. UI Layering & Security Guarantees
 
-- **Full-Viewport `<Portal>` Modals**: Every modal (`SettingsModal`, `SpeechModelPickerModal`, `ProviderConnectDialog`, `CustomProviderModal`, `CloudModelPickerModal`, `ManageModelsModal`, `QuickSwitcherModal`, `StartupSplash`, `History`, `AI Summary`) mounts directly into `document.body` via SolidJS `<Portal>` with ref-counted scroll locking (`lib/scrollLock.ts`), guaranteeing uniform frosted backdrop blur over the entire viewport without panel containment clipping.
+- **Full-Viewport `<Portal>` Modals**: Every modal (`SettingsModal`, `SpeechModelPickerModal`, `ProviderConnectDialog`, `CustomProviderModal`, `CloudModelPickerModal` with embedded Manage tab, `StartupSplash`, `History`, `AI Summary`) mounts directly into `document.body` via SolidJS `<Portal>` with ref-counted scroll locking (`lib/scrollLock.ts`), guaranteeing uniform frosted backdrop blur over the entire viewport without panel containment clipping.
 - **Per-Install Daemon Token**: The daemon generates a per-install token in `%LOCALAPPDATA%\SeaVoice\daemon-token.txt`. All mutating endpoints (`POST`/`PUT`/`PATCH`/`DELETE`) require it via the `X-SeaVoice-Token` header (or Bearer); sensitive read endpoints (`/api/qr`, `/api/sessions*`, `/api/search`, `/api/live/export`, `/api/vault/providers`, `/api/vault/v2/accounts`, `/api/providers/custom`, `/api/providers/config/export`, `/api/usage/*`, `/api/models/prefs`, `/api/diagnostics/logs`, `/api/media/file`, `/api/pipeline/config`, `/api/models/found`) also require it. In `--allow-lan` mode, unauthenticated requests are limited to `/`, `/api/health`, and companion live paths (`/api/state`, `/api/events`, `/api/room/translate`) carrying a valid QR room token. Token comparisons are constant-time.
 - **Origin & DNS-Rebinding Guards**: CORS allows only the Tauri webview, loopback, and (when enabled) LAN origin patterns—never `*`. Cross-site requests without an allowed `Origin` are rejected, and `Host` is validated on every route.
 - **Zero Plaintext API Keys on Disk**: Vault v2 (`vault.v2.json`) stores API keys and OAuth tokens encrypted with Windows **DPAPI (`CryptProtectData`)** via atomic file replacement, migrates legacy `vault.json` once (preserving `vault.v1.bak.json`), and supports multiple accounts per provider with automatic 429/402 cooldown rotation. API responses expose only redacted hints/metadata; logs and errors pass through `engine_providers::secret` / `engine_core::redact_secrets`.

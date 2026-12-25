@@ -2,6 +2,28 @@
 
 All notable changes to **SeaVoice** are documented in this file.
 
+## [0.3.2] - 2026-12-25 — Smart Startup, Merged Models Modal, Source-Leak Guard, Batch API & Auto-Sync
+
+### Translation Reliability & Speed
+- **Source-language leak & echo guard (`engine-core` / `engine-daemon`)**: added `has_kana()` and `translation_looks_untranslated()` to catch empty outputs, CJK leakage into non-CJK targets (`en`/`de`/`fa`), pure-Chinese echoes returned for Japanese (`ja` with `>= 6` CJK chars and zero kana), and verbatim source echoes. Both live translation (`live_pro.rs`) and `POST /api/translate` (`execute_translation_guarded`) now retry once with a stricter target-script prompt before walking `fallback_chain`, reporting combined primary + fallback errors cleanly. Added Japanese Hiragana/Katakana + Kanji formatting rule in system prompts.
+- **Concurrent batch translation & caching**: added `POST /api/translate/batch` (bounded concurrency `1..=12`, preserves order, optional `skip_cache`), enabled LRU cache hits on `/api/translate`, added dynamic `max_tokens` sizing (`(chars * 4).clamp(160, 512)`) for translation requests, and updated LM Studio auto-load to pass `--gpu max -c 4096 --parallel 4` (with safe fallback to legacy flags).
+- **Verified real 5-minute Mandarin benchmark (`cohere_transcribe_2` Vulkan1 + EN/DE/FA/JA)**: local `qwen2.5-7b-instruct` batch wall time improved from `83.59s` → `36.15s` (`2.31x`, `0` leaked cues passed through); `groq/openai/gpt-oss-120b` reached `2.14s` for 11/12 English cues (`avg 538ms`, fastest `313ms`, ~`16.8x` faster than sequential `nvidia/nemotron-3.5-lightning-30b-a3b`).
+
+### Live Catalog Auto-Sync & Unavailable Route Detection
+- **Background auto-sync (Privacy-Mode safe)**: `spawn_catalog_auto_sync` refreshes `models.dev v2` (`ETag`/`304 Not Modified`) and connected providers' live `GET /models` lists 5 seconds after daemon startup and every 6 hours when `privacy_mode` is off. Updated `models.dev` `User-Agent` to `SeaVoice/<version>`.
+- **Live `/models` merge**: `CatalogStore::merge_live_provider_models()` preserves `models.dev` metadata for active models, appends newly published models (`has_explicit_cost: false` so unpriced models never show fake `FREE` tags; infers `Transcription`/`Speech`/`Embedding`/`Chat`), and marks omitted chat models `Deprecated` (guarded against partial/paginated responses).
+- **Unavailable model badges**: tracks removed/deprecated models (from catalog validation) and runtime `HTTP 404` model-unavailable responses, clearing automatically on success. Surfaces coral `Unavailable` badges on `Current primary` and `Fallback Chain` hops in Settings and Compute Hub. Renamed the `Sync models.dev` button to `Sync` (`همگام‌سازی` / `同步`).
+
+### Smart Startup, UI Redesign & Full Visual Audit Fixes
+- **Smart LM Studio startup**: `App.tsx` and `api_local_bootstrap` now gate local ASR and LM Studio independently so running local ASR + Cloud MT (e.g. `nvidia`) never wakes LM Studio or tries to `lms load` a cloud model ID.
+- **Bundled runtime resolution**: `resolve_bundled_runtime_root()` now detects `build-cache/runtime` inside source checkouts (checking `Cargo.toml`) even in non-packaged release binaries, with clearer missing-runtime guidance.
+- **Compute Hub & navigation cleanup**: merged `Browse Models` and `Manage Models` into one unified two-tab modal (`CloudModelPickerModal` + embedded `ManageModelsModal`); removed `Export`/`Import` buttons from the Hub toolbar; wired the `Fallback Chain` strip directly to `Settings → Fallback Models`; deleted `QuickSwitcherModal` and wired active model chips to open the active tier's model selector.
+- **Live feed blinking fix**: fixed `silenceTimer` in `LiveWorkspace.tsx` allocating fresh cue objects every second (which defeated `closeStalePartials` identity and remounted cue cards / Tone dropdowns); memoized `filteredFeed`.
+- **Full visual, layout, a11y & i18n polish**: fixed `.sg` `align-items: center` shrinkage in picker/manage modals; added `formatRouteLabel()` to prevent doubled `nvidia/nvidia/...` labels; removed 127 dead i18n keys and localized boot/search/`CustomProviderModal` strings (`660/660/660` parity); wired LIFO focus trap across all remaining modals; fixed `ExternalIcon` sizing, `FirstRunWizard` and `button.sv-mini-tag` resets, `set_lang_label` search typo, `CustomProviderModal` width and pinned modal footers, `ProviderConnectDialog` duplicate locked copy and OAuth wrap, Overlay narrow-bar clipping / Cinema vertical flow / wake-on-hover / double-click edit trap, `scrollbar-width: thin` capsule scrollbar restoration, `34px` compact button/input alignment, seated-glass shadows, `flex-shrink: 0` row clipping, `is-blue` `"You"` badge, `scrollIntoView` in model picker, pluralization (`1 hop`, `1 model`, `1 session`, `1 line`), and raw markdown backticks in header labels.
+
+### CI & Release Fix
+- **Fixed `Release` workflow CRLF bug**: `release.yml` now strips `\r` before `grep` when extracting `ZIP_SHA` from PowerShell-generated `SHA256SUMS.txt` (which caused `v0.3.1`'s `Publish GitHub Release` step to exit 1 under `set -euo pipefail`).
+
 ## [0.3.1] - 2026-12-25 — Startup/Privacy Hardening, Honest Pricing & Fallback, Manage Models Fix & Full Audit Pass
 
 ### Startup, Privacy & Translation Correctness

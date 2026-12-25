@@ -1,10 +1,12 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import { closeStalePartials, wrapCueText, type ComputeTier } from "@seavoice/protocol"
 import type { SettingsTab } from "../components/SettingsModal.js"
 import { GlassSelect, type GlassSelectOption } from "../components/GlassSelect.js"
-import { formatUsd } from "../components/providers/format.js"
+import { formatRouteLabel, formatUsd } from "../components/providers/format.js"
+import { lockBodyScroll } from "../lib/scrollLock.js"
+import { registerModalLayer } from "../lib/focusTrap.js"
 import { formatSpeakerLabel, parseSpeakerId, speakerColorSlot } from "../lib/speakers.js"
 import {
   DEFAULT_OVERLAY_PREFS,
@@ -31,7 +33,6 @@ interface Props {
   onPipelineChanged?: (cfg: PipelineConfig) => void
   onOpenSettings?: (tab: SettingsTab) => void
   onOpenHub?: (tier: ComputeTier) => void
-  onOpenQuickSwitcher?: () => void
   onToast: (msg: string) => void
 }
 
@@ -79,6 +80,18 @@ export function LiveWorkspace(props: Props) {
     }
   }
   const [lookupOpen, setLookupOpen] = createSignal(false)
+  let lookupCardRef: HTMLDivElement | undefined
+  let summaryCardRef: HTMLDivElement | undefined
+  createEffect(() => {
+    if (!lookupOpen()) return
+    onCleanup(lockBodyScroll())
+    onCleanup(registerModalLayer(() => lookupCardRef, () => setLookupOpen(false)))
+  })
+  createEffect(() => {
+    if (!summaryOpen()) return
+    onCleanup(lockBodyScroll())
+    onCleanup(registerModalLayer(() => summaryCardRef, () => setSummaryOpen(false)))
+  })
   const [lookupBusy, setLookupBusy] = createSignal(false)
   const [lookupError, setLookupError] = createSignal("")
   const [lookupContext, setLookupContext] = createSignal<{ word: string; original: string; translation: string; lang: string } | null>(null)
@@ -180,9 +193,14 @@ export function LiveWorkspace(props: Props) {
     setRetranslatingId(null)
     if (res.ok && res.data?.ok && res.data.translation) {
       const nextTr = res.data.translation
-      setFeed((prev) =>
-        prev.map((x) => (x.id === item.id ? { ...x, translation: nextTr, partial: false } : x)),
-      )
+      const now = Date.now()
+      setFeed((prev) => {
+        const next = prev.map((x) =>
+          x.id === item.id ? { ...x, translation: nextTr, partial: false, updated_at: now } : x,
+        )
+        cachedFeedSnapshot = next
+        return next
+      })
       props.onToast(tf("live_retranslated", { ms: String(res.data.elapsed_ms ?? 0) }))
       void refreshDiagnostics()
     } else {
@@ -285,7 +303,8 @@ export function LiveWorkspace(props: Props) {
             cur.original !== srv.original ||
             cur.translation !== srv.translation ||
             cur.partial !== srv.partial ||
-            cur.lang !== srv.lang
+            cur.lang !== srv.lang ||
+            cur.speaker !== srv.speaker
           ) {
             changed = true
             return { ...srv, updated_at: now }
@@ -370,12 +389,19 @@ export function LiveWorkspace(props: Props) {
     }, 4000)
 
     silenceTimer = setInterval(() => {
-      setFeed((prev) =>
-        closeStalePartials(
-          prev.map((l) => ({ ...l, updated_at: l.updated_at ?? 0 })),
-          Date.now(),
-        ),
-      )
+      setFeed((prev) => {
+        if (prev.length === 0) return prev
+        // Preserve object references so Solid <For> never destroys/remounts
+        // translated cue cards (Retranslate / Tone controls) every second.
+        const hasMissingTs = prev.some((l) => l.updated_at === undefined)
+        const base: Array<LiveCue & { updated_at: number }> = hasMissingTs
+          ? prev.map((l) => ({ ...l, updated_at: l.updated_at ?? 0 }))
+          : (prev as Array<LiveCue & { updated_at: number }>)
+        const next = closeStalePartials(base, Date.now())
+        if (next === base && !hasMissingTs) return prev
+        cachedFeedSnapshot = next
+        return next
+      })
     }, 1000)
 
     offTel = subscribeDaemonEvent("telemetry", (raw) => {
@@ -826,7 +852,7 @@ export function LiveWorkspace(props: Props) {
     props.onToast(tf("toast_exported", { fmt: fmt.toUpperCase() }))
   }
 
-  const filteredFeed = () => {
+  const filteredFeed = createMemo(() => {
     const q = searchQuery().trim().toLowerCase()
     const favOnly = onlyFavorites()
     const favs = favorites()
@@ -839,7 +865,7 @@ export function LiveWorkspace(props: Props) {
         return item.original.toLowerCase().includes(q) || item.translation.toLowerCase().includes(q)
       })
       .reverse()
-  }
+  })
 
   const dbfsPercent = () => Math.max(0, Math.min(100, Math.round(((dbfs() + 60) / 60) * 100)))
   const peakPercent = () => Math.max(0, Math.min(100, Math.round(((peakDbfs() + 60) / 60) * 100)))
@@ -1138,11 +1164,14 @@ export function LiveWorkspace(props: Props) {
             <button
               type="button"
               class={`${glassClass("gray", { button: true, ripple: true })} sv-badge sv-badge--btn`}
-              onClick={() => (props.onOpenQuickSwitcher ? props.onOpenQuickSwitcher() : props.onOpenSettings?.("pipeline"))}
-              title="Hot-swap model, variant, or tone (Ctrl+K)"
+              onClick={() =>
+                props.onOpenHub
+                  ? props.onOpenHub(effectivePipe().translation_tier === "cloud-api" ? "cloud-api" : "local")
+                  : props.onOpenSettings?.("pipeline")
+              }
+              title={props.t("ws_hub")}
             >
-              {props.t("live_active_engine")}: {effectivePipe().translation_provider_id} · {effectivePipe().translation_model}
-              {effectivePipe().translation_variant ? `#${effectivePipe().translation_variant}` : ""}
+              {props.t("live_active_engine")}: {formatRouteLabel(effectivePipe().translation_provider_id, effectivePipe().translation_model, effectivePipe().translation_variant)}
               {todayCostUsd() > 0 ? ` · ${formatUsd(todayCostUsd())}` : ""}
             </button>
             <Show when={failoverPill()}>
@@ -1467,7 +1496,6 @@ export function LiveWorkspace(props: Props) {
                               <Show when={tok.trim().length > 0 && /[\p{L}\p{N}]/u.test(tok)} fallback={tok}>
                                 <button
                                   type="button"
-                                  tabIndex={-1}
                                   class="sv-word-btn"
                                   title={props.t("live_lookup_word_hint")}
                                   onClick={() => void runWordLookup(tok, item)}
@@ -1513,7 +1541,7 @@ export function LiveWorkspace(props: Props) {
               if (e.target === e.currentTarget) setLookupOpen(false)
             }}
           >
-            <div class={`${glassClass("white", { still: true })} sv-picker-modal`} style={{ width: "min(480px, calc(100vw - 32px))" }}>
+            <div ref={lookupCardRef} class={`${glassClass("white", { still: true })} sv-picker-modal`} style={{ width: "min(480px, calc(100vw - 32px))" }}>
               <header class="sv-settings-head">
                 <div>
                   <h2 class="sv-settings-head__title" style={{ "font-size": "18px" }}>
@@ -1531,7 +1559,7 @@ export function LiveWorkspace(props: Props) {
                   </svg>
                 </button>
               </header>
-              <div class="sv-group-card" style={{ padding: "14px", gap: "8px", display: "grid" }}>
+              <div class="sv-group-card sv-lookup-card" style={{ padding: "14px", gap: "8px", display: "grid" }}>
                 <Show when={lookupBusy()}>
                   <p class="sv-muted">{props.t("live_lookup_loading")}</p>
                 </Show>
@@ -1596,7 +1624,7 @@ export function LiveWorkspace(props: Props) {
             if (e.target === e.currentTarget) setSummaryOpen(false)
           }}
         >
-          <div class={`${glassClass("white", { still: true })} sv-picker-modal`} style={{ width: "min(620px, calc(100vw - 32px))" }}>
+          <div ref={summaryCardRef} class={`${glassClass("white", { still: true })} sv-picker-modal`} style={{ width: "min(620px, calc(100vw - 32px))" }}>
             <header class="sv-settings-head">
               <div>
                 <h2 class="sv-settings-head__title" style={{ "font-size": "17px" }}>
@@ -1620,10 +1648,11 @@ export function LiveWorkspace(props: Props) {
             <div class="sv-row sv-space">
               <button
                 type="button"
+                disabled={summaryBusy()}
                 class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
                 onClick={() => void runLiveSummary()}
               >
-                {props.t("live_regenerate")}
+                {summaryBusy() ? props.t("live_summary_busy") : props.t("live_regenerate")}
               </button>
               <button
                 type="button"

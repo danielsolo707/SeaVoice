@@ -4,17 +4,22 @@ import { glassClass } from "@seavoice/sea-glass-kit"
 import {
   daemon,
   type CatalogModelItem,
+  type CatalogProviderItem,
   type ModelPrefRow,
 } from "../../lib/daemon.js"
 import { lockBodyScroll } from "../../lib/scrollLock.js"
 import { registerModalLayer } from "../../lib/focusTrap.js"
 import { ProviderLogo } from "./ProviderLogo.js"
-import { formatContext, formatCostPair, isModelExplicitlyFree, modalityLabel, splitHighlight } from "./format.js"
+import { ManageModelsModal } from "./ManageModelsModal.js"
+import { formatContext, formatCostPair, formatRouteLabel, isModelExplicitlyFree, modalityLabel, splitHighlight } from "./format.js"
 
 interface Props {
   open: boolean
   title?: string
   initialType?: "chat" | "transcription" | "speech" | "realtime" | "all"
+  initialTab?: "browse" | "manage"
+  manageProviders?: CatalogProviderItem[]
+  nested?: boolean
   connectedProviderIds?: Set<string>
   /** When true (e.g. Fallback picker), locks results strictly to connected providers only. */
   forceConnectedOnly?: boolean
@@ -24,6 +29,7 @@ interface Props {
   onSelect: (model: CatalogModelItem, variant?: string) => void
   onConnectProvider?: (providerId: string) => void
   onOpenManage?: () => void
+  onToast?: (msg: string) => void
 }
 
 const MODALITIES: ReadonlyArray<{ id: string; label: string }> = [
@@ -50,6 +56,7 @@ function HighlightedText(props: { text: string; query: string }) {
 }
 
 export function CloudModelPickerModal(props: Props) {
+  const [activeTab, setActiveTab] = createSignal<"browse" | "manage">(props.initialTab ?? "browse")
   const [query, setQuery] = createSignal("")
   const [modality, setModality] = createSignal<string>(props.initialType ?? "chat")
   const [connectedOnly, setConnectedOnly] = createSignal(false)
@@ -299,8 +306,7 @@ export function CloudModelPickerModal(props: Props) {
       if (p?.favorite) return 0
       if (p && p.last_used_at > 0) return 1
       if (conn.has(m.provider_id)) return 2
-      const isFree = (m.cost.input ?? 0) <= 0 && (m.cost.output ?? 0) <= 0 && (m.cost.audio_input ?? 0) <= 0
-      if (isFree) return 3
+      if (isModelExplicitlyFree(m)) return 3
       return 4
     }
 
@@ -329,8 +335,7 @@ export function CloudModelPickerModal(props: Props) {
     if (p?.favorite) return "Favorites"
     if (p && p.last_used_at > 0) return "Recent"
     if (props.connectedProviderIds?.has(m.provider_id)) return "Connected"
-    const isFree = (m.cost.input ?? 0) <= 0 && (m.cost.output ?? 0) <= 0 && (m.cost.audio_input ?? 0) <= 0
-    if (isFree) return "Free Tier"
+    if (isModelExplicitlyFree(m)) return "Free Tier"
     return "All Catalog Models"
   }
 
@@ -393,17 +398,33 @@ export function CloudModelPickerModal(props: Props) {
     }
   }
 
+  const hasManageTab = () => Boolean(props.manageProviders && props.manageProviders.length > 0 && !props.forceConnectedOnly)
+
+  createEffect(() => {
+    if (!props.open) return
+    setActiveTab(hasManageTab() ? (props.initialTab ?? "browse") : "browse")
+  })
+
   createEffect(() => {
     if (!props.open) return
     onCleanup(registerModalLayer(() => cardRef, () => props.onClose()))
     const onWinKey = (e: KeyboardEvent) => {
+      if (activeTab() !== "browse") return
       const items = visibleItems()
       if (e.key === "ArrowDown") {
         e.preventDefault()
-        setActiveIndex((i) => Math.min(Math.max(0, items.length - 1), i + 1))
+        setActiveIndex((i) => {
+          const next = Math.min(Math.max(0, items.length - 1), i + 1)
+          requestAnimationFrame(() => document.getElementById(`sv-cpick-opt-${next}`)?.scrollIntoView({ block: "nearest" }))
+          return next
+        })
       } else if (e.key === "ArrowUp") {
         e.preventDefault()
-        setActiveIndex((i) => Math.max(0, i - 1))
+        setActiveIndex((i) => {
+          const next = Math.max(0, i - 1)
+          requestAnimationFrame(() => document.getElementById(`sv-cpick-opt-${next}`)?.scrollIntoView({ block: "nearest" }))
+          return next
+        })
       } else if (e.key === "Enter") {
         const target = e.target as HTMLElement | null
         if (target && target.closest("button, a, select, summary")) return
@@ -423,7 +444,7 @@ export function CloudModelPickerModal(props: Props) {
     <Show when={props.open}>
       <Portal>
         <div
-          class="sv-modal-backdrop"
+          class={`sv-modal-backdrop ${props.nested ? "sv-modal-backdrop--nested" : ""}`}
           role="dialog"
           aria-modal="true"
           aria-label={props.title || props.t("cpick_title")}
@@ -434,13 +455,17 @@ export function CloudModelPickerModal(props: Props) {
           <div ref={cardRef} class={`${glassClass("white", { still: true })} sv-cpick-modal`}>
             <header class="sv-pmodal__head">
               <div>
-                <h2 class="sv-pmodal__title">{props.title || props.t("cpick_title")}</h2>
-                <p class="sv-muted" style={{ "font-size": "12px", margin: "2px 0 0" }}>
-                  {total().toLocaleString()} {props.t("cpick_models_found")} · ↑↓ Enter Esc
-                </p>
+                <h2 class="sv-pmodal__title">
+                  {activeTab() === "manage" ? props.t("manage_title") : (props.title || props.t("cpick_title"))}
+                </h2>
+                <Show when={activeTab() === "browse"}>
+                  <p class="sv-muted" style={{ "font-size": "12px", margin: "2px 0 0" }}>
+                    {total().toLocaleString()} {props.t("cpick_models_found")} · ↑↓ Enter Esc
+                  </p>
+                </Show>
               </div>
               <div class="sv-row" style={{ gap: "6px" }}>
-                <Show when={props.onOpenManage}>
+                <Show when={!hasManageTab() && props.onOpenManage}>
                   <button
                     type="button"
                     class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
@@ -460,6 +485,40 @@ export function CloudModelPickerModal(props: Props) {
               </div>
             </header>
 
+            <Show when={hasManageTab()}>
+              <div class="sv-pmodal__tabs" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab() === "browse"}
+                  class={`sv-pmodal__tab ${activeTab() === "browse" ? "is-active" : ""}`}
+                  onClick={() => setActiveTab("browse")}
+                >
+                  {props.t("hub_browse_models")}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab() === "manage"}
+                  class={`sv-pmodal__tab ${activeTab() === "manage" ? "is-active" : ""}`}
+                  onClick={() => setActiveTab("manage")}
+                >
+                  {props.t("hub_manage_models")}
+                </button>
+              </div>
+            </Show>
+
+            <Show when={activeTab() === "manage" && hasManageTab()}>
+              <ManageModelsModal
+                open={props.open && activeTab() === "manage"}
+                embedded
+                providers={props.manageProviders!}
+                t={props.t}
+                onToast={props.onToast ?? (() => undefined)}
+              />
+            </Show>
+
+            <Show when={activeTab() === "browse"}>
             <div class="sv-cpick__controls">
               <input
                 ref={searchRef}
@@ -514,7 +573,6 @@ export function CloudModelPickerModal(props: Props) {
                     }}
                   >
                     {props.t("cpick_connected_only")}
-                    {props.forceConnectedOnly ? " (locked)" : ""}
                   </button>
                   <button
                     type="button"
@@ -634,7 +692,7 @@ export function CloudModelPickerModal(props: Props) {
                           </div>
                           <div class="sv-cpick__meta sv-mono" dir="ltr">
                             <span>
-                              <HighlightedText text={`${m.provider_id}/${m.id}`} query={query()} />
+                              <HighlightedText text={formatRouteLabel(m.provider_id, m.id)} query={query()} />
                             </span>
                             <Show when={formatContext(m.limit.context)}>
                               <span>· {formatContext(m.limit.context)} ctx</span>
@@ -712,6 +770,7 @@ export function CloudModelPickerModal(props: Props) {
                 </div>
               </Show>
             </div>
+            </Show>
           </div>
         </div>
       </Portal>

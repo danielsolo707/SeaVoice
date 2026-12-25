@@ -479,11 +479,30 @@ pub(crate) async fn ensure_lmstudio_ready_and_loaded(
         };
         let mid = model_id.to_string();
         let load_res = tokio::task::spawn_blocking(move || {
-            run_lms_hidden_capture_timeout(
+            match run_lms_hidden_capture_timeout(
                 &lms,
-                &["load", &mid, "--yes", "--ttl", "900"],
+                &[
+                    "load",
+                    &mid,
+                    "--gpu",
+                    "max",
+                    "-c",
+                    "4096",
+                    "--parallel",
+                    "4",
+                    "--yes",
+                    "--ttl",
+                    "900",
+                ],
                 LMS_LOAD_TIMEOUT,
-            )
+            ) {
+                Ok(v) => Ok(v),
+                Err(_) => run_lms_hidden_capture_timeout(
+                    &lms,
+                    &["load", &mid, "--yes", "--ttl", "900"],
+                    LMS_LOAD_TIMEOUT,
+                ),
+            }
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -1344,8 +1363,19 @@ pub(crate) async fn api_local_bootstrap(
     }
     let _guard = BootstrapGuard(&st.bootstrap_in_progress);
     let req = body.map(|b| b.0).unwrap_or_default();
-    let want_worker = req.start_gpu_worker.unwrap_or(true);
-    let want_lm = req.start_lmstudio.unwrap_or(true);
+    let (asr_is_local, llm_is_lmstudio, current_lm_model) = {
+        let pipe = st.pipeline_cfg.lock();
+        let asr_loc = pipe.asr_tier == "local";
+        let lm_loc = pipe.translation_tier == "local" && pipe.translation_provider_id == "lmstudio";
+        let m = if lm_loc && !pipe.translation_model.is_empty() && pipe.translation_model != "deepseek-flash" {
+            pipe.translation_model.clone()
+        } else {
+            String::new()
+        };
+        (asr_loc, lm_loc, m)
+    };
+    let want_worker = req.start_gpu_worker.unwrap_or(asr_is_local);
+    let want_lm = req.start_lmstudio.unwrap_or(llm_is_lmstudio);
     let mut warnings: Vec<String> = Vec::new();
 
     // Run ASR + Silero VAD load and LM Studio server/model startup IN PARALLEL for near-2x faster boot!
@@ -1460,14 +1490,7 @@ pub(crate) async fn api_local_bootstrap(
             .llm_model
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| {
-                let cur = st.pipeline_cfg.lock().translation_model.clone();
-                if cur.is_empty() || cur == "deepseek-flash" {
-                    String::new()
-                } else {
-                    cur
-                }
-            });
+            .unwrap_or_else(|| current_lm_model.clone());
         if !want_lm {
             return (false, lm_model_used, None, None);
         }

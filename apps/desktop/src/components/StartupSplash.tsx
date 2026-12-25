@@ -1,6 +1,8 @@
-import { Show } from "solid-js"
+import { createEffect, onCleanup, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
+import { lockBodyScroll } from "../lib/scrollLock.js"
+import { registerModalLayer } from "../lib/focusTrap.js"
 
 export type StepState = "pending" | "loading" | "done" | "error"
 
@@ -20,13 +22,18 @@ interface Props {
 }
 
 export function StartupSplash(props: Props) {
+  let cardRef: HTMLDivElement | undefined
+  createEffect(() => {
+    onCleanup(lockBodyScroll())
+    onCleanup(registerModalLayer(() => cardRef, props.onSkip))
+  })
   const completedCount = () => props.steps.filter((s) => s.state === "done").length
   const pct = () => Math.round((completedCount() / Math.max(1, props.steps.length)) * 100)
 
   return (
     <Portal>
     <div class="sv-splash-backdrop" role="status" aria-live="polite">
-      <div class={`${glassClass("white", { still: true })} sv-splash-card`}>
+      <div ref={cardRef} class={`${glassClass("white", { still: true })} sv-splash-card`}>
         <div class="sv-splash-head">
           <div class={`${glassClass("mint", { still: true })} sv-splash-logo`} aria-hidden="true">
             SV

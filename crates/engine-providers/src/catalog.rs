@@ -986,7 +986,7 @@ impl CatalogStore {
         for attempt in 0..3 {
             let mut req = http
                 .get(&self.source_url)
-                .header("User-Agent", "SeaVoice/0.2")
+                .header("User-Agent", concat!("SeaVoice/", env!("CARGO_PKG_VERSION")))
                 .timeout(Duration::from_secs(12));
             if !force {
                 if let Some(et) = old_etag.as_deref() {
@@ -1321,6 +1321,61 @@ impl CatalogStore {
         let page = hits.into_iter().skip(offset).take(limit.max(1).min(500)).collect();
         (total, page)
     }
+
+    /// Merge an authoritative live `GET /models` response for a connected provider:
+    /// - Preserves rich `models.dev` metadata (cost, variants, limits) for models still present.
+    /// - Adds newly published models not yet in `models.dev` (with `has_explicit_cost: false`).
+    /// - Marks omitted existing models as `ModelStatus::Deprecated` (guarded against partial/paginated
+    ///   endpoints by requiring `live_models.len() * 2 >= existing_active` or `existing_active <= 20`).
+    /// Returns `(added_count, deprecated_count)`.
+    pub fn merge_live_provider_models(
+        &self,
+        provider_id: &str,
+        live_models: &[CatalogModel],
+    ) -> (usize, usize) {
+        if live_models.is_empty() {
+            return (0, 0);
+        }
+        let canon = canonical_provider_alias(provider_id);
+        let live_ids: HashSet<&str> = live_models.iter().map(|m| m.id.as_str()).collect();
+        let mut next = (*self.snapshot()).clone();
+        let Some(provider) = next.providers.get_mut(&canon) else {
+            return (0, 0);
+        };
+        let existing_ids: HashSet<String> = provider.models.iter().map(|m| m.id.clone()).collect();
+        let existing_active_chat = provider
+            .models
+            .iter()
+            .filter(|m| m.model_type == ModelType::Chat && m.status != ModelStatus::Deprecated)
+            .count();
+        let can_deprecate_missing =
+            existing_active_chat <= 20 || live_ids.len().saturating_mul(2) >= existing_active_chat;
+
+        let mut added = 0usize;
+        let mut deprecated = 0usize;
+        if can_deprecate_missing {
+            for m in &mut provider.models {
+                if m.model_type == ModelType::Chat
+                    && m.status != ModelStatus::Deprecated
+                    && !live_ids.contains(m.id.as_str())
+                {
+                    m.status = ModelStatus::Deprecated;
+                    deprecated += 1;
+                }
+            }
+        }
+        for lm in live_models {
+            if !existing_ids.contains(&lm.id) {
+                provider.models.push(lm.clone());
+                added += 1;
+            }
+        }
+        if added > 0 || deprecated > 0 {
+            recompute_catalog_counts(&mut next);
+            *self.snap.write() = Arc::new(next);
+        }
+        (added, deprecated)
+    }
 }
 
 #[cfg(test)]
@@ -1356,6 +1411,37 @@ mod tests {
         assert_eq!(parsed.providers["good"].models.len(), 1);
         assert_eq!(parsed.skipped_models, 1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_live_provider_models_adds_new_and_deprecates_removed() {
+        let dir = std::env::temp_dir().join(format!("sv-cat-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = CatalogStore::open(&dir, None);
+        let groq_before = store.get_provider("groq").expect("groq in catalog");
+        let existing_chat: Vec<CatalogModel> = groq_before
+            .models
+            .iter()
+            .filter(|m| m.model_type == ModelType::Chat && m.status != ModelStatus::Deprecated)
+            .cloned()
+            .collect();
+        assert!(existing_chat.len() >= 2);
+        let removed_id = existing_chat[0].id.clone();
+        let mut live: Vec<CatalogModel> = existing_chat[1..].to_vec();
+        let mut brand_new = existing_chat[1].clone();
+        brand_new.id = "brand-new-live-model-test".into();
+        brand_new.name = "Brand New Live Model".into();
+        live.push(brand_new);
+
+        let (added, deprecated) = store.merge_live_provider_models("groq", &live);
+        assert_eq!(added, 1);
+        assert!(deprecated >= 1);
+        assert!(store.get_model("groq", "brand-new-live-model-test").is_some());
+        assert_eq!(
+            store.get_model("groq", &removed_id).unwrap().status,
+            ModelStatus::Deprecated
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

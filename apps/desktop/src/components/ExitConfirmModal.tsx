@@ -3,6 +3,7 @@ import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import type { ShutdownSummary } from "../lib/daemon.js"
 import { lockBodyScroll } from "../lib/scrollLock.js"
+import { registerModalLayer } from "../lib/focusTrap.js"
 
 interface Props {
   t: (k: string) => string
@@ -13,17 +14,17 @@ interface Props {
 }
 
 export function ExitConfirmModal(props: Props) {
+  let cardRef: HTMLDivElement | undefined
   onMount(() => {
     onCleanup(lockBodyScroll())
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !props.busy) {
-        e.preventDefault()
-        e.stopImmediatePropagation()
-        props.onCancel()
-      }
-    }
-    window.addEventListener("keydown", onKey, true)
-    onCleanup(() => window.removeEventListener("keydown", onKey, true))
+    onCleanup(
+      registerModalLayer(
+        () => cardRef,
+        () => {
+          if (!props.busy) props.onCancel()
+        },
+      ),
+    )
   })
 
   const items = createMemo(() => {
@@ -59,7 +60,7 @@ export function ExitConfirmModal(props: Props) {
           if (e.target === e.currentTarget && !props.busy) props.onCancel()
         }}
       >
-        <div class={`${glassClass("white", { still: true })} sv-splash-card`}>
+        <div ref={cardRef} class={`${glassClass("white", { still: true })} sv-splash-card`}>
           <div class="sv-splash-head">
             <div class={`${glassClass("coral", { still: true })} sv-splash-logo`} aria-hidden="true">
               ⏻

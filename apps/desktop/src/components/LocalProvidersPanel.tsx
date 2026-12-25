@@ -550,7 +550,11 @@ export function LocalProvidersPanel(props: Props) {
             <div class="sv-list-row sv-list-row--warn">
               <div class="sv-list-row__main">
                 <span class="sv-diag-warn-text">
-                  ⚠ {incompleteModels().length} {props.t("loc_incomplete_detected")} (
+                  ⚠ {incompleteModels().length}{" "}
+                  {props.t("loc_incomplete_detected") === "incomplete model download detected" && incompleteModels().length !== 1
+                    ? "incomplete model downloads detected"
+                    : props.t("loc_incomplete_detected")}{" "}
+                  (
                   {incompleteModels()
                     .map((m) => `${m.name} · ${formatBytes(m.size_bytes_on_disk)}`)
                     .join(", ")}

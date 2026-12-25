@@ -245,8 +245,7 @@ export function FirstRunWizard(props: Props) {
             <div class="sv-group-card">
               <button
                 type="button"
-                class="sv-list-row sv-list-row--interactive"
-                style={{ width: "100%", "text-align": "start" }}
+                class="sv-list-row sv-list-row--interactive sv-row-btn"
                 onClick={() => setPath("local")}
               >
                 <div class="sv-list-row__main">
@@ -258,8 +257,7 @@ export function FirstRunWizard(props: Props) {
               </button>
               <button
                 type="button"
-                class="sv-list-row sv-list-row--interactive"
-                style={{ width: "100%", "text-align": "start" }}
+                class="sv-list-row sv-list-row--interactive sv-row-btn"
                 onClick={() => setPath("cloud")}
               >
                 <div class="sv-list-row__main">
@@ -310,7 +308,7 @@ export function FirstRunWizard(props: Props) {
               <label for="wizard-provider">{props.t("wizard_provider")}</label>
               <div class="sv-row" style={{ gap: "8px" }}>
                 <ProviderLogo id={providerId()} size={20} />
-                <div style={{ flex: "1" }}>
+                <div style={{ flex: "1", "min-width": "0" }}>
                   <GlassSelect
                     id="wizard-provider"
                     ariaLabel={props.t("wizard_provider")}
@@ -421,7 +419,7 @@ export function FirstRunWizard(props: Props) {
                   disabled={busy()}
                   onClick={() => void connectCloud()}
                 >
-                  {busy() ? props.t("wizard_checking") : props.t("wizard_connect")}
+                  {busy() ? props.t("pc_saving") : props.t("wizard_connect")}
                 </button>
               </Show>
             </div>

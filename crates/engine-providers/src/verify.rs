@@ -171,11 +171,25 @@ pub async fn discover_remote_models(
             out.push(enriched);
             continue;
         }
+        let id_low = id.to_ascii_lowercase();
+        let inferred_type = if id_low.contains("whisper")
+            || id_low.contains("transcribe")
+            || id_low.contains("-asr")
+            || id_low.contains("/asr")
+        {
+            ModelType::Transcription
+        } else if id_low.contains("tts") || id_low.contains("speech") {
+            ModelType::Speech
+        } else if id_low.contains("embed") {
+            ModelType::Embedding
+        } else {
+            ModelType::Chat
+        };
         out.push(CatalogModel {
             id: id.to_string(),
             provider_id: provider_id.to_string(),
             canonical_id: None,
-            model_type: ModelType::Chat,
+            model_type: inferred_type,
             name: item["name"].as_str().unwrap_or(id).to_string(),
             description: None,
             family: None,
@@ -192,7 +206,10 @@ pub async fn discover_remote_models(
                 input: None,
                 output: item["max_output_tokens"].as_u64().unwrap_or(0),
             },
-            cost: Default::default(),
+            cost: crate::ModelCost {
+                has_explicit_cost: false,
+                ..Default::default()
+            },
             apis: vec![],
             recommended_api: Some("chat-completions".into()),
             variants: vec![],

@@ -15,8 +15,9 @@ import { modalityLabel } from "./format.js"
 interface Props {
   open: boolean
   providers: CatalogProviderItem[]
+  embedded?: boolean
   t: (k: string) => string
-  onClose: () => void
+  onClose?: () => void
   onToast: (msg: string) => void
 }
 
@@ -151,7 +152,7 @@ export function ManageModelsModal(props: Props) {
   const closeModal = () => {
     setPaintState(null)
     void flushPendingBatch()
-    props.onClose()
+    props.onClose?.()
   }
 
   const setRowHidden = (pid: string, mid: string, hidden: boolean, immediate = false) => {
@@ -233,8 +234,10 @@ export function ManageModelsModal(props: Props) {
 
   createEffect(() => {
     if (!props.open) return
-    onCleanup(lockBodyScroll())
-    onCleanup(registerModalLayer(() => cardRef, () => closeModal()))
+    if (!props.embedded) {
+      onCleanup(lockBodyScroll())
+      onCleanup(registerModalLayer(() => cardRef, () => closeModal()))
+    }
     const onWinPointerUp = () => {
       void flushPaint()
     }
@@ -253,43 +256,39 @@ export function ManageModelsModal(props: Props) {
     })
   })
 
-  return (
-    <Show when={props.open}>
-      <Portal>
-        <div
-          class="sv-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={props.t("manage_title")}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) closeModal()
-          }}
-        >
-          <div ref={cardRef} class={`${glassClass("white", { still: true })} sv-manage-modal`}>
-            <header class="sv-pmodal__head">
-              <div>
-                <h2 class="sv-pmodal__title">{props.t("manage_title")}</h2>
-                <p class="sv-muted" style={{ "font-size": "12px", margin: "2px 0 0" }}>
-                  {props.t("manage_desc")}
-                </p>
-              </div>
-              <button type="button" class="g-dialog__close" aria-label={props.t("set_close")} onClick={closeModal}>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-                  <path d="M18 6 6 18M6 6l12 12" />
-                </svg>
-              </button>
-            </header>
+  const renderInner = () => (
+    <>
+      <Show when={!props.embedded}>
+        <header class="sv-pmodal__head">
+          <div>
+            <h2 class="sv-pmodal__title">{props.t("manage_title")}</h2>
+            <p class="sv-muted" style={{ "font-size": "12px", margin: "2px 0 0" }}>
+              {props.t("manage_desc")}
+            </p>
+          </div>
+          <button type="button" class="g-dialog__close" aria-label={props.t("set_close")} onClick={closeModal}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+              <path d="M18 6 6 18M6 6l12 12" />
+            </svg>
+          </button>
+        </header>
+      </Show>
+      <Show when={props.embedded}>
+        <p class="sv-muted" style={{ "font-size": "12px", margin: "0" }}>
+          {props.t("manage_desc")}
+        </p>
+      </Show>
 
-            <input
-              type="search"
-              class="sv-input"
-              aria-label={props.t("manage_search_ph")}
-              placeholder={props.t("manage_search_ph")}
-              value={query()}
-              onInput={(e) => setQuery(e.currentTarget.value)}
-            />
+      <input
+        type="search"
+        class="sv-input"
+        aria-label={props.t("manage_search_ph")}
+        placeholder={props.t("manage_search_ph")}
+        value={query()}
+        onInput={(e) => setQuery(e.currentTarget.value)}
+      />
 
-            <div class="sv-manage__list">
+      <div class="sv-manage__list">
               <For each={filteredProviders().slice(0, visibleProviderLimit())}>
                 {(p) => {
                   const isExp = () => Boolean(expanded()[p.id])
@@ -310,7 +309,7 @@ export function ManageModelsModal(props: Props) {
                         >
                           <span class={`sv-manage__caret ${isExp() ? "is-open" : ""}`}>▸</span>
                           <ProviderLogo id={p.id} name={p.name} size={18} />
-                          <strong>{p.name}</strong>
+                          <strong class="sv-manage__prov-name">{p.name}</strong>
                           <Show when={p.connected}>
                             <span class="sv-mini-tag is-green" aria-label={props.t("local_connected")}>●</span>
                           </Show>
@@ -318,7 +317,7 @@ export function ManageModelsModal(props: Props) {
                             {p.model_count}
                           </span>
                         </button>
-                        <div class="sv-row" style={{ gap: "6px" }}>
+                        <div class="sv-row" style={{ gap: "6px", flex: "none" }}>
                           <button
                             type="button"
                             class="sv-link-btn"
@@ -380,15 +379,6 @@ export function ManageModelsModal(props: Props) {
                                     aria-checked={!hidden()}
                                     aria-label={`${m.id} ${hidden() ? "hidden" : "visible"}`}
                                     class={`sv-mini-switch ${hidden() ? "" : "is-on"}`}
-                                    style={{
-                                      border: "0",
-                                      padding: "0",
-                                      margin: "0",
-                                      "appearance": "none",
-                                      "box-sizing": "border-box",
-                                      cursor: "pointer",
-                                      "font": "inherit",
-                                    }}
                                     onPointerDown={(e) => e.stopPropagation()}
                                     onClick={(e) => {
                                       e.stopPropagation()
@@ -422,10 +412,32 @@ export function ManageModelsModal(props: Props) {
                   </button>
                 </div>
               </Show>
+      </div>
+    </>
+  )
+
+  return (
+    <Show when={props.open}>
+      <Show
+        when={!props.embedded}
+        fallback={<div class="sv-manage-embedded">{renderInner()}</div>}
+      >
+        <Portal>
+          <div
+            class="sv-modal-backdrop"
+            role="dialog"
+            aria-modal="true"
+            aria-label={props.t("manage_title")}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) closeModal()
+            }}
+          >
+            <div ref={cardRef} class={`${glassClass("white", { still: true })} sv-manage-modal`}>
+              {renderInner()}
             </div>
           </div>
-        </div>
-      </Portal>
+        </Portal>
+      </Show>
     </Show>
   )
 }

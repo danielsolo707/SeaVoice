@@ -1,6 +1,6 @@
 {
   "name": "seavoice",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Real-Time Live Subtitle Translation with native Rust transcribe.cpp, Silero VAD, local/cloud LLM translation, and authentic Sea Glass UI",
   "private": true,
   "type": "module",

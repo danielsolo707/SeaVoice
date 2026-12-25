@@ -273,7 +273,7 @@ export function SessionHistorySection(props: Props) {
         <div class="sv-hex-section__head">
           <span class="sv-hex-label">{props.t("sess_sec_title")}</span>
           <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
-            {sessions().length} {props.t("sess_count")} · {props.t("sess_voice_mem")}: {formatBytesShort(totalVoiceBytes())}
+            {sessions().length} {sessions().length === 1 && props.t("sess_count") === "sessions" ? "session" : props.t("sess_count")} · {props.t("sess_voice_mem")}: {formatBytesShort(totalVoiceBytes())}
           </span>
         </div>
 
@@ -455,7 +455,7 @@ export function SessionHistorySection(props: Props) {
                       </Show>
                     </div>
                     <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
-                      {s.entry_count} {props.t("live_history_lines")} · {formatDuration(s.duration_sec)} ·{" "}
+                      {s.entry_count} {s.entry_count === 1 && props.t("live_history_lines") === "lines" ? "line" : props.t("live_history_lines")} · {formatDuration(s.duration_sec)} ·{" "}
                       {new Date(s.started * 1000).toLocaleString(uiLocale())}
                     </span>
                   </div>
@@ -485,7 +485,7 @@ export function SessionHistorySection(props: Props) {
                             #{sess().id} · {sess().title}
                           </strong>
                           <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
-                            {entries().length} {props.t("live_history_lines")} · {props.t("sess_voice_mem")}:{" "}
+                            {entries().length} {entries().length === 1 && props.t("live_history_lines") === "lines" ? "line" : props.t("live_history_lines")} · {props.t("sess_voice_mem")}:{" "}
                             {formatBytesShort(sess().voice_data_bytes)}
                           </span>
                         </div>

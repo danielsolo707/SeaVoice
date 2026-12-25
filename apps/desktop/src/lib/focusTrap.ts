@@ -31,6 +31,8 @@ function handleGlobalKeyDown(e: KeyboardEvent) {
   if (modalStack.length === 0) return
   const top = modalStack[modalStack.length - 1]
   if (e.key === "Escape") {
+    // Let an open GlassSelect dropdown consume Escape before closing the modal.
+    if (document.querySelector(".sv-gselect-menu")) return
     e.preventDefault()
     e.stopImmediatePropagation()
     top.onEscape()

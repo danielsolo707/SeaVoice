@@ -155,6 +155,7 @@ pub(crate) async fn api_live_retranslate(
         target_lang: target_lang.clone(),
         glossary: Some(cfg.vocabulary.clone()),
         publish: Some(false),
+        skip_cache: Some(true),
     };
 
     let t0 = Instant::now();
@@ -344,6 +345,7 @@ pub(crate) async fn api_lookup(
         target_lang: tgt,
         glossary: None,
         publish: Some(false),
+        skip_cache: Some(true),
     };
     match execute_translation(&st, &tr_req).await {
         Ok(raw) if !raw.trim().is_empty() => {

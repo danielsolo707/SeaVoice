@@ -706,9 +706,22 @@ async function requestJson<T>(
 
 export const daemon = {
   // ── Complete models.dev v2 Catalog, Vault v2, Custom Providers, Prefs & Cost ──
-  catalogStatus: () => getJson<{ ok: boolean; meta: CatalogMeta; custom_provider_count: number }>("/api/catalog/status"),
+  catalogStatus: () =>
+    getJson<{
+      ok: boolean
+      meta: CatalogMeta
+      custom_provider_count: number
+      unavailable_routes?: Array<{ provider_id: string; model: string; reason: string }>
+    }>("/api/catalog/status"),
   catalogRefresh: (force = true) =>
-    postJson<{ ok: boolean; changed?: boolean; meta: CatalogMeta; error?: string }>("/api/catalog/refresh", { force }),
+    postJson<{
+      ok: boolean
+      changed?: boolean
+      meta: CatalogMeta
+      live_synced?: Array<{ provider_id: string; ok?: boolean; count?: number; added?: number; deprecated?: number; error?: string }>
+      unavailable_routes?: Array<{ provider_id: string; model: string; reason: string }>
+      error?: string
+    }>("/api/catalog/refresh", { force }),
   catalogProviders: (opts?: { q?: string; modality?: string; connected?: boolean; include_subscriptions?: boolean; limit?: number; offset?: number }) => {
     const qs = new URLSearchParams()
     if (opts?.q) qs.set("q", opts.q)

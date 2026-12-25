@@ -412,6 +412,9 @@ pub struct DaemonState {
     pub config_gen_watch: tokio::sync::watch::Sender<u64>,
     /// Per-route fail streaks / cooldowns, keyed by `route_health_key`.
     pub route_health: Mutex<HashMap<String, RouteHealth>>,
+    /// Routes detected as unavailable / removed / deprecated via catalog sync or HTTP 404.
+    /// Keyed by `"provider_id|model"`.
+    pub unavailable_routes: Mutex<HashMap<String, String>>,
     pub promotions_count: AtomicU64,
     pub last_promotion: Mutex<Option<PromotionRecord>>,
     pub promotion_history: Mutex<VecDeque<PromotionRecord>>,
@@ -568,6 +571,7 @@ impl DaemonState {
             config_gen: AtomicU64::new(0),
             config_gen_watch: tokio::sync::watch::channel(0).0,
             route_health: Mutex::new(HashMap::new()),
+            unavailable_routes: Mutex::new(HashMap::new()),
             promotions_count: AtomicU64::new(0),
             last_promotion: Mutex::new(None),
             promotion_history: Mutex::new(VecDeque::new()),
@@ -1290,6 +1294,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/usage/summary", get(api_usage_summary))
         .route("/api/usage/events", get(api_usage_events))
         .route("/api/translate", post(api_translate))
+        .route("/api/translate/batch", post(api_translate_batch))
         .route("/api/lookup", post(api_lookup))
         .route("/api/anki/test", post(api_anki_test))
         .route("/api/anki/add", post(api_anki_add))
@@ -1498,11 +1503,161 @@ async fn api_live_export(
     .into_response()
 }
 
+pub fn unavailable_route_key(provider_id: &str, model: &str) -> String {
+    format!(
+        "{}|{}",
+        engine_providers::canonical_provider_alias(provider_id),
+        model.trim()
+    )
+}
+
+impl DaemonState {
+    pub fn mark_route_unavailable(&self, provider_id: &str, model: &str, reason: String) {
+        if model.trim().is_empty() {
+            return;
+        }
+        let key = unavailable_route_key(provider_id, model);
+        self.unavailable_routes.lock().insert(key, reason);
+    }
+
+    pub fn clear_route_unavailable(&self, provider_id: &str, model: &str) {
+        let key = unavailable_route_key(provider_id, model);
+        self.unavailable_routes.lock().remove(&key);
+    }
+
+    pub fn unavailable_routes_list(&self) -> Vec<Value> {
+        let mut out: Vec<Value> = self
+            .unavailable_routes
+            .lock()
+            .iter()
+            .filter_map(|(k, reason)| {
+                let (pid, mid) = k.split_once('|')?;
+                Some(json!({
+                    "provider_id": pid,
+                    "model": mid,
+                    "reason": reason,
+                }))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a["provider_id"]
+                .as_str()
+                .cmp(&b["provider_id"].as_str())
+                .then_with(|| a["model"].as_str().cmp(&b["model"].as_str()))
+        });
+        out
+    }
+
+    /// Re-check saved primary & fallback routes against the current catalog snapshot.
+    /// Flags non-local, non-custom models that are missing or marked `Deprecated`.
+    pub fn validate_saved_routes_against_catalog(&self) {
+        let routes: Vec<(String, String)> = {
+            let cfg = self.pipeline_cfg.lock();
+            let mut list = vec![(cfg.translation_provider_id.clone(), cfg.translation_model.clone())];
+            for hop in &cfg.fallback_chain {
+                list.push((hop.provider_id.clone(), hop.model.clone()));
+            }
+            list
+        };
+        for (pid, mid) in routes {
+            let canon = engine_providers::canonical_provider_alias(&pid);
+            if mid.trim().is_empty()
+                || engine_providers::is_local_provider_id(&canon)
+                || canon == "local-gguf"
+                || self.vault_v2.get_custom_provider(&canon).is_some()
+            {
+                continue;
+            }
+            let Some(_prov) = self.catalog.get_provider(&canon) else {
+                continue;
+            };
+            match self.catalog.get_model(&canon, &mid) {
+                None => {
+                    self.mark_route_unavailable(
+                        &canon,
+                        &mid,
+                        "Model not found in current catalog (may have been removed)".into(),
+                    );
+                }
+                Some(m) if m.status == engine_providers::ModelStatus::Deprecated => {
+                    self.mark_route_unavailable(
+                        &canon,
+                        &mid,
+                        "Model marked deprecated in catalog".into(),
+                    );
+                }
+                Some(_) => {
+                    // Preserve explicit runtime HTTP 404 reasons; only clear stale catalog flags.
+                    let key = unavailable_route_key(&canon, &mid);
+                    let mut map = self.unavailable_routes.lock();
+                    if let Some(r) = map.get(&key) {
+                        if r.contains("catalog") {
+                            map.remove(&key);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn spawn_catalog_auto_sync(state: Arc<DaemonState>) {
+    tokio::spawn(async move {
+        // Let startup UI settle first.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let mut interval = tokio::time::interval(Duration::from_secs(6 * 3600));
+        loop {
+            interval.tick().await;
+            if state.shutting_down.load(Ordering::Relaxed) {
+                break;
+            }
+            if state.pipeline_cfg.lock().privacy_mode {
+                continue;
+            }
+            let mut changed_any = false;
+            if let Ok((changed, meta)) = state.catalog.refresh(&state.http, false).await {
+                if changed {
+                    changed_any = true;
+                    state.log_event(
+                        "info",
+                        "catalog",
+                        format!(
+                            "Auto-synced models.dev catalog ({} providers, {} models)",
+                            meta.provider_count, meta.model_count
+                        ),
+                        None,
+                        None,
+                    );
+                }
+            }
+            let live = providers_api::sync_connected_providers_live(&state).await;
+            if live.iter().any(|v| {
+                v["added"].as_u64().unwrap_or(0) > 0 || v["deprecated"].as_u64().unwrap_or(0) > 0
+            }) {
+                changed_any = true;
+            }
+            state.validate_saved_routes_against_catalog();
+            if changed_any {
+                let meta = state.catalog.meta();
+                state.emit_provider_event(
+                    "catalog.refreshed",
+                    json!({
+                        "provider_count": meta.provider_count,
+                        "model_count": meta.model_count,
+                        "auto": true,
+                    }),
+                );
+            }
+        }
+    });
+}
+
 pub async fn serve(addr: SocketAddr, state: Arc<DaemonState>) -> std::io::Result<()> {
     *state.port.lock() = addr.port();
     watchdog::install_panic_hook(&state);
     spawn_live_pipeline(state.clone());
     spawn_worker_watchdog(state.clone());
+    spawn_catalog_auto_sync(state.clone());
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, build_router(state)).await
 }
@@ -1970,6 +2125,7 @@ mod tests {
             target_lang: "fa".into(),
             glossary: None,
             publish: Some(false),
+            skip_cache: None,
         };
         let err = execute_translation(&st, &req).await.unwrap_err();
         assert!(
@@ -2423,6 +2579,7 @@ mod tests {
             target_lang: "fa".into(),
             glossary: Some("SeaVoice".into()),
             publish: Some(false),
+            skip_cache: None,
         };
         let _ = execute_translation_with_context(&st, &tech_req, None, Some("technical"))
             .await

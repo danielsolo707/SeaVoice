@@ -6,7 +6,7 @@
 //! - Pure-Rust single-process RSS & GPU VRAM memory monitor
 
 use crate::{DaemonState, LiveSubtitleLine};
-use engine_core::{detect_repetition_loop, redact_secrets, translation_leaks_cjk};
+use engine_core::{detect_repetition_loop, redact_secrets, translation_looks_untranslated};
 use engine_transcribe::catalog::{build_catalog_status_reports, models_root};
 use engine_transcribe::{
     delete_custom_model, download_catalog_model, find_catalog_model, list_custom_models,
@@ -305,7 +305,11 @@ pub fn build_translation_system_prompt_with_speakers(
     if tgt_low.contains("persian") || tgt_low.contains("farsi") {
         out.push_str("\nPersian orthography: use standard Persian letters (ی, ک instead of Arabic ي, ك), proper half-space (ZWNJ, e.g. نمی‌خواهم، می‌رود), and natural spoken Persian subtitle phrasing.");
     } else if tgt_low.contains("chinese") || tgt_low.contains("japanese") {
-        out.push_str("\nCJK formatting: use natural CJK punctuation with no unnecessary Latin spaces between CJK characters.");
+        if tgt_low.contains("japanese") {
+            out.push_str("\nJapanese formatting: write natural Japanese using Hiragana/Katakana and Kanji (never return untranslated Chinese), with natural CJK punctuation.");
+        } else {
+            out.push_str("\nCJK formatting: use natural CJK punctuation with no unnecessary Latin spaces between CJK characters.");
+        }
     }
     if !preset.eq_ignore_ascii_case("custom") {
         if let Some(cp) = custom_clean {
@@ -752,8 +756,14 @@ pub async fn translate_route_with_streaming_and_context(
         .flatten()
         .and_then(|c| c.base_url);
     let messages_retry = messages.clone();
+    let tgt_low_retry = tgt_name.to_ascii_lowercase();
+    let extra_ja = if tgt_low_retry.contains("japanese") {
+        " Use natural Japanese with Hiragana/Katakana + Kanji, NOT Chinese."
+    } else {
+        ""
+    };
     let sys_retry = format!(
-        "{sys}\n\nIMPORTANT: your previous answer contained {src_name} characters. Answer again with the translation written ONLY in {tgt_name}, using no {src_name} characters at all."
+        "{sys}\n\nIMPORTANT: your previous answer leaked or echoed {src_name} text. Answer again with the translation written ONLY in {tgt_name}, using no {src_name} text at all.{extra_ja}"
     );
     let outcome = crate::providers_api::execute_routed_text(
         st,
@@ -776,10 +786,11 @@ pub async fn translate_route_with_streaming_and_context(
         return Err("Model entered a repetition loop (RepetitionError)".into());
     }
     let mut outcome = outcome;
-    if translation_leaks_cjk(target_lang, &final_clean) {
-        // Small local models (e.g. 7B) sometimes paraphrase in the source
-        // language or leave a source word inside the line. Retry once with a
-        // stricter instruction before handing over to the fallback chain.
+    if translation_looks_untranslated(source_lang, target_lang, original, &final_clean) {
+        // Small local models (e.g. 7B) or fast MoE APIs sometimes paraphrase/echo
+        // the source language (including pure Chinese for Japanese!) or leak source
+        // characters. Retry once with a stricter instruction before handing over to
+        // the fallback chain.
         let first_try = final_clean.clone();
         let retry = crate::providers_api::execute_routed_text(
             st,
@@ -800,7 +811,7 @@ pub async fn translate_route_with_streaming_and_context(
             .unwrap_or_default();
         if !retry_clean.is_empty()
             && !detect_repetition_loop(&retry_clean)
-            && !translation_leaks_cjk(target_lang, &retry_clean)
+            && !translation_looks_untranslated(source_lang, target_lang, original, &retry_clean)
         {
             final_clean = retry_clean;
             if let Ok(o) = retry {
@@ -900,6 +911,7 @@ pub async fn run_translation_benchmark(st: &DaemonState, target_lang: &str) -> V
             target_lang: target_lang.into(),
             glossary: None,
             publish: Some(false),
+            skip_cache: Some(true),
         };
         match crate::execute_translation(st, &req).await {
             Ok(tr) => {
@@ -1231,6 +1243,7 @@ pub async fn summarize_live_lines(
         target_lang: target_lang.into(),
         glossary: None,
         publish: Some(false),
+        skip_cache: Some(true),
     };
     match crate::execute_translation(st, &req).await {
         Ok(summary) if !summary.trim().is_empty() => json!({
@@ -1282,7 +1295,7 @@ pub fn detect_system_prereqs(data_dir: &Path) -> Value {
             hw.gpu_name
         ))
     } else if !vad_installed || !llama_server_installed || !diarize_installed {
-        Some("Bundled runtime files are missing (run scripts/fetch-bundled-runtimes.ps1 in dev builds).".into())
+        Some("Bundled runtime files are missing next to SeaVoice.exe. Run the packaged build from dist-release/ (or run scripts/fetch-bundled-runtimes.ps1 in dev builds).".into())
     } else {
         None
     };

@@ -19,8 +19,7 @@ import { ProviderLogo } from "../components/providers/ProviderLogo.js"
 import { ProviderConnectDialog } from "../components/providers/ProviderConnectDialog.js"
 import { CustomProviderModal } from "../components/providers/CustomProviderModal.js"
 import { CloudModelPickerModal } from "../components/providers/CloudModelPickerModal.js"
-import { ManageModelsModal } from "../components/providers/ManageModelsModal.js"
-import { formatRelativeAge, formatUsd, modalityLabel } from "../components/providers/format.js"
+import { formatRelativeAge, formatRouteLabel, formatUsd, modalityLabel } from "../components/providers/format.js"
 
 interface Props {
   t: (k: string) => string
@@ -30,6 +29,7 @@ interface Props {
   onPipelineChanged?: (cfg: PipelineConfig) => void
   onLocalStatusChanged?: (info: { online: boolean; starting: boolean }) => void
   onOpenRuntimeSettings?: () => void
+  onOpenFallbackSettings?: () => void
   onToast: (msg: string) => void
 }
 
@@ -67,14 +67,17 @@ export function ComputeHubWorkspace(props: Props) {
   const [pipeCfg, setPipeCfg] = createSignal<PipelineConfig | null>(null)
   const [usage, setUsage] = createSignal<UsageSummary | null>(null)
   const [budget, setBudget] = createSignal<BudgetStatus | null>(null)
+  const [unavailableMap, setUnavailableMap] = createSignal<Record<string, string>>({})
   const [testingStrip, setTestingStrip] = createSignal(false)
+  const routeUnavail = (pid: string, mid: string) =>
+    unavailableMap()[`${pid.trim().toLowerCase()}|${mid.trim()}`] ?? null
 
   // Modals
   const [connectProvider, setConnectProvider] = createSignal<CatalogProviderItem | null>(null)
   const [customOpen, setCustomOpen] = createSignal(false)
   const [editingCustom, setEditingCustom] = createSignal<CustomProviderDef | null>(null)
   const [pickerRole, setPickerRole] = createSignal<"translation" | "asr" | "fallback" | null>(null)
-  const [manageOpen, setManageOpen] = createSignal(false)
+  const [pickerInitialTab, setPickerInitialTab] = createSignal<"browse" | "manage">("browse")
 
   // Local offline GGUF state
   const [installedMap, setInstalledMap] = createSignal<Record<string, boolean>>({})
@@ -82,8 +85,6 @@ export function ComputeHubWorkspace(props: Props) {
   const [llmRunning, setLlmRunning] = createSignal(false)
   const [llmActiveModelId, setLlmActiveModelId] = createSignal<string | null>(null)
   const [showOfflineGguf, setShowOfflineGguf] = createSignal(false)
-
-  let importFileRef: HTMLInputElement | undefined
 
   const refreshCloudState = async () => {
     setCloudLoading(true)
@@ -96,7 +97,14 @@ export function ComputeHubWorkspace(props: Props) {
         daemon.pipelineGet(),
         daemon.usageSummary({ range: "today" }),
       ])
-      if (statusRes?.ok) setCatalogMeta(statusRes.meta)
+      if (statusRes?.ok) {
+        setCatalogMeta(statusRes.meta)
+        const next: Record<string, string> = {}
+        for (const u of statusRes.unavailable_routes ?? []) {
+          next[`${u.provider_id.trim().toLowerCase()}|${u.model.trim()}`] = u.reason
+        }
+        setUnavailableMap(next)
+      }
       // Defense in depth: local providers belong in the two Local sections only.
       if (provRes?.ok) {
         setAllProviders((provRes.providers ?? []).filter((p) => !p.is_local))
@@ -237,9 +245,14 @@ export function ComputeHubWorkspace(props: Props) {
       if (res.ok && res.data?.meta) {
         setCatalogMeta(res.data.meta)
         await refreshCloudState()
+        const live = res.data.live_synced ?? []
+        const added = live.reduce((acc, x) => acc + (x.added ?? 0), 0)
+        const deprecated = live.reduce((acc, x) => acc + (x.deprecated ?? 0), 0)
+        const liveNote =
+          added > 0 || deprecated > 0 ? ` · live +${added}/-${deprecated}` : ""
         props.onToast(
           res.data.changed
-            ? `Synced ${res.data.meta.provider_count} providers · ${res.data.meta.model_count.toLocaleString()} models`
+            ? `Synced ${res.data.meta.provider_count} providers · ${res.data.meta.model_count.toLocaleString()} models${liveNote}`
             : `Catalog already up to date (${res.data.meta.model_count.toLocaleString()} models)`,
         )
       } else {
@@ -295,7 +308,7 @@ export function ComputeHubWorkspace(props: Props) {
       const applied = r.data?.config ?? next
       setPipeCfg(applied)
       props.onPipelineChanged?.(applied)
-      props.onToast(`${role.toUpperCase()} → ${model.provider_id}/${model.id}${variant ? `#${variant}` : ""}`)
+      props.onToast(`${role.toUpperCase()} → ${formatRouteLabel(model.provider_id, model.id, variant)}`)
     } else {
       props.onToast(`Failed to save ${role} model: ${r.data?.error ?? "daemon error"}`)
     }
@@ -323,37 +336,6 @@ export function ComputeHubWorkspace(props: Props) {
       }
     } finally {
       setTestingStrip(false)
-    }
-  }
-
-  const exportSanitized = async () => {
-    const cfg = await daemon.providersExport()
-    if (!cfg) {
-      props.onToast("Daemon offline")
-      return
-    }
-    const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" })
-    const u = URL.createObjectURL(blob)
-    const a = document.createElement("a")
-    a.href = u
-    a.download = `seavoice-providers-${new Date().toISOString().slice(0, 10)}.json`
-    a.click()
-    URL.revokeObjectURL(u)
-    props.onToast("Exported sanitized provider config (zero secrets)")
-  }
-
-  const importSanitized = async (file: File) => {
-    try {
-      const parsed = JSON.parse(await file.text()) as Record<string, unknown>
-      const r = await daemon.providersImport(parsed)
-      if (r.ok && r.data?.ok) {
-        await refreshCloudState()
-        props.onToast(`Imported ${r.data.imported_custom_providers ?? 0} custom providers`)
-      } else {
-        props.onToast(`Import failed: ${r.data?.error ?? "invalid JSON"}`)
-      }
-    } catch (e) {
-      props.onToast(`Import failed: ${e instanceof Error ? e.message : String(e)}`)
     }
   }
 
@@ -385,7 +367,7 @@ export function ComputeHubWorkspace(props: Props) {
               </For>
             </div>
             <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11px" }}>
-              {p.id} · {p.model_count} models
+              {p.id} · {p.model_count} {p.model_count === 1 ? "model" : "models"}
               {p.active_account?.key_hint ? ` · ${p.active_account.key_hint}` : p.env[0] ? ` · ${p.env[0]}` : ""}
               {p.active_account?.last_latency_ms ? ` · ${p.active_account.last_latency_ms}ms` : ""}
             </span>
@@ -632,15 +614,18 @@ export function ComputeHubWorkspace(props: Props) {
               <div class="sv-active-strip__grid">
                 <div class="sv-active-strip__item">
                   <span class="sv-hex-label">ASR</span>
-                  <div class="sv-row" style={{ gap: "6px" }}>
+                  <div class="sv-row sv-active-strip__row" style={{ gap: "6px" }}>
                     <ProviderLogo id={cfg().asr_provider_id} size={16} />
-                    <strong class="sv-mono" dir="ltr" style={{ "font-size": "12.5px" }}>
-                      {cfg().asr_provider_id}/{cfg().asr_model}
+                    <strong class="sv-mono sv-ellipsis" dir="ltr" style={{ "font-size": "12.5px" }} title={formatRouteLabel(cfg().asr_provider_id, cfg().asr_model)}>
+                      {formatRouteLabel(cfg().asr_provider_id, cfg().asr_model)}
                     </strong>
                     <button
                       type="button"
                       class="sv-link-btn"
-                      onClick={() => setPickerRole("asr")}
+                      onClick={() => {
+                        setPickerInitialTab("browse")
+                        setPickerRole("asr")
+                      }}
                     >
                       {props.t("hub_change")}
                     </button>
@@ -649,15 +634,25 @@ export function ComputeHubWorkspace(props: Props) {
 
                 <div class="sv-active-strip__item">
                   <span class="sv-hex-label">{props.t("live_translator")}</span>
-                  <div class="sv-row" style={{ gap: "6px" }}>
+                  <div class="sv-row sv-active-strip__row" style={{ gap: "6px" }}>
                     <ProviderLogo id={cfg().translation_provider_id} size={16} />
-                    <strong class="sv-mono" dir="ltr" style={{ "font-size": "12.5px" }}>
-                      {cfg().translation_provider_id}/{cfg().translation_model}
+                    <strong class="sv-mono sv-ellipsis" dir="ltr" style={{ "font-size": "12.5px" }} title={formatRouteLabel(cfg().translation_provider_id, cfg().translation_model)}>
+                      {formatRouteLabel(cfg().translation_provider_id, cfg().translation_model)}
                     </strong>
+                    <Show when={routeUnavail(cfg().translation_provider_id, cfg().translation_model)}>
+                      {(reason) => (
+                        <span class="sv-mini-tag is-coral" title={reason()}>
+                          Unavailable
+                        </span>
+                      )}
+                    </Show>
                     <button
                       type="button"
                       class="sv-link-btn"
-                      onClick={() => setPickerRole("translation")}
+                      onClick={() => {
+                        setPickerInitialTab("browse")
+                        setPickerRole("translation")
+                      }}
                     >
                       {props.t("hub_change")}
                     </button>
@@ -674,20 +669,28 @@ export function ComputeHubWorkspace(props: Props) {
 
                 <div class="sv-active-strip__item">
                   <span class="sv-hex-label">{props.t("hub_fallback_label")}</span>
-                  <div class="sv-row" style={{ gap: "6px" }}>
-                    <span class="sv-mono" dir="ltr" style={{ "font-size": "12px" }}>
-                      {(cfg().fallback_chain?.length ?? 0) > 0
-                        ? `${cfg().fallback_chain!.length} hops`
-                        : cfg().fallback_provider_id
-                          ? `${cfg().fallback_provider_id}/${cfg().fallback_model || ""}`
-                          : "none"}
-                    </span>
+                  <div class="sv-row sv-active-strip__row" style={{ gap: "6px" }}>
                     <button
                       type="button"
-                      class="sv-link-btn"
-                      onClick={() => setPickerRole("fallback")}
+                      class="sv-link-btn sv-ellipsis"
+                      onClick={() => {
+                        if (props.onOpenFallbackSettings) {
+                          props.onOpenFallbackSettings()
+                        } else {
+                          setPickerInitialTab("browse")
+                          setPickerRole("fallback")
+                        }
+                      }}
                     >
-                      + {props.t("hub_add")}
+                      <span class="sv-mono" dir="ltr" style={{ "font-size": "12px" }}>
+                        {(cfg().fallback_chain?.length ?? 0) > 0
+                          ? `${cfg().fallback_chain!.length} ${cfg().fallback_chain!.length === 1 ? "hop" : "hops"}`
+                          : cfg().fallback_provider_id
+                            ? formatRouteLabel(cfg().fallback_provider_id, cfg().fallback_model || "")
+                            : "none"}
+                      </span>
+                      {" · "}
+                      {props.t("settings")}
                     </button>
                   </div>
                 </div>
@@ -754,42 +757,13 @@ export function ComputeHubWorkspace(props: Props) {
               <button
                 type="button"
                 class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                onClick={() => setPickerRole("translation")}
+                onClick={() => {
+                  setPickerInitialTab("browse")
+                  setPickerRole("translation")
+                }}
               >
                 {props.t("hub_browse_models")}
               </button>
-              <button
-                type="button"
-                class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                onClick={() => setManageOpen(true)}
-              >
-                {props.t("hub_manage_models")}
-              </button>
-              <button
-                type="button"
-                class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                onClick={() => void exportSanitized()}
-              >
-                {props.t("hub_export_cfg")}
-              </button>
-              <button
-                type="button"
-                class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                onClick={() => importFileRef?.click()}
-              >
-                {props.t("hub_import_cfg")}
-              </button>
-              <input
-                ref={importFileRef}
-                type="file"
-                accept="application/json"
-                style={{ display: "none" }}
-                onChange={(e) => {
-                  const f = e.currentTarget.files?.[0]
-                  if (f) void importSanitized(f)
-                  e.currentTarget.value = ""
-                }}
-              />
               <button
                 type="button"
                 class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
@@ -935,6 +909,7 @@ export function ComputeHubWorkspace(props: Props) {
         <CustomProviderModal
           open={customOpen()}
           editing={editingCustom()}
+          t={props.t}
           onClose={() => setCustomOpen(false)}
           onSaved={() => void refreshCloudState()}
           onToast={props.onToast}
@@ -943,6 +918,8 @@ export function ComputeHubWorkspace(props: Props) {
         <CloudModelPickerModal
           open={pickerRole() !== null}
           initialType={pickerRole() === "asr" ? "transcription" : "chat"}
+          initialTab={pickerInitialTab()}
+          manageProviders={pickerRole() === "fallback" ? undefined : allProviders()}
           connectedProviderIds={connectedIdSet()}
           forceConnectedOnly={pickerRole() === "fallback"}
           selectedKey={
@@ -962,14 +939,6 @@ export function ComputeHubWorkspace(props: Props) {
             const p = allProviders().find((x) => x.id === pid)
             if (p) setConnectProvider(p)
           }}
-          onOpenManage={() => setManageOpen(true)}
-        />
-
-        <ManageModelsModal
-          open={manageOpen()}
-          providers={allProviders()}
-          t={props.t}
-          onClose={() => setManageOpen(false)}
           onToast={props.onToast}
         />
       </Show>

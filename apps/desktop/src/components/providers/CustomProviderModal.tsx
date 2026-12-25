@@ -3,11 +3,13 @@ import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import { daemon, type AccountSummary, type CustomModelDef, type CustomProviderDef } from "../../lib/daemon.js"
 import { lockBodyScroll } from "../../lib/scrollLock.js"
+import { registerModalLayer } from "../../lib/focusTrap.js"
 import { GlassSelect } from "../GlassSelect.js"
 
 interface Props {
   open: boolean
   editing: CustomProviderDef | null
+  t: (k: string) => string
   onClose: () => void
   onSaved: (p: CustomProviderDef) => void
   onToast: (msg: string) => void
@@ -56,6 +58,7 @@ export function CustomProviderModal(props: Props) {
   const [error, setError] = createSignal<string | null>(null)
   let accountSeq = 0
   let createdProviderId: string | null = null
+  let cardRef: HTMLDivElement | undefined
 
   createEffect(() => {
     if (!props.open) {
@@ -283,15 +286,7 @@ export function CustomProviderModal(props: Props) {
   createEffect(() => {
     if (!props.open) return
     onCleanup(lockBodyScroll())
-    const onWinKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault()
-        e.stopImmediatePropagation()
-        props.onClose()
-      }
-    }
-    window.addEventListener("keydown", onWinKey, true)
-    onCleanup(() => window.removeEventListener("keydown", onWinKey, true))
+    onCleanup(registerModalLayer(() => cardRef, () => props.onClose()))
   })
 
   return (
@@ -303,12 +298,12 @@ export function CustomProviderModal(props: Props) {
             if (e.target === e.currentTarget) props.onClose()
           }}
         >
-          <div class={`${glassClass("white", { still: true })} sv-modal sv-pmodal`} role="dialog" aria-modal="true" aria-label="Custom Provider">
+          <div ref={cardRef} class={`${glassClass("white", { still: true })} sv-pmodal sv-pmodal--wide`} role="dialog" aria-modal="true" aria-label={props.t("cp_aria")}>
             <div class="sv-pmodal__head">
               <h3 class="sv-panel__title" style={{ margin: 0 }}>
-                {props.editing ? `Edit ${props.editing.name}` : "Add Custom Provider (OpenAI / Anthropic / Relay)"}
+                {props.editing ? `${props.t("cp_edit_prefix")} ${props.editing.name}` : props.t("cp_add_title")}
               </h3>
-              <button type="button" class="sv-banner-close" aria-label="Close" onClick={props.onClose}>
+              <button type="button" class="sv-banner-close" aria-label={props.t("set_close")} onClick={props.onClose}>
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
                   <path d="M18 6 6 18M6 6l12 12" />
                 </svg>
@@ -317,14 +312,14 @@ export function CustomProviderModal(props: Props) {
             <div class="sv-pmodal__body">
               <div class="sv-pmodal__grid">
                 <div class="sv-field">
-                  <label for="cp-name">Display Name *</label>
-                  <input id="cp-name" class="sv-input" placeholder="My vLLM / LiteLLM / Work Relay" value={name()} onInput={(e) => setName(e.currentTarget.value)} />
+                  <label for="cp-name">{props.t("cp_display_name")}</label>
+                  <input id="cp-name" class="sv-input" placeholder={props.t("cp_name_ph")} value={name()} onInput={(e) => setName(e.currentTarget.value)} />
                 </div>
                 <div class="sv-field">
-                  <label for="cp-proto">Protocol</label>
+                  <label for="cp-proto">{props.t("cp_protocol")}</label>
                   <GlassSelect
                     id="cp-proto"
-                    ariaLabel="Protocol"
+                    ariaLabel={props.t("cp_protocol")}
                     size="md"
                     value={protocol()}
                     options={[
@@ -338,14 +333,14 @@ export function CustomProviderModal(props: Props) {
                   />
                 </div>
                 <div class="sv-field">
-                  <label for="cp-url">Base URL *</label>
+                  <label for="cp-url">{props.t("cp_base_url")}</label>
                   <input id="cp-url" dir="ltr" class="sv-input sv-mono" placeholder="http://127.0.0.1:8000/v1" value={baseUrl()} onInput={(e) => setBaseUrl(e.currentTarget.value)} />
                 </div>
                 <div class="sv-field">
-                  <label for="cp-auth">Auth Header Mode</label>
+                  <label for="cp-auth">{props.t("cp_auth_mode")}</label>
                   <GlassSelect
                     id="cp-auth"
-                    ariaLabel="Auth Header Mode"
+                    ariaLabel={props.t("cp_auth_mode")}
                     size="md"
                     value={authMode()}
                     options={[
@@ -360,22 +355,22 @@ export function CustomProviderModal(props: Props) {
                 </div>
               </div>
               <div class="sv-field">
-                <label for="cp-key">API Key (optional for local; encrypted with DPAPI)</label>
-                <input id="cp-key" dir="ltr" type="password" class="sv-input sv-mono" placeholder={props.editing ? "Leave blank to keep existing key" : "sk-..."} value={apiKey()} onInput={(e) => setApiKey(e.currentTarget.value)} />
+                <label for="cp-key">{props.t("cp_api_key")}</label>
+                <input id="cp-key" dir="ltr" type="password" class="sv-input sv-mono" placeholder={props.editing ? props.t("cp_keep_key_ph") : "sk-..."} value={apiKey()} onInput={(e) => setApiKey(e.currentTarget.value)} />
               </div>
               <div class="sv-field">
-                <label for="cp-hdrs">Extra Headers (`Key: Value` per line)</label>
-                <textarea id="cp-hdrs" dir="ltr" rows={2} class="sv-input sv-mono" value={extraHeadersText()} onInput={(e) => setExtraHeadersText(e.currentTarget.value)} />
+                <label for="cp-hdrs">{props.t("cp_extra_headers")}</label>
+                <textarea id="cp-hdrs" dir="ltr" rows={2} class="sv-input sv-mono" placeholder="X-Custom-Header: value" value={extraHeadersText()} onInput={(e) => setExtraHeadersText(e.currentTarget.value)} />
               </div>
 
               <div class="sv-row" style={{ "justify-content": "space-between", gap: "8px", "flex-wrap": "wrap" }}>
-                <strong>Models ({models().length})</strong>
+                <strong>{props.t("cp_models_label")} ({models().length})</strong>
                 <div class="sv-row" style={{ gap: "6px" }}>
                   <input
                     dir="ltr"
                     class="sv-input sv-input--compact sv-mono"
-                    aria-label="Model ID"
-                    placeholder="Add model ID..."
+                    aria-label={props.t("cp_add_model_ph")}
+                    placeholder={props.t("cp_add_model_ph")}
                     value={newModelId()}
                     onInput={(e) => setNewModelId(e.currentTarget.value)}
                     onKeyDown={(e) => {
@@ -383,11 +378,11 @@ export function CustomProviderModal(props: Props) {
                         e.preventDefault()
                         const id = newModelId().trim()
                         if (!id) {
-                          setError("Enter a model ID before clicking Add.")
+                          setError(props.t("cp_err_empty_model"))
                           return
                         }
                         if (models().some((m) => m.id === id)) {
-                          setError(`Model "${id}" is already in the list.`)
+                          setError(props.t("cp_err_dup_model"))
                           return
                         }
                         setError(null)
@@ -402,11 +397,11 @@ export function CustomProviderModal(props: Props) {
                     onClick={() => {
                       const id = newModelId().trim()
                       if (!id) {
-                        setError("Enter a model ID before clicking Add.")
+                        setError(props.t("cp_err_empty_model"))
                         return
                       }
                       if (models().some((m) => m.id === id)) {
-                        setError(`Model "${id}" is already in the list.`)
+                        setError(props.t("cp_err_dup_model"))
                         return
                       }
                       setError(null)
@@ -414,7 +409,7 @@ export function CustomProviderModal(props: Props) {
                       setNewModelId("")
                     }}
                   >
-                    + Add
+                    {props.t("cp_add_btn")}
                   </button>
                   <button
                     type="button"
@@ -422,16 +417,16 @@ export function CustomProviderModal(props: Props) {
                     class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
                     onClick={() => void fetchModels()}
                   >
-                    {fetching() ? "Fetching..." : "Fetch /models"}
+                    {fetching() ? props.t("cp_fetching") : props.t("cp_fetch_models")}
                   </button>
                 </div>
               </div>
               <div class="sv-pmodal__models" style={{ "max-height": "180px" }}>
-                <For each={models()} fallback={<p class="sv-muted">Click Fetch /models or add a model ID above.</p>}>
+                <For each={models()} fallback={<p class="sv-muted" style={{ padding: "12px", margin: "0" }}>{props.t("cp_models_empty")}</p>}>
                   {(m) => (
                     <div class="sv-list-row">
                       <span class="sv-mono" dir="ltr" style={{ "font-size": "12px" }}>{m.id}</span>
-                      <button type="button" class="sv-link-btn" onClick={() => setModels((prev) => prev.filter((x) => x.id !== m.id))}>Remove</button>
+                      <button type="button" class="sv-link-btn" onClick={() => setModels((prev) => prev.filter((x) => x.id !== m.id))}>{props.t("cp_remove")}</button>
                     </div>
                   )}
                 </For>
@@ -440,8 +435,9 @@ export function CustomProviderModal(props: Props) {
               <Show when={error()}>
                 {(err) => <div class="sv-pmodal__note is-error" role="alert">{err()}</div>}
               </Show>
+            </div>
 
-              <div class="sv-row" style={{ "justify-content": "space-between" }}>
+            <div class="sv-pmodal__footer" style={{ "justify-content": "space-between" }}>
                 <Show when={props.editing}>
                   {(ed) => (
                     <Show
@@ -453,28 +449,37 @@ export function CustomProviderModal(props: Props) {
                           disabled={deleting() || busy()}
                           onClick={() => setConfirmDelete(true)}
                         >
-                          {deleting() ? "Deleting..." : "Delete Provider"}
+                          {deleting() ? props.t("cp_deleting") : props.t("cp_delete")}
                         </button>
                       }
                     >
-                      <button
-                        type="button"
-                        class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
-                        disabled={deleting() || busy()}
-                        onClick={() => void deleteProvider(ed())}
-                      >
-                        {deleting() ? "Deleting..." : "Confirm Delete"}
-                      </button>
+                      <div class="sv-row" style={{ gap: "6px" }}>
+                        <button
+                          type="button"
+                          class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          disabled={deleting() || busy()}
+                          onClick={() => void deleteProvider(ed())}
+                        >
+                          {deleting() ? props.t("cp_deleting") : props.t("cp_confirm_delete")}
+                        </button>
+                        <button
+                          type="button"
+                          class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          disabled={deleting()}
+                          onClick={() => setConfirmDelete(false)}
+                        >
+                          {props.t("hub_cancel")}
+                        </button>
+                      </div>
                     </Show>
                   )}
                 </Show>
                 <div class="sv-row" style={{ gap: "8px", "margin-inline-start": "auto" }}>
-                  <button type="button" class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`} onClick={props.onClose}>Cancel</button>
+                  <button type="button" class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`} onClick={props.onClose}>{props.t("hub_cancel")}</button>
                   <button type="button" disabled={busy() || deleting()} class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`} onClick={() => void save()}>
-                    {busy() ? "Saving..." : "Save Provider"}
+                    {busy() ? props.t("cp_saving") : props.t("cp_save")}
                   </button>
                 </div>
-              </div>
             </div>
           </div>
         </div>

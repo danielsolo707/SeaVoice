@@ -284,7 +284,7 @@ jobs:
           set -euo pipefail
           ZIP="release-assets/SeaVoice-v${VERSION}-win64.zip"
           SUMS="release-assets/SHA256SUMS.txt"
-          ZIP_SHA=$(grep "  SeaVoice-v${VERSION}-win64.zip$" "$SUMS" | awk '{print $1}')
+          ZIP_SHA=$(tr -d '\r' < "$SUMS" | grep "  SeaVoice-v${VERSION}-win64.zip$" | awk '{print $1}')
           if [ "$SIGNED" = "true" ]; then
             SIGN_NOTE="Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Only SeaVoice's own executables (\`SeaVoice.exe\`, \`seavoice-cli.exe\`) are signed; bundled third-party runtimes retain their pinned checksums. See [CODE_SIGNING_POLICY.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/CODE_SIGNING_POLICY.md)."
           else
