@@ -260,7 +260,7 @@ start "" "%~dp0SeaVoice.exe"
    - Starts the native Sea Glass desktop UI, System Tray icon, Floating Click-Through Glass Overlay, and embedded Rust Engine Daemon automatically (`http://127.0.0.1:8787`).
 2. **Live Translation**: Open **Live**, pick source/target languages, and click **Start Listening**.
 3. **Cloud Providers (341 providers / 11,957 models)**: Open **Compute & Models -> Cloud APIs** to browse the embedded models.dev v2 catalog, connect with API keys or OAuth 2.0 presets, manage multiple accounts in the Windows DPAPI Vault v2, and configure usage budgets / Privacy Mode.
-4. **Local Models (Zero Prerequisites)**: Vulkan GPU acceleration, `llama-server` (direct local LLM runner without LM Studio), and Silero VAD v6.2 are **pre-bundled** inside this release (`runtime/`). Open **Compute & Models** only to download optional speech/translation models.
+4. **Local Models (Zero Prerequisites)**: Vulkan GPU acceleration, `llama-server` (direct local LLM runner without LM Studio), Silero VAD v6.2, and speaker separation (`ONNX Runtime DirectML` + `WeSpeaker ResNet34-LM`) are **pre-bundled** inside this release (`runtime/`). Open **Compute & Models** only to download optional speech/translation models.
 5. **OBS Studio Subtitles**: Add `http://127.0.0.1:8787/` as a Browser Source in OBS, or scan the QR code from your phone on LAN.
 6. **AI Agent MCP Integration**: Configure `seavoice-cli.exe mcp` in Claude Desktop, Cursor, or Antigravity for read-only BM25 transcript search.
 "@ | Set-Content -Encoding UTF8 (Join-Path $BundleDir "README-QUICKSTART.md")
@@ -273,8 +273,9 @@ $shippedFiles += $ZipPath
 $sumLines = @()
 foreach ($f in $shippedFiles) {
   $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
-  if ($f.StartsWith($BundleDir, [System.StringComparison]::OrdinalIgnoreCase)) {
-    $rel = $f.Substring($BundleDir.Length).TrimStart('\', '/').Replace('\', '/')
+  $bundlePrefix = $BundleDir.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+  if ($f.StartsWith($bundlePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $rel = $f.Substring($bundlePrefix.Length).Replace('\', '/')
   } else {
     $rel = Split-Path -Leaf $f
   }

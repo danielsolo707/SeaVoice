@@ -52,6 +52,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-portable
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -115,12 +117,16 @@ jobs:
             choco install vulkan-sdk -y --no-progress
           }
           $sdk = Get-ChildItem "C:\VulkanSDK" -Directory | Sort-Object Name -Descending | Select-Object -First 1
-          if ($sdk) {
-            $env:VULKAN_SDK = $sdk.FullName
-            "VULKAN_SDK=$($sdk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "LIB=$($sdk.FullName)\Lib;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            "$($sdk.FullName)\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          if (-not $sdk) {
+            throw "Vulkan SDK not found under C:\VulkanSDK after installation."
           }
+          $newLib = "$($sdk.FullName)\Lib;$env:LIB"
+          $env:VULKAN_SDK = $sdk.FullName
+          $env:LIB = $newLib
+          $env:Path = "$($sdk.FullName)\Bin;$env:Path"
+          "VULKAN_SDK=$($sdk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LIB=$newLib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$($sdk.FullName)\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           glslc.exe --version
           cargo check -p seavoice-cli -p seavoice-desktop --features vulkan
 

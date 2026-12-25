@@ -1,4 +1,6 @@
-# Matches Hex's ggml-vulkan shader subset (f32, f16, q8_0, q5_0; no MUL_MAT_ID) and ensures
-# transcribe.cpp builds optimized Release kernels with MSVC dynamic CRT (/MD) matching Rust.
+# Matches Hex's ggml-vulkan shader subset (f32, f16, q8_0, q5_0; no MUL_MAT_ID), ensures
+# transcribe.cpp builds optimized Release kernels with MSVC dynamic CRT (/MD) matching Rust,
+# and forces SIGILL-safe portable x86-64 baseline (GGML_NATIVE=OFF) so cached CI artifacts
+# and portable release zips never crash with STATUS_ILLEGAL_INSTRUCTION on older CPUs.
 [env]
-TRANSCRIBE_CMAKE_ARGS = "-DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN_SHADER_TYPES=f32,f16,q8_0,q5_0 -DGGML_VULKAN_MUL_MAT_ID=OFF"
+TRANSCRIBE_CMAKE_ARGS = "-DCMAKE_BUILD_TYPE=Release -DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_NATIVE=OFF -DGGML_SSE42=OFF -DGGML_AVX=OFF -DGGML_AVX_VNNI=OFF -DGGML_AVX2=OFF -DGGML_BMI2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_AVX512=OFF -DGGML_AVX512_VBMI=OFF -DGGML_AVX512_VNNI=OFF -DGGML_AVX512_BF16=OFF -DGGML_VULKAN_SHADER_TYPES=f32,f16,q8_0,q5_0 -DGGML_VULKAN_MUL_MAT_ID=OFF"
