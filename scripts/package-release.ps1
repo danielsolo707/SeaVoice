@@ -7,6 +7,7 @@ param(
   [ValidateSet("vulkan", "cpu")]
   [string]$Backend = "vulkan",
   [string]$RuntimeDir = "",
+  [string]$SignedBinariesDir = "",
   [switch]$SkipFetchRuntimes,
   [string]$SignThumbprint = "",
   [string]$TimestampUrl = "http://timestamp.digicert.com"
@@ -82,7 +83,7 @@ $BuildHint = if ($Backend -eq "vulkan") {
 } else {
   "cargo build --release -p seavoice-cli -p seavoice-desktop"
 }
-if (-not (Test-Path $DesktopExe) -or -not (Test-Path $CliExe)) {
+if ([string]::IsNullOrWhiteSpace($SignedBinariesDir) -and (-not (Test-Path $DesktopExe) -or -not (Test-Path $CliExe))) {
   throw "Release binaries missing. Run: $BuildHint"
 }
 
@@ -146,8 +147,19 @@ New-Item -ItemType Directory -Force -Path $BundleDir | Out-Null
 
 $OutDesktop = Join-Path $BundleDir "SeaVoice.exe"
 $OutCli = Join-Path $BundleDir "seavoice-cli.exe"
-Copy-Item $DesktopExe $OutDesktop
-Copy-Item $CliExe $OutCli
+if (-not [string]::IsNullOrWhiteSpace($SignedBinariesDir)) {
+  $SignedDesktop = Join-Path $SignedBinariesDir "SeaVoice.exe"
+  $SignedCli = Join-Path $SignedBinariesDir "seavoice-cli.exe"
+  if (-not (Test-Path $SignedDesktop) -or -not (Test-Path $SignedCli)) {
+    throw "Pre-signed binaries missing in $SignedBinariesDir (expected SeaVoice.exe and seavoice-cli.exe)."
+  }
+  Copy-Item $SignedDesktop $OutDesktop -Force
+  Copy-Item $SignedCli $OutCli -Force
+  Write-Host "Packaged pre-signed binaries from $SignedBinariesDir"
+} else {
+  Copy-Item $DesktopExe $OutDesktop
+  Copy-Item $CliExe $OutCli
+}
 
 # Bundle pre-verified local runtimes (llama-server + Silero VAD v6.2 + future diarize) next to SeaVoice.exe.
 $OutRuntime = Join-Path $BundleDir "runtime"
@@ -221,7 +233,9 @@ foreach ($dll in $crtDllNames) {
   }
 }
 
-if (-not [string]::IsNullOrWhiteSpace($SignThumbprint)) {
+if (-not [string]::IsNullOrWhiteSpace($SignedBinariesDir)) {
+  Write-Host "Using pre-signed SeaVoice binaries (skipping local SignThumbprint signing)."
+} elseif (-not [string]::IsNullOrWhiteSpace($SignThumbprint)) {
   $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
   if (-not $signtool) {
     $programFiles86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")

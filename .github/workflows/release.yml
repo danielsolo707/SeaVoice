@@ -1,0 +1,298 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      enable_signpath:
+        description: "Submit SeaVoice.exe & seavoice-cli.exe to SignPath Foundation (requires SIGNPATH_* secrets)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Strict least privilege: escalate contents: write only in the publish job.
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Portable Vulkan Release (Windows x64)
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      signed: ${{ steps.sign_state.outputs.signed }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and verify release version across manifests
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoText = Get-Content -Raw "Cargo.toml"
+          if ($cargoText -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            throw "Could not read [workspace.package].version from Cargo.toml"
+          }
+          $cargoVer = $Matches[1].Trim()
+          $pkgVer = (Get-Content -Raw "package.json" | ConvertFrom-Json).version.Trim()
+          $tauriVer = (Get-Content -Raw "apps/desktop/src-tauri/tauri.conf.json" | ConvertFrom-Json).version.Trim()
+          if ($cargoVer -ne $pkgVer -or $cargoVer -ne $tauriVer) {
+            throw "Manifest version mismatch: Cargo.toml=$cargoVer, package.json=$pkgVer, tauri.conf.json=$tauriVer"
+          }
+          $tag = ""
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $tag = "${{ github.ref }}".Substring("refs/tags/".Length)
+            $expectedVer = $tag.TrimStart("v")
+            if ($expectedVer -ne $cargoVer) {
+              throw "Tag '$tag' does not match manifest version '$cargoVer'."
+            }
+          } else {
+            $tag = "v$cargoVer"
+          }
+          "version=$cargoVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Verified release version: $cargoVer (tag: $tag)"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust-portable
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Verify MSVC C++ toolchain, CMake & Ninja
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) {
+            throw "vswhere.exe not found; Visual Studio C++ Build Tools are required."
+          }
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) {
+            throw "MSVC x64 C++ build tools not found."
+          }
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            choco install cmake --install-arguments="'/ADD_TO_PATH'" -y --no-progress
+            $cmakeBin = Join-Path $env:ProgramFiles "CMake\bin"
+            if (Test-Path $cmakeBin) {
+              $env:Path = "$cmakeBin;$env:Path"
+              $cmakeBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            }
+          }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+            $ninjaBin = Join-Path $env:ProgramData "chocolatey\bin"
+            if (Test-Path (Join-Path $ninjaBin "ninja.exe")) {
+              $env:Path = "$ninjaBin;$env:Path"
+              $ninjaBin | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+            }
+          }
+          cmake --version
+          ninja --version
+
+      - name: Install Vulkan SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path "C:\VulkanSDK")) {
+            choco install vulkan-sdk -y --no-progress
+          }
+          $sdk = Get-ChildItem "C:\VulkanSDK" -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $sdk) {
+            throw "Vulkan SDK not found under C:\VulkanSDK after installation."
+          }
+          $newLib = "$($sdk.FullName)\Lib;$env:LIB"
+          $env:VULKAN_SDK = $sdk.FullName
+          $env:LIB = $newLib
+          $env:Path = "$($sdk.FullName)\Bin;$env:Path"
+          "VULKAN_SDK=$($sdk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LIB=$newLib" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$($sdk.FullName)\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          glslc.exe --version
+
+      - name: Install workspace dependencies & build desktop UI
+        run: |
+          bun install --frozen-lockfile
+          bun run build:ui
+
+      - name: Build release binaries (Vulkan + portable x86-64 GGML baseline)
+        run: cargo build --release -p seavoice-cli -p seavoice-desktop --features vulkan
+
+      - name: Verify portable GGML & Vulkan CMake flags
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $caches = Get-ChildItem "target\release\build\transcribe-cpp-sys" -Recurse -Filter "CMakeCache.txt" -ErrorAction Stop
+          $foundVulkan = $false
+          foreach ($c in $caches) {
+            $txt = Get-Content -Raw $c.FullName
+            if ($txt -match '(?m)^GGML_VULKAN:BOOL=ON\s*$') {
+              $foundVulkan = $true
+              if ($txt -notmatch '(?m)^GGML_NATIVE:BOOL=OFF\s*$') {
+                throw "Expected GGML_NATIVE:BOOL=OFF in $($c.FullName)"
+              }
+              if ($txt -notmatch '(?m)^TRANSCRIBE_X86_CONSERVATIVE:BOOL=ON\s*$') {
+                throw "Expected TRANSCRIBE_X86_CONSERVATIVE:BOOL=ON in $($c.FullName)"
+              }
+            }
+          }
+          if (-not $foundVulkan) {
+            throw "No transcribe-cpp-sys CMakeCache.txt with GGML_VULKAN:BOOL=ON found."
+          }
+          Write-Host "Verified: GGML_NATIVE=OFF, TRANSCRIBE_X86_CONSERVATIVE=ON, GGML_VULKAN=ON"
+
+      # Stage ONLY SeaVoice's own executables for SignPath (never third-party DLLs/runtimes).
+      - name: Stage unsigned SeaVoice executables
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "staging-unsigned" | Out-Null
+          Copy-Item "target\release\seavoice-desktop.exe" "staging-unsigned\SeaVoice.exe" -Force
+          Copy-Item "target\release\seavoice.exe" "staging-unsigned\seavoice-cli.exe" -Force
+          Get-ChildItem "staging-unsigned" | Format-Table Name, Length -AutoSize
+
+      - name: Upload unsigned own binaries artifact
+        id: upload_unsigned
+        uses: actions/upload-artifact@v4
+        with:
+          name: seavoice-unsigned-binaries
+          path: |
+            staging-unsigned/SeaVoice.exe
+            staging-unsigned/seavoice-cli.exe
+          if-no-files-found: error
+          retention-days: 14
+
+      # Activates automatically on v* tags once repository variable SIGNPATH_ENABLED=true
+      # and secrets SIGNPATH_API_TOKEN / SIGNPATH_ORGANIZATION_ID are configured.
+      - name: Submit own binaries to SignPath Foundation
+        id: signpath
+        if: (vars.SIGNPATH_ENABLED == 'true' && startsWith(github.ref, 'refs/tags/v')) || inputs.enable_signpath == true
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'seavoice' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || 'unsigned-binaries-zip' }}
+          github-artifact-id: ${{ steps.upload_unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-binaries
+
+      - name: Resolve signed binaries directory
+        id: sign_state
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ("${{ steps.signpath.outcome }}" -eq "success") {
+            $desk = Get-ChildItem "signed-binaries" -Recurse -Filter "SeaVoice.exe" | Select-Object -First 1
+            $cli = Get-ChildItem "signed-binaries" -Recurse -Filter "seavoice-cli.exe" | Select-Object -First 1
+            if (-not $desk -or -not $cli) {
+              throw "SignPath completed but signed SeaVoice.exe / seavoice-cli.exe were not found in signed-binaries/."
+            }
+            New-Item -ItemType Directory -Force -Path "signed-flat" | Out-Null
+            Copy-Item $desk.FullName "signed-flat\SeaVoice.exe" -Force
+            Copy-Item $cli.FullName "signed-flat\seavoice-cli.exe" -Force
+            Get-AuthenticodeSignature "signed-flat\SeaVoice.exe", "signed-flat\seavoice-cli.exe" | Format-Table Path, Status
+            "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "dir=signed-flat" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "dir=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+      - name: Fetch and checksum-verify bundled third-party runtimes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\scripts\fetch-bundled-runtimes.ps1 -OutDir "build-cache\runtime"
+
+      - name: Package portable Windows release zip & SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $signedDir = "${{ steps.sign_state.outputs.dir }}"
+          if ([string]::IsNullOrWhiteSpace($signedDir)) {
+            .\scripts\package-release.ps1 -Version $ver -Backend vulkan -SkipFetchRuntimes
+          } else {
+            .\scripts\package-release.ps1 -Version $ver -Backend vulkan -SkipFetchRuntimes -SignedBinariesDir $signedDir
+          }
+          $zipName = "SeaVoice-v$ver-win64.zip"
+          $sumsTail = Get-Content "dist-release\SHA256SUMS.txt" -Tail 1
+          if ($sumsTail -notmatch [regex]::Escape("  $zipName")) {
+            throw "SHA256SUMS.txt missing expected archive entry '$zipName': $sumsTail"
+          }
+          Write-Host "Archive checksum: $sumsTail"
+          & "dist-release\SeaVoice-v$ver-win64\seavoice-cli.exe" --version
+
+      - name: Upload release assets artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: seavoice-release-assets
+          path: |
+            dist-release/SeaVoice-v*.zip
+            dist-release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: seavoice-release-assets
+          path: release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SIGNED: ${{ needs.build.outputs.signed }}
+        run: |
+          set -euo pipefail
+          ZIP="release-assets/SeaVoice-v${VERSION}-win64.zip"
+          SUMS="release-assets/SHA256SUMS.txt"
+          ZIP_SHA=$(grep "  SeaVoice-v${VERSION}-win64.zip$" "$SUMS" | awk '{print $1}')
+          if [ "$SIGNED" = "true" ]; then
+            SIGN_NOTE="Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Only SeaVoice's own executables (\`SeaVoice.exe\`, \`seavoice-cli.exe\`) are signed; bundled third-party runtimes retain their pinned checksums. See [CODE_SIGNING_POLICY.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CODE_SIGNING_POLICY.md)."
+          else
+            SIGN_NOTE="> **Note on code signing:** This portable build is currently **unsigned** (pending SignPath Foundation approval / configuration). Windows SmartScreen may show an \"Unknown publisher\" warning. Verify integrity with \`SHA256SUMS.txt\` — see [CODE_SIGNING_POLICY.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CODE_SIGNING_POLICY.md)."
+          fi
+          NOTES=$(mktemp)
+          cat > "$NOTES" <<EOF
+          ${SIGN_NOTE}
+
+          ### Package Integrity
+          - Archive: \`SeaVoice-v${VERSION}-win64.zip\`
+          - SHA-256: \`${ZIP_SHA}\`
+          - Portable Vulkan x64 build (\`GGML_NATIVE=OFF\`, \`TRANSCRIBE_X86_CONSERVATIVE=ON\`) with pre-bundled \`llama-server\`, \`Silero VAD v6.2\`, and \`WeSpeaker ResNet34-LM\` (\`ONNX Runtime DirectML 1.24.4\`).
+          EOF
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP" "$SUMS" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "$ZIP" "$SUMS" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --latest \
+              --title "SeaVoice ${TAG}" \
+              --notes-file "$NOTES" \
+              --generate-notes
+          fi
