@@ -2,6 +2,18 @@
 
 All notable changes to **SeaVoice** are documented in this file.
 
+## [Unreleased]
+
+### Live Translation Routing, Fallback Promotion & Pronoun Fidelity
+- **Fallback promotion state machine**: per-route health (`fail_streak`, cooldowns, last error) in `DaemonState`; failures 1–3 are temporary failovers, and on the 4th consecutive primary failure a successful fallback hop is **promoted to primary** (persisted; the old primary is demoted to the end of the chain in a long cooldown, so routes cannot ping-pong). Threshold is configurable (`promote_after_failures`, default 4, 0 = never). Manual user switches always win over auto-promotion.
+- **Mid-session model switching**: a `config_gen` watch aborts in-flight attempts and re-dispatches queued/pending lines under the new config (exactly-once finalize via per-utterance dispatch tokens); a pending-line reconciler finishes leftovers after switches, promotions, and provider connects.
+- **Streaming fallback & guaranteed finalization**: fallback hops now stream tokens through the same route executor as the primary (previously a slow non-streaming path), primary probe deadlines tighten after the first failure, the chain is normalized on save/load (a chain containing only the primary itself is repaired from the legacy fallback fields), and every line always finalizes (`partial=false`) instead of stranding on `Streaming...`. Token/pre-translation lines are recorded server-side so the 4s state poll can no longer revert streamed translations.
+- **Pronoun gender fidelity**: system-prompt rule plus conservative ASR `tā` repair (`他→她` only on strong evidence: a female role word after the pronoun in-line, or explicit 她 in the immediately preceding context; never with male role words present) and a gender-mismatch retry when a female referent comes back with masculine-only pronouns.
+- **Fallback Models settings page** (new 6th settings tab): current primary card with fail streak, the ordered fallback chain with per-route health/cooldown status, reorder/remove/add, auto-promote threshold selector, and last-promotion record; Live header gained a Fallback Models button plus temporary-failover/promoted pills.
+- **Diagnostics**: `/api/pipeline/diagnostics` now reports `config_gen`, `primary_fail_streak`, `promote_after_failures`, `promotions_count`, `last_promotion`, `live_pending_count`, and per-route `route_health`.
+- **Bug fix**: `watch::send` without receivers silently dropped the new generation value, desyncing the channel from its atomic counter and wedging the next dispatch in a spin loop after the first promotion; generation bumps now use `send_modify`.
+- **Docs**: fixed the duplicated README screenshot (the Live and English slots pointed at byte-identical files; the second slot now shows the Compute & Models cloud workspace) and removed the duplicate image file.
+
 ## [0.2.0] - 2026-12-24 — Pure-Rust `transcribe.cpp`, Cloud Provider Engine, Focused Live Translate & Vulkan Prerequisite UX
 
 ### Highlights

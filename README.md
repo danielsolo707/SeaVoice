@@ -25,8 +25,8 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/live-english-day.png" alt="SeaVoice Live Workspace in English and Sea Glass Day Mode" width="100%" />
-  <em>English Live workspace in authentic Sea Glass UI — luminous frosted pastel surfaces with clear language controls and real-time subtitle layout.</em>
+  <img src="docs/images/compute-hub-cloud-api.png" alt="SeaVoice Compute & Models workspace with Cloud APIs Vault and ordered Fallback Chain" width="100%" />
+  <em>Compute &amp; Models workspace — local engines or the 341-provider Cloud APIs Vault (DPAPI-encrypted), with the ordered fallback chain managed from the dedicated Fallback Models settings page.</em>
 </p>
 
 ---
@@ -66,7 +66,7 @@ Inspired by and directly matching [**Hex**](https://github.com/anomalyco/hex)'s 
 ## 🎬 Movie Glass Overlay & Live Pipeline
 
 - **Per-App Windows Audio Gate (`CoreAudio`)**: Target a specific app (`vlc.exe`, `chrome.exe`, etc.) alongside WASAPI loopback capture, progressive/adaptive silence splitting, backtrack valley splitting, hot-swap watchdog, and dBFS + Peak-Hold metering.
-- **Non-Blocking Streaming Translation**: Parallel async dispatcher (semaphore 3) with SSE token-by-token streaming, dialogue `context_turns`, LRU translation cache, `detect_repetition_loop` protection, 4 prompt presets (`Anime/Movies`, `Daily`, `Esports`, `Technical`) + custom system prompt, and automatic fallback provider chain.
+- **Non-Blocking Streaming Translation**: Parallel async dispatcher (semaphore 3) with SSE token-by-token streaming, dialogue `context_turns`, LRU translation cache, `detect_repetition_loop` protection, 4 prompt presets (`Anime/Movies`, `Daily`, `Esports`, `Technical`) + custom system prompt, and a streaming fallback provider chain with per-route cooldowns — temporary failover first, and auto-promotion of the working fallback to primary after 4 consecutive primary failures (the old primary is demoted to the end of the chain). Switching models mid-session re-dispatches queued/in-flight lines under the new config, and pronoun-gender fidelity repairs ASR `tā` (他/她) errors so women are not translated as "him".
 - **Floating Movie Glass Overlay**: Translucent frosted glass synced live with `Sea` / `Dune` / `Mineral` rooms and `Day` / `Dusk` mode, click-through lock, `Swap Order`, custom colors, geometry persistence, `Reset Position`, and global Windows hotkeys (`Ctrl+Alt+P/L/H/M/C`).
 - **Session Tools**: Live search, Favorites (`★`), **AI Summary**, **History** browser, **Export (`SRT`, `VTT`, `JSONL`, `TXT`)**, automatic transcript bundle save on stop, **OBS Browser Source (SSE)**, **LAN SVG QR Companion**, and **AnkiConnect v6**.
 
@@ -77,7 +77,7 @@ Inspired by and directly matching [**Hex**](https://github.com/anomalyco/hex)'s 
 ```mermaid
 flowchart TB
     subgraph UI["Layer 1: Tauri v2 + SolidJS + Authentic Sea Glass UI"]
-        MAIN["Focused Studio Window\n(Live · Compute & Models · 5-Tab Settings + Ctrl+K Quick Switcher)"]
+        MAIN["Focused Studio Window\n(Live · Compute & Models · 6-Tab Settings + Ctrl+K Quick Switcher)"]
         PICKER["Hex-Style 21-Model Picker (Portal)\n(3-Col Compare · All 21 Models · Add model file... · Integrity)"]
         OVL["Movie Glass Overlay\n(Draggable · Click-Through · Day/Dusk Sync · BiDi RTL)"]
         WEB["OBS Browser Source (SSE) & LAN Mobile QR Companion"]
@@ -136,6 +136,8 @@ cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml
 # 3. Run SeaVoice Desktop
 .\target\debug\seavoice-desktop.exe
 ```
+
+**Release build:** `cargo build --release -p seavoice-cli -p seavoice-desktop`, then `.\scripts\package-release.ps1` produces `dist-release\SeaVoice-vX.Y.Z-win64.zip` (desktop + CLI + bundled VC++ runtime DLLs) with `SHA256SUMS.txt` checksums.
 
 ### Optional Vulkan GPU Acceleration
 
