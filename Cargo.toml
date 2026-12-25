@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/engine-core",
     "crates/engine-audio",
+    "crates/engine-diarize",
     "crates/engine-storage",
     "crates/engine-local-models",
     "crates/engine-native-win",
@@ -14,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/danielsolo707/SeaVoice"
@@ -23,6 +24,7 @@ description = "Real-Time Translation, Dictation, Meetings, Screen OCR, and Video
 [workspace.dependencies]
 engine-core = { path = "crates/engine-core" }
 engine-audio = { path = "crates/engine-audio" }
+engine-diarize = { path = "crates/engine-diarize" }
 engine-storage = { path = "crates/engine-storage" }
 engine-local-models = { path = "crates/engine-local-models" }
 engine-native-win = { path = "crates/engine-native-win" }

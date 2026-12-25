@@ -46,28 +46,20 @@ export interface SystemPrereqs {
   ok: boolean
   gpu_name: string
   vram_total_mb?: number
+  vram_free_mb?: number
   has_gpu: boolean
   vulkan_dll_present: boolean
-  vulkan_sdk_installed: boolean
-  vulkan_sdk_path?: string | null
   vulkan_build_enabled: boolean
   gpu_acceleration_ready: boolean
-  build_tools_available?: boolean
-  rebuild_command?: string
+  bundled_runtime_root?: string | null
   vad_installed?: boolean
   vad_path?: string | null
   asr_verified_count?: number
   llama_server_installed?: boolean
   llama_server_path?: string | null
+  diarizer_installed?: boolean
   lmstudio_cli_available?: boolean
-  winget_available: boolean
-  installer_downloaded: boolean
-  installer_path?: string | null
-  installer_size_bytes?: number
-  partial_bytes: number
-  official_url: string
   warning_message?: string | null
-  winget_command: string
 }
 
 export interface HardwareInfo {
@@ -136,6 +128,21 @@ export interface SessionSummary {
   started: number
   ended?: number | null
   entry_count: number
+  speaker_count?: number
+  voice_data_bytes?: number
+  duration_sec?: number
+}
+
+export interface SessionSpeaker {
+  session_id: number
+  speaker_id: number
+  color_idx: number
+  gender_hint: "auto" | "female" | "male" | string
+  utterance_count: number
+  total_speech_sec: number
+  first_seen: number
+  last_seen: number
+  merged_into?: number | null
 }
 
 export interface SearchHit {
@@ -206,6 +213,10 @@ export interface PipelineConfig {
   energy_threshold?: number
   fallback_chain?: FallbackRoute[]
   promote_after_failures?: number
+  compute_device_mode?: "auto" | "gpu" | "cpu" | string
+  diarization_enabled?: boolean
+  diarization_device_mode?: "auto" | "gpu" | "cpu" | string
+  diarization_sensitivity?: "low" | "balanced" | "high" | string
   live_variant_policy?: "fastest" | "balanced" | "quality" | "explicit" | string
   translation_variant?: string | null
   lookup_ref?: string | null
@@ -512,6 +523,8 @@ export interface WorkerHealth {
   vram_free_mb: number
   vram_used_mb?: number
   backend: string
+  backend_requested?: string
+  fallback_reason?: string | null
   is_gpu?: boolean
   vad_loaded?: boolean
   asr_backends?: string[]
@@ -950,7 +963,15 @@ export const daemon = {
     getJson<{
       ok: boolean
       session_id: number
-      entries: Array<{ id: number; ts: number; speaker: string; lang: string; original: string; translation: string }>
+      entries: Array<{
+        id: number
+        ts: number
+        speaker: string
+        speaker_id?: number | null
+        lang: string
+        original: string
+        translation: string
+      }>
     }>(`/api/sessions/${id}/entries`),
   publishCue: (cue: LiveCue) => postJson<unknown>("/api/publish", cue),
   state: () =>
@@ -969,9 +990,71 @@ export const daemon = {
       bootstrap_in_progress?: boolean
       watchdog_panic_count?: number
     }>("/api/state"),
-  sessions: () => getJson<{ sessions: SessionSummary[] }>("/api/sessions"),
-  exportSession: (id: number, format: "srt" | "md") =>
-    getJson<{ content: string }>(`/api/sessions/${id}/export?format=${format}`),
+  sessions: () => getJson<{ sessions: SessionSummary[]; active_session_id?: number | null }>("/api/sessions"),
+  renameSession: async (id: number, title: string) => {
+    try {
+      const r = await fetch(`${DAEMON_BASE}/api/sessions/${id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", ...(await authHeaders()) },
+        body: JSON.stringify({ title }),
+      })
+      const data = (await r.json().catch(() => null)) as { ok: boolean; error?: string } | null
+      return { ok: r.ok && Boolean(data?.ok), status: r.status, data }
+    } catch {
+      return { ok: false, status: 0, data: null }
+    }
+  },
+  deleteSession: async (id: number) => {
+    try {
+      const r = await fetch(`${DAEMON_BASE}/api/sessions/${id}`, {
+        method: "DELETE",
+        headers: await authHeaders(),
+      })
+      const data = (await r.json().catch(() => null)) as { ok: boolean; error?: string } | null
+      return { ok: r.ok && Boolean(data?.ok), status: r.status, data }
+    } catch {
+      return { ok: false, status: 0, data: null }
+    }
+  },
+  pruneSessions: (req: { empty_only?: boolean; older_than_days?: number; voice_only?: boolean }) =>
+    postJson<{ ok: boolean; sessions_deleted?: number; prototypes_deleted?: number; error?: string }>(
+      "/api/sessions/prune",
+      req,
+    ),
+  clearSessionVoiceData: async (id: number) => {
+    try {
+      const r = await fetch(`${DAEMON_BASE}/api/sessions/${id}/voice-data`, {
+        method: "DELETE",
+        headers: await authHeaders(),
+      })
+      const data = (await r.json().catch(() => null)) as { ok: boolean; prototypes_deleted?: number } | null
+      return { ok: r.ok && Boolean(data?.ok), status: r.status, data }
+    } catch {
+      return { ok: false, status: 0, data: null }
+    }
+  },
+  sessionSpeakers: (id: number) =>
+    getJson<{ ok: boolean; session_id: number; speakers: SessionSpeaker[] }>(`/api/sessions/${id}/speakers`),
+  updateSessionSpeaker: async (id: number, speaker_id: number, patch: { gender_hint?: string; color_idx?: number }) => {
+    try {
+      const r = await fetch(`${DAEMON_BASE}/api/sessions/${id}/speakers/${speaker_id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", ...(await authHeaders()) },
+        body: JSON.stringify(patch),
+      })
+      const data = (await r.json().catch(() => null)) as { ok: boolean; speakers?: SessionSpeaker[]; error?: string } | null
+      return { ok: r.ok && Boolean(data?.ok), status: r.status, data }
+    } catch {
+      return { ok: false, status: 0, data: null }
+    }
+  },
+  mergeSessionSpeakers: (id: number, from_speaker_id: number, into_speaker_id: number) =>
+    postJson<{ ok: boolean; moved_entries?: number; speakers?: SessionSpeaker[]; error?: string }>(
+      `/api/sessions/${id}/speakers/merge`,
+      { from_speaker_id, into_speaker_id },
+    ),
+  exportSession: (id: number, format: "srt" | "vtt" | "ass" | "jsonl" | "txt" | "md", speakers = false) =>
+    getJson<{ content: string }>(`/api/sessions/${id}/export?format=${format}${speakers ? "&speakers=1" : ""}`),
   searchBm25: (q: string) => getJson<{ hits: SearchHit[] }>(`/api/search?q=${encodeURIComponent(q)}`),
   vaultList: () => getJson<{ connected: string[] }>("/api/vault/providers"),
   vaultConnect: (cred: { provider_id: string; api_key: string; base_url?: string; default_model?: string }) =>
@@ -1009,14 +1092,24 @@ export const daemon = {
   autostartSet: (enabled: boolean) =>
     postJson<{ ok: boolean; enabled?: boolean; error?: string }>("/api/system/autostart", { enabled }),
   llmStatus: () =>
-    getJson<{ ok: boolean; running: boolean; port?: number | null; model_id?: string | null; llama_server_found: boolean }>(
-      "/api/llm/status",
-    ),
+    getJson<{
+      ok: boolean
+      running: boolean
+      port?: number | null
+      model_id?: string | null
+      ngl?: number | null
+      fallback_reason?: string | null
+      llama_server_found: boolean
+      llama_server_path?: string | null
+    }>("/api/llm/status"),
   llmStart: (model_id: string, gguf_path?: string) =>
-    postJson<{ ok: boolean; port?: number; base_url?: string; error?: string }>("/api/llm/start", {
-      model_id,
-      gguf_path,
-    }),
+    postJson<{ ok: boolean; port?: number; ngl?: number | null; fallback_reason?: string | null; base_url?: string; error?: string }>(
+      "/api/llm/start",
+      {
+        model_id,
+        gguf_path,
+      },
+    ),
   llmStop: () => postJson<{ ok: boolean; stopped?: boolean }>("/api/llm/stop", {}),
   systemPickFile: () =>
     postJson<{ ok: boolean; picked?: boolean; path?: string; error?: string }>("/api/system/pick-file", {}),
@@ -1131,16 +1224,27 @@ export const daemon = {
     postJson<BenchmarkReport>("/api/translate/benchmark", target_lang ? { target_lang } : {}),
   systemMemory: () => getJson<MemorySnapshot>("/api/system/memory"),
   systemPrereqs: () => getJson<SystemPrereqs>("/api/system/prereqs"),
-  installVad: () =>
-    postJson<{ ok: boolean; downloading?: boolean; already_installed?: boolean; model_id?: string; error?: string }>(
-      "/api/system/install-vad",
-      {},
-    ),
-  installVulkan: (action: "download" | "launch" | "winget" | "open_url" = "download") =>
-    postJson<{ ok: boolean; downloading?: boolean; launched?: string; opened?: string; mode?: string; error?: string }>(
-      "/api/system/install-vulkan",
-      { action },
-    ),
+  verifyRuntime: () =>
+    postJson<{
+      ok: boolean
+      compute_device_mode?: string
+      asr_loaded?: boolean
+      asr_backend?: string
+      asr_backend_requested?: string
+      asr_is_gpu?: boolean
+      asr_device_name?: string
+      asr_fallback_reason?: string | null
+      vad_ready?: boolean
+      vad_error?: string | null
+      llama_server_ready?: boolean
+      diarizer_assets_present?: boolean
+      diarizer_loaded?: boolean
+      diarizer_backend?: string
+      diarizer_fallback_reason?: string | null
+      diarizer_error?: string | null
+      diarizer_last_embed_ms?: number
+      runtime?: SystemPrereqs
+    }>("/api/system/verify-runtime", {}),
   workerRestart: () =>
     postJson<{ ok: boolean; endpoint_url?: string; health?: WorkerHealth | null; error?: string }>(
       "/api/worker/restart",
@@ -1187,8 +1291,6 @@ export const daemon = {
   diagnosticsClear: () => postJson<{ ok: boolean }>("/api/diagnostics/clear", {}),
   overlayPrefsGet: () => getJson<OverlayPrefs>("/api/overlay/prefs"),
   overlayPrefsSet: (prefs: OverlayPrefs) => postJson<{ ok: boolean; prefs?: OverlayPrefs }>("/api/overlay/prefs", prefs),
-  installRuntime: (runtime: "llama-server") =>
-    postJson<{ ok: boolean; started?: string; error?: string }>("/api/models/install-runtime", { runtime }),
   workerStatus: () => getJson<WorkerStatus>("/api/worker/status"),
 }
 

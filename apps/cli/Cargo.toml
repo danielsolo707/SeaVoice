@@ -10,6 +10,11 @@ description.workspace = true
 name = "seavoice"
 path = "src/main.rs"
 
+[features]
+default = []
+vulkan = ["engine-daemon/vulkan"]
+cuda = ["engine-daemon/cuda"]
+
 [dependencies]
 clap.workspace = true
 engine-daemon.workspace = true

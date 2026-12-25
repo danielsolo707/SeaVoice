@@ -56,6 +56,33 @@ fn panic_payload_msg(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendPreference {
+    #[default]
+    Auto,
+    Gpu,
+    Cpu,
+}
+
+impl BackendPreference {
+    pub fn from_mode_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gpu" | "vulkan" => Self::Gpu,
+            "cpu" => Self::Cpu,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub loaded: bool,
@@ -63,6 +90,10 @@ pub struct EngineStatus {
     pub model_name: Option<String>,
     pub architecture: Option<String>,
     pub backend: String,
+    #[serde(default)]
+    pub backend_requested: String,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
     pub device_name: String,
     pub is_gpu: bool,
     pub vad_loaded: bool,
@@ -204,6 +235,8 @@ struct LoadedModel {
     name: String,
     architecture: String,
     backend: String,
+    backend_pref: BackendPreference,
+    fallback_reason: Option<String>,
     device_name: String,
     is_gpu: bool,
     session: Session,
@@ -317,10 +350,14 @@ impl ModelReaper {
         cv.notify_all();
     }
 
-    fn take_if_matching(&self, model_id: &str) -> Option<LoadedModel> {
+    fn take_if_matching(&self, model_id: &str, pref: BackendPreference) -> Option<LoadedModel> {
         let (lock, _) = &*self.state;
         let mut g = lock.lock();
-        if g.pending.as_ref().map(|p| p.model.id.as_str()) == Some(model_id) {
+        if g.pending
+            .as_ref()
+            .map(|p| p.model.id.as_str() == model_id && p.model.backend_pref == pref)
+            .unwrap_or(false)
+        {
             return g.pending.take().map(|p| p.model);
         }
         None
@@ -403,6 +440,8 @@ impl Default for TranscribeEngine {
             model_name: None,
             architecture: None,
             backend: if is_gpu { "vulkan" } else { "cpu" }.into(),
+            backend_requested: "auto".into(),
+            fallback_reason: None,
             device_name: first_dev
                 .map(|d| d.name)
                 .unwrap_or_else(|| "CPU (native transcribe.cpp)".into()),
@@ -442,6 +481,8 @@ impl TranscribeEngine {
                 snap.model_name = Some(model.name.clone());
                 snap.architecture = Some(model.architecture.clone());
                 snap.backend = model.backend.clone();
+                snap.backend_requested = model.backend_pref.as_str().to_string();
+                snap.fallback_reason = model.fallback_reason.clone();
                 snap.device_name = model.device_name.clone();
                 snap.is_gpu = model.is_gpu;
                 snap.load_ms = Some(model.load_ms);
@@ -451,6 +492,7 @@ impl TranscribeEngine {
                 snap.model_id = None;
                 snap.model_name = None;
                 snap.architecture = None;
+                snap.fallback_reason = None;
                 snap.load_ms = None;
             }
         }
@@ -561,7 +603,7 @@ impl TranscribeEngine {
     /// - Loads native GGUF without blocking on a 0.5s inference warmup (call `load_model_with_warmup` if desired).
     /// - Warms tiny Silero VAD v6.2 concurrently in the background.
     pub fn load_model(&self, data_dir: &Path, model_id: &str) -> Result<EngineStatus, String> {
-        self.load_model_with_warmup(data_dir, model_id, false)
+        self.load_model_with_preference(data_dir, model_id, BackendPreference::Auto, false)
     }
 
     /// Full cold-path load option with optional synchronous 0.5s silence warmup.
@@ -571,18 +613,30 @@ impl TranscribeEngine {
         model_id: &str,
         run_warmup: bool,
     ) -> Result<EngineStatus, String> {
+        self.load_model_with_preference(data_dir, model_id, BackendPreference::Auto, run_warmup)
+    }
+
+    /// Load a model with explicit backend preference (`Auto` tries GPU/Vulkan first and explicitly
+    /// retries on CPU if the GPU driver or VRAM fails during model load or session open).
+    pub fn load_model_with_preference(
+        &self,
+        data_dir: &Path,
+        model_id: &str,
+        pref: BackendPreference,
+        run_warmup: bool,
+    ) -> Result<EngineStatus, String> {
         ensure_backends_init();
         let _load_guard = self.load_lock.lock();
 
-        // Fast path 1: already active.
+        // Fast path 1: already active with the same backend preference.
         if let Some(cur) = self.loaded.lock().as_ref() {
-            if cur.id == model_id {
+            if cur.id == model_id && cur.backend_pref == pref {
                 return Ok(self.status());
             }
         }
 
         // Fast path 2: reclaim warm handle waiting in background reaper (zero mmap/alloc overhead!).
-        if let Some(mut reclaimed) = self.reaper.take_if_matching(model_id) {
+        if let Some(mut reclaimed) = self.reaper.take_if_matching(model_id, pref) {
             let t0 = Instant::now();
             if run_warmup {
                 let warm = vec![0.0f32; 8_000];
@@ -628,68 +682,108 @@ impl TranscribeEngine {
         }
         self.reaper.flush_sync();
 
-        let t0 = Instant::now();
-        let load_res = catch_unwind(AssertUnwindSafe(|| -> Result<LoadedModel, String> {
-            let mopts = ModelOptions {
-                backend: Backend::Auto,
-                ..Default::default()
-            };
-            let model = Model::load_with(&path, &mopts).map_err(|e| {
-                format!("transcribe.cpp failed to load '{display_name}': {e}")
-            })?;
-            let dev = model.device().ok();
-            let dev_type = dev.as_ref().map(|d| d.device_type).unwrap_or(DeviceType::Cpu);
-            let dev_name = dev
-                .as_ref()
-                .map(|d| d.name.clone())
-                .unwrap_or_else(|| "CPU".into());
-            let is_gpu = matches!(dev_type, DeviceType::Gpu | DeviceType::Igpu);
-            let backend_name = model.backend();
-            let arch = model.arch();
+        let try_backend = |backend: Backend,
+                           fallback_reason: Option<String>|
+         -> Result<LoadedModel, String> {
+            let t0 = Instant::now();
+            let res = catch_unwind(AssertUnwindSafe(|| -> Result<LoadedModel, String> {
+                let mopts = ModelOptions {
+                    backend,
+                    ..Default::default()
+                };
+                let model = Model::load_with(&path, &mopts).map_err(|e| {
+                    format!("transcribe.cpp failed to load '{display_name}' ({backend:?}): {e}")
+                })?;
+                let dev = model.device().ok();
+                let dev_type = dev.as_ref().map(|d| d.device_type).unwrap_or(DeviceType::Cpu);
+                let dev_name = dev
+                    .as_ref()
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| "CPU".into());
+                let is_gpu = matches!(dev_type, DeviceType::Gpu | DeviceType::Igpu);
+                let backend_name = model.backend();
+                let arch = model.arch();
 
-            let sopts = optimal_session_options(dev_type);
-            let mut session = model.session_with(&sopts).map_err(|e| {
-                format!("Failed to open session for '{display_name}': {e}")
-            })?;
+                let sopts = optimal_session_options(dev_type);
+                let mut session = model.session_with(&sopts).map_err(|e| {
+                    format!("Failed to open session for '{display_name}' ({backend:?}): {e}")
+                })?;
 
-            let supports_vocab_bias = arch == "parakeet"
-                && model.accepts_ext(
-                    transcribe_cpp::ExtSlot::Run,
-                    transcribe_cpp::sys::TRANSCRIBE_EXT_KIND_PARAKEET_VOCABULARY,
-                );
-            let supports_prompt = model.supports(transcribe_cpp::Feature::ContextPrompt);
+                let supports_vocab_bias = arch == "parakeet"
+                    && model.accepts_ext(
+                        transcribe_cpp::ExtSlot::Run,
+                        transcribe_cpp::sys::TRANSCRIBE_EXT_KIND_PARAKEET_VOCABULARY,
+                    );
+                let supports_prompt = model.supports(transcribe_cpp::Feature::ContextPrompt);
 
-            if run_warmup {
-                // Quick 0.5s silence warm-up (no vocabulary — exact Hex #1568 fix!)
-                let warm = vec![0.0f32; 8_000];
-                let _ = session.run(&warm, &RunOptions::default());
+                if run_warmup {
+                    // Quick 0.5s silence warm-up (no vocabulary — exact Hex #1568 fix!)
+                    let warm = vec![0.0f32; 8_000];
+                    let _ = session.run(&warm, &RunOptions::default());
+                }
+
+                let load_ms = t0.elapsed().as_millis() as u64;
+                Ok(LoadedModel {
+                    id: model_id.to_string(),
+                    name: display_name.clone(),
+                    architecture: arch,
+                    backend: backend_name,
+                    backend_pref: pref,
+                    fallback_reason,
+                    device_name: dev_name,
+                    is_gpu,
+                    model,
+                    session,
+                    load_ms,
+                    accepts_hint,
+                    supports_vocab_bias,
+                    supports_prompt,
+                })
+            }));
+            match res {
+                Ok(inner) => inner,
+                Err(p) => Err(format!(
+                    "Model loader panicked ({backend:?}): {}",
+                    panic_payload_msg(p)
+                )),
             }
+        };
 
-            let load_ms = t0.elapsed().as_millis() as u64;
-            Ok(LoadedModel {
-                id: model_id.to_string(),
-                name: display_name,
-                architecture: arch,
-                backend: backend_name,
-                device_name: dev_name,
-                is_gpu,
-                model,
-                session,
-                load_ms,
-                accepts_hint,
-                supports_vocab_bias,
-                supports_prompt,
-            })
-        }));
-
-        let loaded_model = match load_res {
-            Ok(Ok(m)) => m,
-            Ok(Err(msg)) => {
-                self.set_error(msg.clone());
-                return Err(msg);
+        let loaded_res = match pref {
+            BackendPreference::Cpu => try_backend(Backend::Cpu, None),
+            BackendPreference::Gpu => {
+                if !is_vulkan_compiled() {
+                    Err("This binary was not built with Vulkan GPU support.".into())
+                } else {
+                    try_backend(Backend::Vulkan, None)
+                }
             }
-            Err(p) => {
-                let msg = format!("Model loader panicked: {}", panic_payload_msg(p));
+            BackendPreference::Auto => {
+                if !is_vulkan_compiled() {
+                    try_backend(
+                        Backend::Cpu,
+                        Some("Binary built without Vulkan GPU support".into()),
+                    )
+                } else {
+                    match try_backend(Backend::Auto, None) {
+                        Ok(m) => Ok(m),
+                        Err(gpu_err) => {
+                            tracing::warn!(
+                                "ASR GPU/Auto load failed, retrying explicitly on CPU: {gpu_err}"
+                            );
+                            try_backend(
+                                Backend::Cpu,
+                                Some(format!("Fell back to CPU: {gpu_err}")),
+                            )
+                        }
+                    }
+                }
+            }
+        };
+
+        let loaded_model = match loaded_res {
+            Ok(m) => m,
+            Err(msg) => {
                 self.set_error(msg.clone());
                 return Err(msg);
             }

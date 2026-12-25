@@ -59,7 +59,7 @@ use engine_native_win::{
     pick_media_file_interactive, probe_local_hardware, set_autostart_enabled,
     set_system_audio_ducking, AppAwareRule, HardwareProfile, ProviderCredential, SecureVault,
 };
-use engine_storage::{render_markdown, render_srt, SeaVoiceStore};
+use engine_storage::{render_ass, render_markdown, render_srt_opts, SeaVoiceStore};
 use features::{load_persisted_settings, save_persisted_settings};
 use futures_util::stream::Stream;
 use parking_lot::Mutex;
@@ -427,6 +427,8 @@ pub struct DaemonState {
     pub failover_hops: AtomicU64,
     pub live_state_seq: AtomicU64,
     pub watchdog: WatchdogState,
+    pub diarizer: Arc<engine_diarize::SpeakerEmbedder>,
+    pub diarize_clusterer: Mutex<engine_diarize::SessionClusterer>,
     pub last_speech_epoch: AtomicU64,
     /// Last finalized local ASR inference time in ms (drives adaptive CPU partial gating).
     pub last_asr_elapsed_ms: AtomicU64,
@@ -508,6 +510,9 @@ impl DaemonState {
         let vault_v2 = Arc::new(engine_providers::VaultV2::open(&data_dir));
         let catalog = Arc::new(engine_providers::CatalogStore::open(&data_dir, None));
         let oauth = Arc::new(engine_providers::OAuthManager::new());
+        let init_sens = engine_diarize::ClusterSensitivity::from_mode_str(
+            &init_pipe.diarization_sensitivity,
+        );
         let state = Arc::new(Self {
             vault: SecureVault::new(data_dir.join("vault.json")),
             vault_v2,
@@ -574,6 +579,8 @@ impl DaemonState {
             failover_hops: AtomicU64::new(0),
             live_state_seq: AtomicU64::new(0),
             watchdog,
+            diarizer: Arc::new(engine_diarize::SpeakerEmbedder::new()),
+            diarize_clusterer: Mutex::new(engine_diarize::SessionClusterer::new(None, init_sens)),
             last_speech_epoch: AtomicU64::new(0),
             last_asr_elapsed_ms: AtomicU64::new(0),
             last_translate_ms: AtomicU64::new(0),
@@ -604,13 +611,10 @@ impl DaemonState {
         if let Some(warn_msg) = prereq["warning_message"].as_str() {
             state.log_event(
                 "info",
-                "vulkan-sdk",
+                "runtime",
                 warn_msg.to_string(),
-                Some(format!(
-                    "Official SDK: {}",
-                    live_pro::VULKAN_SDK_OFFICIAL_PAGE
-                )),
-                Some("Open Local AI → Prerequisites to manage GPU & runtime setup.".into()),
+                None,
+                Some("Open Settings → Local AI to inspect Runtime & Hardware status.".into()),
             );
         }
 
@@ -795,11 +799,12 @@ impl DaemonState {
                 } else {
                     2.5
                 };
-                let _ = self.store.lock().add_entry(
+                let _ = self.store.lock().add_entry_with_speaker_id(
                     session_id,
                     unix_now(),
                     dur,
                     &line.speaker,
+                    engine_storage::parse_speaker_id(&line.speaker),
                     &line.lang,
                     &line.original,
                     &line.translation,
@@ -958,6 +963,7 @@ impl DaemonState {
                 session_id: sid.unwrap_or(0),
                 ts: base_ts + (i as f64) * 3.0,
                 dur: 2.5,
+                speaker_id: engine_storage::parse_speaker_id(&l.speaker),
                 speaker: l.speaker,
                 lang: l.lang,
                 original: l.original,
@@ -1200,6 +1206,24 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/publish", post(api_publish))
         .route("/api/events", get(api_events))
         .route("/api/sessions", get(api_sessions))
+        .route("/api/sessions/prune", post(api_sessions_prune))
+        .route(
+            "/api/sessions/{id}",
+            axum::routing::patch(api_session_rename).delete(api_session_delete),
+        )
+        .route(
+            "/api/sessions/{id}/voice-data",
+            delete(api_session_voice_data_delete),
+        )
+        .route("/api/sessions/{id}/speakers", get(api_session_speakers))
+        .route(
+            "/api/sessions/{id}/speakers/{speaker_id}",
+            axum::routing::patch(api_session_speaker_update),
+        )
+        .route(
+            "/api/sessions/{id}/speakers/merge",
+            post(api_session_speakers_merge),
+        )
         .route("/api/sessions/{id}/export", get(api_session_export))
         .route("/api/search", get(api_search))
         .route("/api/app-rules", get(api_app_rules))
@@ -1288,10 +1312,6 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/models/installed", get(api_models_installed))
         .route("/api/models/catalog", get(api_models_catalog))
         .route("/api/models/download", post(api_models_download))
-        .route(
-            "/api/models/install-runtime",
-            post(api_models_install_runtime),
-        )
         .route("/api/models/cancel/{id}", post(api_models_cancel))
         .route("/api/models/progress", get(api_models_progress))
         .route("/api/audio/duck", post(api_audio_duck))
@@ -1312,10 +1332,9 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/models/custom/{id}", delete(api_models_delete_custom))
         .route("/api/system/prereqs", get(api_system_prereqs))
         .route(
-            "/api/system/install-vulkan",
-            post(api_system_install_vulkan),
+            "/api/system/verify-runtime",
+            post(api_system_verify_runtime),
         )
-        .route("/api/system/install-vad", post(api_system_install_vad))
         .route("/api/translate/benchmark", post(api_translate_benchmark))
         .route("/api/system/memory", get(api_system_memory))
         .route("/api/system/watchdog", get(watchdog::api_system_watchdog))
@@ -1340,6 +1359,7 @@ pub fn clear_live_subtitles(st: &DaemonState) {
     st.translation_cache.lock().clear();
     st.live_pending.lock().clear();
     st.live_dispatch_seq.lock().clear();
+    st.diarize_clusterer.lock().reset(st.capture.lock().active_session_id);
     st.bump_live_reset_gen();
     let _ = st.tx.send(LiveSubtitleLine {
         id: 0,

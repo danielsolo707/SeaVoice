@@ -29,6 +29,7 @@ interface Props {
   pipeSummary?: PipelineConfig | null
   onPipelineChanged?: (cfg: PipelineConfig) => void
   onLocalStatusChanged?: (info: { online: boolean; starting: boolean }) => void
+  onOpenRuntimeSettings?: () => void
   onToast: (msg: string) => void
 }
 
@@ -422,6 +423,21 @@ export function ComputeHubWorkspace(props: Props) {
       <Show when={effectiveTier() === "local"}>
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-hex-stack">
+            <Show when={props.onOpenRuntimeSettings}>
+              <div class="sv-row sv-space" style={{ "padding-inline": "2px" }}>
+                <span class="sv-muted" style={{ "font-size": "12px" }}>
+                  {props.t("rt_llama_bundled_desc")}
+                </span>
+                <button
+                  type="button"
+                  class="sv-link-btn"
+                  onClick={() => props.onOpenRuntimeSettings?.()}
+                >
+                  {props.t("rt_manage_in_settings")} ›
+                </button>
+              </div>
+            </Show>
+
             <LocalProvidersPanel
               t={props.t}
               onToast={props.onToast}
@@ -451,51 +467,22 @@ export function ComputeHubWorkspace(props: Props) {
                 <div class="sv-group-card">
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
-                      <strong>{props.t("hub_llama_title")}</strong>
-                      <span class="sv-muted">{props.t("hub_llama_desc")}</span>
-                      <Show
-                        when={
-                          dlProgress()["llama-server"]?.stage === "downloading" ||
-                          dlProgress()["llama-server"]?.stage === "verifying"
-                        }
-                      >
-                        <div class="sv-meter sv-meter--slim" style={{ "margin-top": "4px" }}>
-                          <div
-                            class="sv-meter__fill"
-                            style={{ width: `${Math.max(4, dlProgress()["llama-server"]!.percent)}%` }}
-                          />
-                        </div>
-                      </Show>
+                      <div class="sv-row" style={{ gap: "7px" }}>
+                        <strong>{props.t("hub_llama_title")}</strong>
+                        <span class="sv-mini-tag is-green">✓ {props.t("rt_bundled")}</span>
+                      </div>
+                      <span class="sv-muted">{props.t("rt_llama_bundled_desc")}</span>
                     </div>
-                    <Show
-                      when={
-                        dlProgress()["llama-server"]?.stage === "downloading" ||
-                        dlProgress()["llama-server"]?.stage === "verifying"
-                      }
-                      fallback={
+                    <Show when={props.onOpenRuntimeSettings}>
+                      <div class="sv-list-row__action">
                         <button
                           type="button"
-                          class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
-                          onClick={async () => {
-                            const r = await daemon.installRuntime("llama-server")
-                            props.onToast(
-                              r.ok
-                                ? "Downloading official llama-server Vulkan binary..."
-                                : (r.data?.error ?? "Daemon offline"),
-                            )
-                          }}
+                          class="sv-link-btn"
+                          onClick={() => props.onOpenRuntimeSettings?.()}
                         >
-                          {props.t("hub_llama_install")}
+                          {props.t("rt_manage_in_settings")} ›
                         </button>
-                      }
-                    >
-                      <button
-                        type="button"
-                        class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
-                        onClick={() => void daemon.modelCancel("llama-server")}
-                      >
-                        {props.t("hub_cancel")}
-                      </button>
+                      </div>
                     </Show>
                   </div>
 

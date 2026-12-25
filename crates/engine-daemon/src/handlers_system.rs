@@ -77,6 +77,7 @@ pub(crate) async fn api_llm_status(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
+    let llama_path = discover_llama_server(&st.data_dir);
     let mut mgr = st.llm_mgr.lock();
     let running = mgr.is_running();
     Json(json!({
@@ -84,7 +85,10 @@ pub(crate) async fn api_llm_status(
         "running": running,
         "port": mgr.port(),
         "model_id": mgr.model_id,
-        "llama_server_found": discover_llama_server(&st.data_dir).is_some(),
+        "ngl": mgr.active_ngl,
+        "fallback_reason": mgr.fallback_reason,
+        "llama_server_found": llama_path.is_some(),
+        "llama_server_path": llama_path.map(|p| p.to_string_lossy().into_owned()),
     }))
     .into_response()
 }
@@ -119,12 +123,41 @@ pub(crate) async fn api_llm_start(
             }
         }
     };
-    let res = st.llm_mgr.lock().start(&st.data_dir, &req.model_id, &path);
+    let device_mode = st.pipeline_cfg.lock().compute_device_mode.clone();
+    let hw = st
+        .hardware_cache
+        .lock()
+        .as_ref()
+        .map(|(_, h)| h.clone())
+        .unwrap_or_else(probe_local_hardware);
+    let data_dir = st.data_dir.clone();
+    let model_id = req.model_id.clone();
+    let st_bg = st.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let mut mgr = st_bg.llm_mgr.lock();
+        let port = mgr.start_with_mode(
+            &data_dir,
+            &model_id,
+            &path,
+            &device_mode,
+            hw.has_vulkan,
+            hw.vram_free_mb,
+        )?;
+        Ok::<(u16, Option<i32>, Option<String>), String>((
+            port,
+            mgr.active_ngl,
+            mgr.fallback_reason.clone(),
+        ))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("llama-server start task failed: {e}")));
     match res {
-        Ok(port) => Json(json!({
+        Ok((port, ngl, fallback_reason)) => Json(json!({
             "ok": true,
             "model_id": req.model_id,
             "port": port,
+            "ngl": ngl,
+            "fallback_reason": fallback_reason,
             "base_url": format!("http://127.0.0.1:{port}/v1"),
         }))
         .into_response(),

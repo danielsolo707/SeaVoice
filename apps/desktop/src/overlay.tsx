@@ -14,6 +14,7 @@ import {
   type ThemeId,
 } from "@seavoice/sea-glass-kit"
 import { closeStalePartials, pruneExpiredCues, wrapCueText } from "@seavoice/protocol"
+import { parseSpeakerId, speakerColorSlot } from "./lib/speakers.js"
 import {
   DEFAULT_OVERLAY_PREFS,
   daemon,
@@ -689,9 +690,16 @@ function FloatingOverlay() {
       <Show when={prefs().overlay_style === "cinema"}>
         <div class="sv-cinema-stage" data-tauri-drag-region>
           <Show when={latestLine()}>
-            {(line) => (
+            {(line) => {
+              const sid = () => parseSpeakerId(line().speaker)
+              const accentStyle = () =>
+                sid() != null
+                  ? { "border-inline-start": `3px solid ${speakerColorSlot(sid()).accentVar}`, "padding-inline-start": "12px" }
+                  : undefined
+              return (
               <div
                 class={`sv-cinema-glass ${prefs().swap_order ? "is-swapped" : ""}`}
+                style={accentStyle()}
                 data-tauri-drag-region
               >
                 <Show when={showOriginal() && line().original}>
@@ -713,7 +721,8 @@ function FloatingOverlay() {
                   </For>
                 </Show>
               </div>
-            )}
+              )
+            }}
           </Show>
         </div>
       </Show>
@@ -745,8 +754,16 @@ function FloatingOverlay() {
                 <For each={visibleStreamLines()}>
                   {(line, idx) => {
                     const isLatest = () => idx() === visibleStreamLines().length - 1
+                    const sid = () => parseSpeakerId(line.speaker)
                     return (
-                      <article class={`sv-stream-card ${isLatest() ? "is-latest" : ""} ${prefs().swap_order ? "is-swapped" : ""}`}>
+                      <article
+                        class={`sv-stream-card ${isLatest() ? "is-latest" : ""} ${prefs().swap_order ? "is-swapped" : ""}`}
+                        style={
+                          sid() != null
+                            ? { "border-inline-start": `3px solid ${speakerColorSlot(sid()).accentVar}` }
+                            : undefined
+                        }
+                      >
                         <Show when={showOriginal() && line.original}>
                           <div class="sv-stream-meta">
                             <span class="sv-stream-lang">{(line.lang || "AUTO").toUpperCase()}</span>

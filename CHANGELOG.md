@@ -2,7 +2,23 @@
 
 All notable changes to **SeaVoice** are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-25 — Pre-Bundled Vulkan & Local Runtimes, Per-Session Speaker Separation & Session History
+
+### Zero-Prerequisite Release Bundling & Smart GPU → CPU Fallback
+- **Default Vulkan Release builds**: added `vulkan` and `cuda` features to `apps/cli/Cargo.toml`, updated `scripts/package-release.ps1` (`-Backend vulkan|cpu`, default `vulkan`, relative-path `SHA256SUMS.txt`), and updated `.github/workflows/ci.yml` to verify both CPU and `--features vulkan` builds (exporting `VULKAN_SDK`, `Bin`, and `LIB` for `vulkan-1.lib`). End users need zero Vulkan SDK installation.
+- **Pre-bundled local runtimes (`scripts/fetch-bundled-runtimes.ps1`)**: pins and verifies SHA-256 / SHA-512 checksums for `llama-server b13710` (with `ggml-vulkan.dll` + all `ggml-cpu-*.dll` backends), `silero-vad-v6.2-F32.gguf`, `ONNX Runtime DirectML 1.24.4` (`onnxruntime.dll`), and `WeSpeaker ResNet34-LM` (`speaker-embed.onnx`), with resume-safe `-C - --retry 5` downloads.
+- **Executable-relative discovery & automatic fallback**: added `resolve_bundled_runtime_root()` / `resolve_bundled_file()` in `engine-local-models`; `transcribe.cpp` (`BackendPreference::Auto|Gpu|Cpu`) explicitly retries on `Backend::Cpu` when GPU/Vulkan fails; `llama-server` tries `-ngl 99` and retries once on `-ngl 0` (CPU) if startup exits early.
+- **Removed all in-app prerequisite downloaders**: deleted `/api/system/install-vulkan`, `/api/system/install-vad`, `/api/models/install-runtime`, and all LunarG SDK / VAD / `llama-server` download UI buttons. Added `POST /api/system/verify-runtime`.
+- **Runtime & Hardware moved exclusively to Settings**: extracted `RuntimeHardwareSection.tsx` inside `SettingsModal` (`local` tab), keeping `ComputeHubWorkspace` clean with a direct link to Settings.
+
+### Per-Session Speaker Separation (`crates/engine-diarize`)
+- **New `engine-diarize` crate**: pure-Rust Kaldi-compatible 80-bin log-Mel `fbank` + CMN (`f64` DC removal), multi-prototype online clustering scoped strictly to `session_id` (no names, no global memory, max 5 prototypes/speaker & 16 speakers/session, `1.5s`/`1.8s` VAD speech gates, hysteresis against drift, `> 4.5s` two-window overlap check), and `ort 2.0.0-rc.15` `load-dynamic` wrapper using VRAM-aware `DirectML GPU -> CPU` (~15 ms steady-state on GPU).
+- **Translation & cache integration**: runs in parallel with ASR on finalized `Them` segments (250 ms timeout, never blocks subtitles), injects `[Speaker N]` tags into `OrderedContextBuffer`, guards optional per-session gender hints inside `<<<SPEAKERS_JSON ...>>>`, strips leaked `[Speaker N]` / `[گوینده N]` / `[说话人 N]` prefixes in `clean_subtitle_translation`, and separates `translation_cache_key_with_speaker`.
+- **Minimal UI**: Movie Glass Overlay and `OBS_HTML` show only a subtle colored side bar per speaker; `LiveWorkspace` adds a compact `Speaker N` popover with **Merge** and optional session-only **Pronoun hint (`Auto / Female / Male`)** defaulting to `Auto`. Localized across EN / FA (RTL) / ZH.
+
+### Session History Tab in `SettingsModal`
+- **SQLite schema & APIs (`engine-storage` / `engine-daemon`)**: added `entries.speaker_id`, `session_speakers`, and `session_speaker_prototypes` (`ON DELETE CASCADE`, normalized vectors only — no raw audio). Added `PATCH/DELETE /api/sessions/{id}`, `POST /api/sessions/prune`, `GET /api/sessions/{id}/speakers`, `PATCH /api/sessions/{id}/speakers/{speaker_id}`, `POST /api/sessions/{id}/speakers/merge`, `DELETE /api/sessions/{id}/voice-data`, and `?speakers=1` on session export.
+- **Unified Settings → `Sessions` tab**: built `SessionHistorySection.tsx` with FTS5 full-text search, active-session delete lock, inline rename, empty-session and >30d voice-data pruning, speaker chips (`filter` / `Merge` / `Auto|Female|Male`), and `SRT/VTT/ASS/JSONL/TXT/MD` export; retired the duplicate History modal in `LiveWorkspace`.
 
 ### Live Routing, Pronoun Repair & Fallback UX Fixes
 - **Fallback chain deletion & sync**: `api_pipeline_set`, `SettingsModal`, and `ComputeHubWorkspace` now keep legacy `fallback_provider_id`/`fallback_model` synchronized with `fallback_chain[0]` (or `null` when empty), so deleting the last fallback hop no longer resurrects it.

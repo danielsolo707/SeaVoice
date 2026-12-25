@@ -3,7 +3,11 @@
   Package SeaVoice optimized Windows x64 portable release bundle (desktop + CLI).
 #>
 param(
-  [string]$Version = "0.2.0",
+  [string]$Version = "0.3.0",
+  [ValidateSet("vulkan", "cpu")]
+  [string]$Backend = "vulkan",
+  [string]$RuntimeDir = "",
+  [switch]$SkipFetchRuntimes,
   [string]$SignThumbprint = "",
   [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
@@ -73,8 +77,47 @@ Assert-VersionMatch "apps/desktop/src-tauri/tauri.conf.json version" $tauriConf.
 
 $DesktopExe = Join-Path $Root "target\release\seavoice-desktop.exe"
 $CliExe = Join-Path $Root "target\release\seavoice.exe"
+$BuildHint = if ($Backend -eq "vulkan") {
+  "cargo build --release -p seavoice-cli -p seavoice-desktop --features vulkan"
+} else {
+  "cargo build --release -p seavoice-cli -p seavoice-desktop"
+}
 if (-not (Test-Path $DesktopExe) -or -not (Test-Path $CliExe)) {
-  throw "Release binaries missing. Run: cargo build --release -p seavoice-cli -p seavoice-desktop"
+  throw "Release binaries missing. Run: $BuildHint"
+}
+
+if ($Backend -eq "vulkan") {
+  $hasGlslc = $false
+  if ($env:VULKAN_SDK -and (Test-Path (Join-Path $env:VULKAN_SDK "Bin\glslc.exe"))) {
+    $hasGlslc = $true
+  } elseif (Get-Command glslc.exe -ErrorAction SilentlyContinue) {
+    $hasGlslc = $true
+  }
+  if (-not $hasGlslc) {
+    Write-Warning "VULKAN_SDK/glslc.exe not detected in environment; ensure binaries were built with: $BuildHint"
+  }
+}
+
+if ([string]::IsNullOrWhiteSpace($RuntimeDir)) {
+  $RuntimeDir = Join-Path $Root "build-cache\runtime"
+}
+if (-not $SkipFetchRuntimes) {
+  & (Join-Path $PSScriptRoot "fetch-bundled-runtimes.ps1") -OutDir $RuntimeDir
+  if ($LASTEXITCODE -ne 0) {
+    throw "fetch-bundled-runtimes.ps1 failed (exit $LASTEXITCODE)"
+  }
+}
+$requiredRuntimeFiles = @(
+  "llama-server\llama-server.exe",
+  "models\silero-vad-v6.2-F32.gguf",
+  "diarize\onnxruntime.dll",
+  "diarize\speaker-embed.onnx"
+)
+foreach ($reqRel in $requiredRuntimeFiles) {
+  $reqPath = Join-Path $RuntimeDir $reqRel
+  if (-not (Test-Path $reqPath)) {
+    throw "Missing required bundled runtime file: $reqPath (run scripts\fetch-bundled-runtimes.ps1)"
+  }
 }
 
 if (-not (Test-Path $DistRoot)) {
@@ -105,6 +148,12 @@ $OutDesktop = Join-Path $BundleDir "SeaVoice.exe"
 $OutCli = Join-Path $BundleDir "seavoice-cli.exe"
 Copy-Item $DesktopExe $OutDesktop
 Copy-Item $CliExe $OutCli
+
+# Bundle pre-verified local runtimes (llama-server + Silero VAD v6.2 + future diarize) next to SeaVoice.exe.
+$OutRuntime = Join-Path $BundleDir "runtime"
+New-Item -ItemType Directory -Force -Path $OutRuntime | Out-Null
+Copy-Item -Path (Join-Path $RuntimeDir "*") -Destination $OutRuntime -Recurse -Force
+Write-Host "Bundled runtimes from $RuntimeDir -> $OutRuntime"
 
 function Get-CrtDllSourceDirs {
   $roots = New-Object System.Collections.Generic.List[string]
@@ -211,7 +260,7 @@ start "" "%~dp0SeaVoice.exe"
    - Starts the native Sea Glass desktop UI, System Tray icon, Floating Click-Through Glass Overlay, and embedded Rust Engine Daemon automatically (`http://127.0.0.1:8787`).
 2. **Live Translation**: Open **Live**, pick source/target languages, and click **Start Listening**.
 3. **Cloud Providers (341 providers / 11,957 models)**: Open **Compute & Models -> Cloud APIs** to browse the embedded models.dev v2 catalog, connect with API keys or OAuth 2.0 presets, manage multiple accounts in the Windows DPAPI Vault v2, and configure usage budgets / Privacy Mode.
-4. **Local Models**: Open **Compute & Models** to download a pinned GGUF speech model or connect LM Studio / llama-server.
+4. **Local Models (Zero Prerequisites)**: Vulkan GPU acceleration, `llama-server` (direct local LLM runner without LM Studio), and Silero VAD v6.2 are **pre-bundled** inside this release (`runtime/`). Open **Compute & Models** only to download optional speech/translation models.
 5. **OBS Studio Subtitles**: Add `http://127.0.0.1:8787/` as a Browser Source in OBS, or scan the QR code from your phone on LAN.
 6. **AI Agent MCP Integration**: Configure `seavoice-cli.exe mcp` in Claude Desktop, Cursor, or Antigravity for read-only BM25 transcript search.
 "@ | Set-Content -Encoding UTF8 (Join-Path $BundleDir "README-QUICKSTART.md")
@@ -224,7 +273,11 @@ $shippedFiles += $ZipPath
 $sumLines = @()
 foreach ($f in $shippedFiles) {
   $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
-  $rel = Split-Path -Leaf $f
+  if ($f.StartsWith($BundleDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+    $rel = $f.Substring($BundleDir.Length).TrimStart('\', '/').Replace('\', '/')
+  } else {
+    $rel = Split-Path -Leaf $f
+  }
   $sumLines += "$h  $rel"
 }
 $sumLines | Set-Content -Encoding ASCII $ChecksumsPath

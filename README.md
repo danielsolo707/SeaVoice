@@ -4,9 +4,9 @@
 
 # SeaVoice
 
-### Pure-Rust Real-Time Live Subtitle Translation · Native `transcribe.cpp` · 21 Pinned GGUF Models · Movie Glass Overlay
+### Pure-Rust Real-Time Live Subtitle Translation · Bundled Vulkan GPU, `llama-server` & Per-Session Speaker Separation · Movie Glass Overlay
 
-**A fast, focused Windows desktop live-translation studio built with Rust, Tauri v2, SolidJS, authentic [Sea Glass UI](https://github.com/danielsolo707/sea-glass-ui), pure-Rust [`transcribe.cpp`](https://github.com/anomalyco/transcribe.cpp) + Silero VAD v6.2 (zero Python runtime!), headless LM Studio auto-connect, and a 341-provider cloud catalog with OAuth, multi-account DPAPI Vault v2 & usage budgets.**
+**A fast, zero-prerequisite Windows desktop live-translation studio built with Rust, Tauri v2, SolidJS, authentic [Sea Glass UI](https://github.com/danielsolo707/sea-glass-ui), pre-bundled Vulkan-accelerated [`transcribe.cpp`](https://github.com/anomalyco/transcribe.cpp) + Silero VAD v6.2 + `llama-server` + `WeSpeaker ResNet34-LM` per-session diarization (zero Python runtime, zero prerequisite downloads!), headless LM Studio auto-connect, and a 341-provider cloud catalog with OAuth, multi-account DPAPI Vault v2 & usage budgets.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-45c9c1.svg?style=flat-square)](LICENSE)
 [![Engine: Pure Rust](https://img.shields.io/badge/Speech%20Engine-transcribe.cpp%20(Pure%20Rust)-e5845e.svg?style=flat-square)](crates/engine-transcribe/)
@@ -14,7 +14,7 @@
 [![Platform: Windows 11](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-4b7ec4.svg?style=flat-square)](#quick-start)
 [![Python Required](https://img.shields.io/badge/Python%20Required-Zero-2ea87e.svg?style=flat-square)](#pure-rust-speech-engine)
 
-[Highlights](#-why-seavoice) · [Pure-Rust Speech Engine](#-pure-rust-speech-engine) · [Movie Glass Overlay](#-movie-glass-overlay--live-pipeline) · [Architecture](#-architecture) · [Quick Start](#-quick-start) · [Vulkan GPU Setup](#-optional-vulkan-gpu-acceleration)
+[Highlights](#-why-seavoice) · [Pure-Rust Speech Engine](#-pure-rust-speech-engine) · [Movie Glass Overlay](#-movie-glass-overlay--live-pipeline) · [Architecture](#-architecture) · [Quick Start](#-quick-start) · [Bundled Runtimes & Vulkan GPU](#-bundled-runtimes--vulkan-gpu-fallback)
 
 </div>
 
@@ -37,15 +37,16 @@ Most live subtitle apps either force you into slow Python/Electron bundles eatin
 
 **SeaVoice focuses 100% on Live Translate** with a pure-Rust engine (`crates/engine-transcribe`) and a calm, tactile **Sea Glass UI**:
 
-| Capability | SeaVoice (`v0.2.0` Pure-Rust Focus) | Typical Electron / Python Tools |
+| Capability | SeaVoice (`v0.3.0` Zero-Prerequisite Release) | Typical Electron / Python Tools |
 |---|---|---|
-| **Speech Recognition Engine** | **In-process Rust `transcribe.cpp` + `Silero VAD v6.2`** *(zero Python!)* | External Python / PyTorch subprocess |
+| **Speech Recognition Engine** | **In-process Rust `transcribe.cpp` (Vulkan GPU → CPU auto-fallback) + bundled `Silero VAD v6.2`** *(zero Python!)* | External Python / PyTorch subprocess |
+| **Speaker Separation** | **Bundled `WeSpeaker ResNet34-LM` (`engine-diarize`, DirectML GPU → CPU)** · strictly **per-session** (`Speaker 1/2/3`, no names, no global memory) · `Merge` + optional `Auto/Female/Male` pronoun hint | Heavy Python `pyannote` or none |
 | **Model Integrity & Catalog** | **21 pinned Hex GGUF models** + SHA-256 receipts + resumable `.gguf.partial` | Unverified HF snapshots |
 | **Local Cache Interop** | **Read-only reuse of `%LOCALAPPDATA%\hex\models\`** + HF cache scan + `Add model file...` | Duplicate multi-GB downloads |
-| **Local LLM Translation** | **Headless LM Studio auto-start & auto-load** (`lms`) + Ollama / `llama-server` | Manual server setup |
+| **Local LLM Translation** | **Pre-bundled `llama-server` (`b13710`, Vulkan + CPU)** for direct local GGUFs + headless LM Studio (`lms`) / Ollama | Manual server setup or in-app runtime downloaders |
 | **Cloud Translation / ASR** | **341 providers / 11,957 models** (embedded models.dev v2 catalog) · multi-account **DPAPI Vault v2** · OAuth presets · custom endpoints | Single vendor lock-in |
 | **Right-to-Left (Persian/Arabic)** | **First-class native RTL + BiDi** (`Vazirmatn` + `dir="auto"`) | Broken punctuation / LTR only |
-| **GPU Prerequisite UX** | **In-app Vulkan SDK probe, warning, resumable LunarG downloader & `winget` launcher** | Cryptic build/runtime failures |
+| **GPU & Runtime UX** | **Pre-bundled in the Release zip** — zero in-app SDK/runtime downloads, managed solely under **Settings → Local AI (`Runtime & Hardware`)** | Cryptic SDK installers / broken runtime downloads |
 
 ---
 
@@ -68,7 +69,9 @@ Inspired by and directly matching [**Hex**](https://github.com/anomalyco/hex)'s 
 - **Per-App Windows Audio Gate (`CoreAudio`)**: Target a specific app (`vlc.exe`, `chrome.exe`, etc.) alongside WASAPI loopback capture, progressive/adaptive silence splitting, backtrack valley splitting, hot-swap watchdog, and dBFS + Peak-Hold metering.
 - **Non-Blocking Streaming Translation**: Parallel async dispatcher (semaphore 3) with SSE token-by-token streaming, dialogue `context_turns`, LRU translation cache, `detect_repetition_loop` protection, 4 prompt presets (`Anime/Movies`, `Daily`, `Esports`, `Technical`) + custom system prompt, and a streaming fallback provider chain with per-route cooldowns — temporary failover first, and auto-promotion of the working fallback to primary after 4 consecutive primary failures (the old primary is demoted to the end of the chain). Switching models mid-session re-dispatches queued/in-flight lines under the new config, and pronoun-gender fidelity repairs ASR `tā` (他/她) errors so women are not translated as "him".
 - **Floating Movie Glass Overlay**: Translucent frosted glass synced live with `Sea` / `Dune` / `Mineral` rooms and `Day` / `Dusk` mode, click-through lock, `Swap Order`, custom colors, geometry persistence, `Reset Position`, and global Windows hotkeys (`Ctrl+Alt+P/L/H/M/C`).
-- **Session Tools**: Live search, Favorites (`★`), **AI Summary**, **History** browser, **Export (`SRT`, `VTT`, `JSONL`, `TXT`)**, automatic transcript bundle save on stop, **OBS Browser Source (SSE)**, **LAN SVG QR Companion**, and **AnkiConnect v6**.
+- **Per-Session Speaker Separation (`crates/engine-diarize`)**: Runs bundled `WeSpeaker ResNet34-LM` (`onnxruntime.dll` DirectML 1.24.4, ~15 ms steady-state on GPU with VRAM-aware CPU fallback) in parallel with ASR on finalized utterances. Clusters are strictly **per-session** in SQLite (`ON DELETE CASCADE`, vectors only — never raw audio), reset on every new session, and require zero character naming. Click any `Speaker N` badge in **Live** to **Merge** split clusters or set an optional session-only **Pronoun hint (`Auto / Female / Male`)**; the **Movie Glass Overlay** and **OBS Browser Source** show only a subtle colored side bar per speaker.
+- **Session History (`Settings → Sessions`)**: Unified history tab inside Settings with FTS5 full-text search across sessions, inline rename, cascade delete (locked while active), empty-session pruning, `Clear Voice Data` (>30d or per session), speaker chips with filtering/merge/pronoun hints, and multi-format export (`SRT`, `VTT`, `ASS`, `JSONL`, `TXT`, `MD` with optional `?speakers=1` labels).
+- **Session Tools**: Live search, Favorites (`★`), **AI Summary**, **Export**, automatic transcript bundle save on stop, **OBS Browser Source (SSE)**, **LAN SVG QR Companion**, and **AnkiConnect v6**.
 
 ---
 
@@ -77,23 +80,24 @@ Inspired by and directly matching [**Hex**](https://github.com/anomalyco/hex)'s 
 ```mermaid
 flowchart TB
     subgraph UI["Layer 1: Tauri v2 + SolidJS + Authentic Sea Glass UI"]
-        MAIN["Focused Studio Window\n(Live · Compute & Models · 6-Tab Settings + Ctrl+K Quick Switcher)"]
+        MAIN["Focused Studio Window\n(Live · Compute & Models · 7-Tab Settings incl. Sessions + Ctrl+K)"]
         PICKER["Hex-Style 21-Model Picker (Portal)\n(3-Col Compare · All 21 Models · Add model file... · Integrity)"]
-        OVL["Movie Glass Overlay\n(Draggable · Click-Through · Day/Dusk Sync · BiDi RTL)"]
+        OVL["Movie Glass Overlay\n(Draggable · Click-Through · Speaker Color Bar · BiDi RTL)"]
         WEB["OBS Browser Source (SSE) & LAN Mobile QR Companion"]
     end
 
     subgraph RUST["Layer 2: Native Rust Engine Daemon (Zero Python Runtime!)"]
         AUD["engine-audio (cpal WASAPI)\nLoopback + Mic · 16kHz Resampler · Adaptive VAD · Peak Meter"]
-        ASR["engine-transcribe (transcribe.cpp v0.6.0)\n21 Pinned GGUFs · Silero VAD v6.2 · GGUF Header Scanner · SHA-256 Downloader"]
+        DIA["engine-diarize (bundled WeSpeaker ResNet34-LM)\nDirectML GPU / CPU · Per-Session Multi-Prototype Clustering"]
+        ASR["engine-transcribe (transcribe.cpp v0.6.0, Vulkan -> CPU)\n21 Pinned GGUFs · Bundled Silero VAD v6.2 · SHA-256 Downloader"]
         CORE["engine-core\nLocalAgreement-2 · Consensus Lock · Hallucination Filter · Redactor"]
         PROV["engine-providers (models.dev v2 catalog)\n341 Providers · 11,957 Models · Multi-Account DPAPI Vault v2 · OAuth PKCE/Device · Budgets"]
         WIN["engine-native-win (Pure WinRT / COM / Win32)\nCoreAudio Per-App Sessions · Movie Hotkeys · DPAPI · Win32 Dialogs"]
-        DB["engine-storage\nSQLite WAL + FTS5 BM25 · Usage/Cost Ledger · SRT/VTT/JSONL/TXT Export · MCP stdio"]
+        DB["engine-storage\nSQLite WAL + FTS5 BM25 · Per-Session Speakers · Usage/Cost Ledger · MCP stdio"]
     end
 
     subgraph MESH["Layer 3: Translation Backends"]
-        T1["Local LLM\nHeadless LM Studio (lms) · Ollama · llama-server GGUF"]
+        T1["Local LLM\nBundled llama-server (Vulkan/CPU) · Headless LM Studio (lms) · Ollama"]
         T2["Cloud APIs (models.dev catalog)\n341 Providers · OAuth / API Keys · Automatic Fallback"]
     end
 
@@ -137,18 +141,31 @@ cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml
 .\target\debug\seavoice-desktop.exe
 ```
 
-**Release build:** Run `bun run build:ui` first (because `apps/desktop/src-tauri/build.rs` does not run `beforeBuildCommand` when calling `cargo build` directly), then `cargo build --release -p seavoice-cli -p seavoice-desktop`, and finally `.\scripts\package-release.ps1` to produce `dist-release\SeaVoice-vX.Y.Z-win64.zip` (desktop + CLI + bundled VC++ runtime DLLs) with `SHA256SUMS.txt` checksums.
+**Release build (Vulkan + pre-bundled runtimes):**
 
-### Optional Vulkan GPU Acceleration
+```powershell
+$env:VULKAN_SDK = "C:\VulkanSDK\1.4.370.0"
+$env:Path = "$env:VULKAN_SDK\Bin;$env:Path"
+$env:LIB = "$env:VULKAN_SDK\Lib;$env:LIB"
 
-Out of the box, `engine-transcribe` compiles cleanly for **CPU (Release/AVX2)** with zero SDK friction. If you have an NVIDIA / AMD / Intel GPU and want **Vulkan GPU-accelerated decoding**:
+bun run build:ui
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/fetch-bundled-runtimes.ps1
+cargo build --release -p seavoice-cli -p seavoice-desktop --features vulkan
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package-release.ps1 -Backend vulkan -SkipFetchRuntimes
+```
 
-1. Open **Compute & Models → Local → Status & Hardware**.
-2. SeaVoice automatically detects missing **Vulkan SDK (`glslc.exe`)** and displays an amber prerequisite banner with:
-   - **Download Vulkan SDK** (resumable official LunarG Windows installer download with PE magic check & **Run Installer** button),
-   - **winget** (opens `winget install --id KhronosGroup.VulkanSDK`), and
-   - **Official Page** (`https://vulkan.lunarg.com/sdk/home#windows`).
-3. After installing the SDK, rebuild with `--features engine-transcribe/vulkan`.
+This produces `dist-release\SeaVoice-vX.Y.Z-win64.zip` (`~79 MB`) containing `SeaVoice.exe`, `seavoice-cli.exe`, VC++ x64 runtime DLLs, and `runtime/` (`llama-server`, `Silero VAD v6.2`, `onnxruntime.dll` DirectML/CPU, and `speaker-embed.onnx`), plus `SHA256SUMS.txt` with relative-path SHA-256 hashes. Pass `-SignThumbprint <sha1>` when packaging with an Authenticode code-signing certificate.
+
+### Bundled Runtimes & Vulkan GPU Fallback
+
+Official portable releases are compiled with `--features vulkan` (shaders from `.cargo/config.toml` are embedded inside `SeaVoice.exe` and `seavoice-cli.exe`), so **end users never need to install the LunarG Vulkan SDK or download any runtime prerequisites inside the app**:
+
+- **ASR (`transcribe.cpp`):** `Auto` tries **Vulkan GPU** first (using the OS GPU driver's `vulkan-1.dll`) and explicitly retries on **CPU** if initialization fails.
+- **Built-in LLM (`llama-server` `b13710`):** Bundled under `runtime/llama-server/` with both `ggml-vulkan.dll` and all `ggml-cpu-*.dll` SIMD variants; tries GPU offload (`-ngl 99`) and retries once with `-ngl 0` (CPU) if startup fails.
+- **Silero VAD v6.2 (`1.2 MB`):** Bundled under `runtime/models/` and executed on CPU.
+- **Speaker Diarizer (`WeSpeaker ResNet34-LM`):** Bundled under `runtime/diarize/` (`onnxruntime.dll` 1.24.4 DirectML/CPU + `speaker-embed.onnx`); VRAM-aware `Auto` uses DirectML GPU when free VRAM `>= 1.5 GB` and no local LLM is occupying the GPU, otherwise runs on CPU.
+
+Manage device mode (`Auto (GPU → CPU)` / `GPU` / `CPU`), diarization toggle/sensitivity, and **Verify Runtime** exclusively under **Settings → Local AI (`Runtime & Hardware`)**.
 
 ---
 

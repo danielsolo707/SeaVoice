@@ -1062,9 +1062,14 @@ pub(crate) async fn api_asr_load(
     let eng = st.transcribe.clone();
     let ddir = st.data_dir.clone();
     let mid = model_id.clone();
-    let res = tokio::task::spawn_blocking(move || eng.load_model(&ddir, &mid))
-        .await
-        .unwrap_or_else(|e| Err(format!("Load thread failed: {e}")));
+    let pref = engine_transcribe::BackendPreference::from_mode_str(
+        &st.pipeline_cfg.lock().compute_device_mode,
+    );
+    let res = tokio::task::spawn_blocking(move || {
+        eng.load_model_with_preference(&ddir, &mid, pref, false)
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Load thread failed: {e}")));
 
     match res {
         Ok(status) => {
@@ -1389,16 +1394,15 @@ pub(crate) async fn api_local_bootstrap(
             pipe.asr_model.clone()
         };
 
-        if engine_transcribe::resolve_silero_vad_path(&st.data_dir).is_none() {
-            let cancel = Arc::new(AtomicBool::new(false));
-            let _ = engine_transcribe::download_silero_vad(&st.data_dir, &cancel, |_| {}).await;
-        }
         let eng = st.transcribe.clone();
         let ddir = st.data_dir.clone();
         let mid = chosen_asr.clone();
+        let pref = engine_transcribe::BackendPreference::from_mode_str(
+            &st.pipeline_cfg.lock().compute_device_mode,
+        );
         match tokio::task::spawn_blocking(move || {
             let _ = eng.ensure_vad(&ddir);
-            eng.load_model(&ddir, &mid)
+            eng.load_model_with_preference(&ddir, &mid, pref, false)
         })
         .await
         .unwrap_or_else(|e| Err(format!("ASR thread error: {e}")))
@@ -1412,6 +1416,8 @@ pub(crate) async fn api_local_bootstrap(
                     "vram_total_mb": hw.vram_total_mb,
                     "vram_free_mb": hw.vram_free_mb,
                     "backend": status.backend,
+                    "backend_requested": status.backend_requested,
+                    "fallback_reason": status.fallback_reason,
                     "is_gpu": status.is_gpu,
                     "vad_loaded": status.vad_loaded,
                     "asr_backends": ["transcribe-cpp", "silero-vad-v6.2"],
@@ -1562,144 +1568,4 @@ pub(crate) async fn api_local_bootstrap(
     .into_response()
 }
 
-#[derive(Deserialize)]
-pub(crate) struct InstallRuntimeReq {
-    pub(crate) runtime: String, // "htdemucs-weights" | "llama-server" | "musetalk-weights"
-}
 
-pub(crate) async fn api_models_install_runtime(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    Json(req): Json<InstallRuntimeReq>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    match req.runtime.as_str() {
-        "llama-server" => {
-            if let Some(prev) = st.download_cancels.lock().remove("llama-server") {
-                prev.store(true, Ordering::SeqCst);
-            }
-            let cancel = Arc::new(AtomicBool::new(false));
-            st.download_cancels
-                .lock()
-                .insert("llama-server".into(), cancel.clone());
-            // Query official GitHub ggml-org/llama.cpp latest release for Windows Vulkan x64 zip
-            let st_c = st.clone();
-            tokio::spawn(async move {
-                let _ = st_c.download_tx.send(DownloadProgress {
-                    model_id: "llama-server".into(),
-                    stage: "downloading".into(),
-                    bytes_done: 0,
-                    bytes_total: 100,
-                    percent: 5.0,
-                    message: "Fetching latest ggml-org/llama.cpp Windows Vulkan release...".into(),
-                });
-                let rel_url = "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest";
-                let asset_url = match st_c.http.get(rel_url).send().await {
-                    Ok(r) if r.status().is_success() => {
-                        r.json::<Value>().await.ok().and_then(|v| {
-                            v["assets"].as_array().and_then(|arr| {
-                                arr.iter().find_map(|a| {
-                                    let name = a["name"].as_str()?;
-                                    if name.contains("win-vulkan-x64") && name.ends_with(".zip") {
-                                        let url = a["browser_download_url"].as_str()?;
-                                        // GitHub publishes asset digests as
-                                        // "sha256:<hex>"; require it so the
-                                        // executable zip is hash-verified
-                                        // before extraction. No digest, no
-                                        // download.
-                                        let digest = a["digest"]
-                                            .as_str()?
-                                            .strip_prefix("sha256:")?
-                                            .to_string();
-                                        Some((url.to_string(), digest))
-                                    } else {
-                                        None
-                                    }
-                                })
-                            })
-                        })
-                    }
-                    _ => None,
-                };
-                let Some((url, expected_sha256)) = asset_url else {
-                    st_c.download_cancels.lock().remove("llama-server");
-                    let _ = st_c.download_tx.send(DownloadProgress {
-                        model_id: "llama-server".into(),
-                        stage: "error".into(),
-                        bytes_done: 0,
-                        bytes_total: 0,
-                        percent: 0.0,
-                        message: "Could not resolve llama.cpp GitHub release asset".into(),
-                    });
-                    return;
-                };
-                let zip_res = st_c
-                    .models
-                    .download_verified(
-                        "llama-server",
-                        &[url],
-                        "bin/llama-vulkan-win64.zip",
-                        Some(&expected_sha256),
-                        None,
-                        Some(&st_c.download_tx),
-                        Some(&cancel),
-                    )
-                    .await;
-                st_c.download_cancels.lock().remove("llama-server");
-                if let Ok((zip_path, _, _)) = zip_res {
-                    let bin_dir = st_c.data_dir.join("bin");
-                    let _ = std::fs::create_dir_all(&bin_dir);
-                    #[cfg(windows)]
-                    let extracted = {
-                        use std::os::windows::process::CommandExt;
-                        std::process::Command::new("tar")
-                            .args([
-                                "-xf",
-                                &zip_path.to_string_lossy(),
-                                "-C",
-                                &bin_dir.to_string_lossy(),
-                            ])
-                            .creation_flags(0x0800_0000)
-                            .status()
-                    };
-                    #[cfg(not(windows))]
-                    let extracted = std::process::Command::new("tar")
-                        .args([
-                            "-xf",
-                            &zip_path.to_string_lossy(),
-                            "-C",
-                            &bin_dir.to_string_lossy(),
-                        ])
-                        .status();
-                    if !matches!(extracted, Ok(st) if st.success()) {
-                        let _ = st_c.download_tx.send(DownloadProgress {
-                            model_id: "llama-server".into(),
-                            stage: "error".into(),
-                            bytes_done: 0,
-                            bytes_total: 0,
-                            percent: 0.0,
-                            message: "llama-server zip extraction failed".into(),
-                        });
-                        return;
-                    }
-                    let _ = st_c.download_tx.send(DownloadProgress {
-                        model_id: "llama-server".into(),
-                        stage: "installed".into(),
-                        bytes_done: 100,
-                        bytes_total: 100,
-                        percent: 100.0,
-                        message: format!("Extracted llama-server into {}", bin_dir.display()),
-                    });
-                }
-            });
-            Json(json!({ "ok": true, "started": "llama-server" })).into_response()
-        }
-        other => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": format!("Unknown runtime: {other}") })),
-        )
-            .into_response(),
-    }
-}

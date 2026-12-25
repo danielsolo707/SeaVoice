@@ -480,6 +480,57 @@ fn assign_kill_on_close_job(pid: u32) {
     }
 }
 
+/// Resolve SeaVoice's bundled `runtime/` directory (next to `SeaVoice.exe` in Release builds).
+/// Search order:
+/// 1. Explicit `SEAVOICE_RUNTIME_DIR` environment override
+/// 2. `<exe_dir>/runtime` (official portable Release layout)
+/// 3. In debug builds only: `<workspace>/build-cache/runtime` near the binary or cwd
+pub fn resolve_bundled_runtime_root() -> Option<PathBuf> {
+    if let Ok(env_dir) = std::env::var("SEAVOICE_RUNTIME_DIR") {
+        let p = PathBuf::from(env_dir.trim());
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let bundled = exe_dir.join("runtime");
+            if bundled.is_dir() {
+                return Some(bundled);
+            }
+            #[cfg(debug_assertions)]
+            {
+                let mut cur = Some(exe_dir);
+                for _ in 0..4 {
+                    let Some(dir) = cur else { break };
+                    let dev = dir.join("build-cache").join("runtime");
+                    if dev.is_dir() {
+                        return Some(dev);
+                    }
+                    cur = dir.parent();
+                }
+            }
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        if let Ok(cwd) = std::env::current_dir() {
+            let dev = cwd.join("build-cache").join("runtime");
+            if dev.is_dir() {
+                return Some(dev);
+            }
+        }
+    }
+    None
+}
+
+/// Resolve a relative file inside the bundled `runtime/` directory.
+pub fn resolve_bundled_file(rel_path: &str) -> Option<PathBuf> {
+    let root = resolve_bundled_runtime_root()?;
+    let candidate = root.join(rel_path);
+    candidate.is_file().then_some(candidate)
+}
+
 pub struct ManagedProcess {
     pub name: String,
     pub port: u16,

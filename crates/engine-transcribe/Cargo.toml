@@ -11,6 +11,7 @@ cuda = ["transcribe-cpp/cuda"]
 openmp = ["transcribe-cpp/openmp"]
 
 [dependencies]
+engine-local-models.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 parking_lot.workspace = true

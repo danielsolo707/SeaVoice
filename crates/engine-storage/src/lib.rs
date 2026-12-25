@@ -22,6 +22,12 @@ pub struct SessionSummary {
     pub started: f64,
     pub ended: Option<f64>,
     pub entry_count: i64,
+    #[serde(default)]
+    pub speaker_count: i64,
+    #[serde(default)]
+    pub voice_data_bytes: i64,
+    #[serde(default)]
+    pub duration_sec: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -31,9 +37,59 @@ pub struct TranscriptEntry {
     pub ts: f64,
     pub dur: f64,
     pub speaker: String,
+    #[serde(default)]
+    pub speaker_id: Option<i64>,
     pub lang: String,
     pub original: String,
     pub translation: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSpeaker {
+    pub session_id: i64,
+    pub speaker_id: i64,
+    pub color_idx: i64,
+    pub gender_hint: String, // "auto" | "female" | "male"
+    pub utterance_count: i64,
+    pub total_speech_sec: f64,
+    pub first_seen: f64,
+    pub last_seen: f64,
+    pub merged_into: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerPrototypeRow {
+    pub id: i64,
+    pub session_id: i64,
+    pub speaker_id: i64,
+    pub dim: usize,
+    pub embedding: Vec<f32>,
+    pub duration_sec: f64,
+    pub quality_score: f64,
+    pub created_at: f64,
+}
+
+pub fn parse_speaker_id(speaker: &str) -> Option<i64> {
+    speaker
+        .trim()
+        .strip_prefix("spk:")
+        .and_then(|n| n.parse::<i64>().ok())
+        .filter(|&id| id > 0)
+}
+
+fn f32_slice_to_le_bytes(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+fn le_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,11 +297,36 @@ impl SeaVoiceStore {
                  last_used_at REAL NOT NULL DEFAULT 0.0,
                  default_live_variant TEXT,
                  default_quality_variant TEXT
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS session_speakers (
+                 session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                 speaker_id INTEGER NOT NULL,
+                 color_idx INTEGER NOT NULL DEFAULT 0,
+                 gender_hint TEXT NOT NULL DEFAULT 'auto',
+                 utterance_count INTEGER NOT NULL DEFAULT 0,
+                 total_speech_sec REAL NOT NULL DEFAULT 0.0,
+                 first_seen REAL NOT NULL,
+                 last_seen REAL NOT NULL,
+                 merged_into INTEGER,
+                 PRIMARY KEY (session_id, speaker_id)
+             );
+             CREATE TABLE IF NOT EXISTS session_speaker_prototypes (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                 speaker_id INTEGER NOT NULL,
+                 dim INTEGER NOT NULL,
+                 embedding BLOB NOT NULL,
+                 duration_sec REAL NOT NULL DEFAULT 0.0,
+                 quality_score REAL NOT NULL DEFAULT 0.0,
+                 created_at REAL NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_speaker_proto_session
+                 ON session_speaker_prototypes(session_id, speaker_id);",
         )?;
 
-        // Upgrade legacy DBs that predate normalized columns.
+        // Upgrade legacy DBs that predate normalized columns or speaker_id.
         let mut has_norm = false;
+        let mut has_speaker_id = false;
         {
             let mut stmt = self.conn.prepare("PRAGMA table_info(entries)")?;
             let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
@@ -253,7 +334,14 @@ impl SeaVoiceStore {
                 if c == "original_norm" {
                     has_norm = true;
                 }
+                if c == "speaker_id" {
+                    has_speaker_id = true;
+                }
             }
+        }
+        if !has_speaker_id {
+            self.conn
+                .execute_batch("ALTER TABLE entries ADD COLUMN speaker_id INTEGER;")?;
         }
         let mut upgraded_fts = false;
         if !has_norm {
@@ -394,6 +482,290 @@ impl SeaVoiceStore {
         Ok(())
     }
 
+    pub fn rename_session(&self, session_id: i64, title: &str) -> Result<bool, StorageError> {
+        let clean = title.trim();
+        let changed = self.conn.execute(
+            "UPDATE sessions SET title = ?1 WHERE id = ?2",
+            params![clean, session_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_session(&self, session_id: i64) -> Result<bool, StorageError> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM sessions WHERE id = ?1", params![session_id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_session_voice_data(&self, session_id: i64) -> Result<usize, StorageError> {
+        let changed = self.conn.execute(
+            "DELETE FROM session_speaker_prototypes WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// Prune empty or old sessions (or only voice embeddings when `voice_only=true`).
+    /// Never touches `exclude_session_id` (the active live session).
+    /// Returns `(sessions_deleted, prototypes_deleted)`.
+    pub fn prune_sessions(
+        &self,
+        empty_only: bool,
+        older_than_ts: Option<f64>,
+        voice_only: bool,
+        exclude_session_id: Option<i64>,
+    ) -> Result<(usize, usize), StorageError> {
+        let excl = exclude_session_id.unwrap_or(-1);
+        if voice_only {
+            let deleted = if let Some(cutoff) = older_than_ts {
+                self.conn.execute(
+                    "DELETE FROM session_speaker_prototypes
+                     WHERE session_id != ?1
+                       AND session_id IN (SELECT id FROM sessions WHERE COALESCE(ended, started) < ?2)",
+                    params![excl, cutoff],
+                )?
+            } else {
+                self.conn.execute(
+                    "DELETE FROM session_speaker_prototypes WHERE session_id != ?1",
+                    params![excl],
+                )?
+            };
+            return Ok((0, deleted));
+        }
+
+        let mut deleted_sessions = 0usize;
+        if empty_only {
+            deleted_sessions += self.conn.execute(
+                "DELETE FROM sessions
+                 WHERE id != ?1
+                   AND id NOT IN (SELECT DISTINCT session_id FROM entries)",
+                params![excl],
+            )?;
+        }
+        if let Some(cutoff) = older_than_ts {
+            deleted_sessions += self.conn.execute(
+                "DELETE FROM sessions
+                 WHERE id != ?1
+                   AND COALESCE(ended, started) < ?2",
+                params![excl, cutoff],
+            )?;
+        }
+        Ok((deleted_sessions, 0))
+    }
+
+    pub fn get_session_title(&self, session_id: i64) -> Result<Option<String>, StorageError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT title FROM sessions WHERE id = ?1")?;
+        let mut rows = stmt.query(params![session_id])?;
+        if let Some(r) = rows.next()? {
+            Ok(Some(r.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn upsert_session_speaker(
+        &self,
+        session_id: i64,
+        speaker_id: i64,
+        speech_sec: f64,
+        ts: f64,
+    ) -> Result<(), StorageError> {
+        let color_idx = (speaker_id.max(1) - 1) % 8;
+        self.conn.execute(
+            "INSERT INTO session_speakers(session_id, speaker_id, color_idx, gender_hint, utterance_count, total_speech_sec, first_seen, last_seen, merged_into)
+             VALUES (?1, ?2, ?3, 'auto', 1, ?4, ?5, ?5, NULL)
+             ON CONFLICT(session_id, speaker_id) DO UPDATE SET
+               utterance_count = utterance_count + 1,
+               total_speech_sec = total_speech_sec + excluded.total_speech_sec,
+               last_seen = MAX(last_seen, excluded.last_seen)",
+            params![session_id, speaker_id, color_idx, speech_sec.max(0.0), ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_session_speakers(
+        &self,
+        session_id: i64,
+    ) -> Result<Vec<SessionSpeaker>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT session_id, speaker_id, color_idx, gender_hint, utterance_count,
+                    total_speech_sec, first_seen, last_seen, merged_into
+             FROM session_speakers
+             WHERE session_id = ?1 AND merged_into IS NULL
+             ORDER BY speaker_id ASC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            Ok(SessionSpeaker {
+                session_id: r.get(0)?,
+                speaker_id: r.get(1)?,
+                color_idx: r.get(2)?,
+                gender_hint: r.get(3)?,
+                utterance_count: r.get(4)?,
+                total_speech_sec: r.get(5)?,
+                first_seen: r.get(6)?,
+                last_seen: r.get(7)?,
+                merged_into: r.get(8)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn update_session_speaker(
+        &self,
+        session_id: i64,
+        speaker_id: i64,
+        gender_hint: Option<&str>,
+        color_idx: Option<i64>,
+    ) -> Result<bool, StorageError> {
+        let mut changed = 0usize;
+        if let Some(g) = gender_hint {
+            let norm = match g.trim().to_ascii_lowercase().as_str() {
+                "female" | "f" => "female",
+                "male" | "m" => "male",
+                _ => "auto",
+            };
+            changed += self.conn.execute(
+                "UPDATE session_speakers SET gender_hint = ?1 WHERE session_id = ?2 AND speaker_id = ?3",
+                params![norm, session_id, speaker_id],
+            )?;
+        }
+        if let Some(c) = color_idx {
+            let idx = c.rem_euclid(8);
+            changed += self.conn.execute(
+                "UPDATE session_speakers SET color_idx = ?1 WHERE session_id = ?2 AND speaker_id = ?3",
+                params![idx, session_id, speaker_id],
+            )?;
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn merge_session_speakers(
+        &self,
+        session_id: i64,
+        from_id: i64,
+        into_id: i64,
+        max_prototypes: usize,
+    ) -> Result<usize, StorageError> {
+        if from_id == into_id || from_id <= 0 || into_id <= 0 {
+            return Ok(0);
+        }
+        let target_label = format!("spk:{into_id}");
+        let tx = self.conn.unchecked_transaction()?;
+        let moved_entries = tx.execute(
+            "UPDATE entries SET speaker_id = ?1, speaker = ?2
+             WHERE session_id = ?3 AND (speaker_id = ?4 OR speaker = ?5)",
+            params![into_id, target_label, session_id, from_id, format!("spk:{from_id}")],
+        )?;
+        let from_stats: Option<(i64, f64, f64, f64)> = tx
+            .query_row(
+                "SELECT utterance_count, total_speech_sec, first_seen, last_seen
+                 FROM session_speakers WHERE session_id = ?1 AND speaker_id = ?2",
+                params![session_id, from_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .ok();
+        if let Some((cnt, sec, first_s, last_s)) = from_stats {
+            let color_idx = (into_id - 1) % 8;
+            tx.execute(
+                "INSERT INTO session_speakers(session_id, speaker_id, color_idx, gender_hint, utterance_count, total_speech_sec, first_seen, last_seen, merged_into)
+                 VALUES (?1, ?2, ?3, 'auto', ?4, ?5, ?6, ?7, NULL)
+                 ON CONFLICT(session_id, speaker_id) DO UPDATE SET
+                   utterance_count = utterance_count + excluded.utterance_count,
+                   total_speech_sec = total_speech_sec + excluded.total_speech_sec,
+                   first_seen = MIN(first_seen, excluded.first_seen),
+                   last_seen = MAX(last_seen, excluded.last_seen),
+                   merged_into = NULL",
+                params![session_id, into_id, color_idx, cnt, sec, first_s, last_s],
+            )?;
+            tx.execute(
+                "UPDATE session_speakers SET merged_into = ?1 WHERE session_id = ?2 AND speaker_id = ?3",
+                params![into_id, session_id, from_id],
+            )?;
+        }
+        // Reassign prototypes from `from_id` -> `into_id`, then retain only top `max_prototypes` by quality_score.
+        tx.execute(
+            "UPDATE session_speaker_prototypes SET speaker_id = ?1 WHERE session_id = ?2 AND speaker_id = ?3",
+            params![into_id, session_id, from_id],
+        )?;
+        let cap = max_prototypes.max(1) as i64;
+        tx.execute(
+            "DELETE FROM session_speaker_prototypes
+             WHERE session_id = ?1 AND speaker_id = ?2
+               AND id NOT IN (
+                   SELECT id FROM session_speaker_prototypes
+                   WHERE session_id = ?1 AND speaker_id = ?2
+                   ORDER BY quality_score DESC, duration_sec DESC, id DESC
+                   LIMIT ?3
+               )",
+            params![session_id, into_id, cap],
+        )?;
+        tx.commit()?;
+        Ok(moved_entries)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_speaker_prototype(
+        &self,
+        session_id: i64,
+        speaker_id: i64,
+        embedding: &[f32],
+        duration_sec: f64,
+        quality_score: f64,
+        created_at: f64,
+        max_per_speaker: usize,
+    ) -> Result<(), StorageError> {
+        let blob = f32_slice_to_le_bytes(embedding);
+        let dim = embedding.len() as i64;
+        self.conn.execute(
+            "INSERT INTO session_speaker_prototypes(session_id, speaker_id, dim, embedding, duration_sec, quality_score, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![session_id, speaker_id, dim, blob, duration_sec, quality_score, created_at],
+        )?;
+        let cap = max_per_speaker.max(1) as i64;
+        self.conn.execute(
+            "DELETE FROM session_speaker_prototypes
+             WHERE session_id = ?1 AND speaker_id = ?2
+               AND id NOT IN (
+                   SELECT id FROM session_speaker_prototypes
+                   WHERE session_id = ?1 AND speaker_id = ?2
+                   ORDER BY quality_score DESC, duration_sec DESC, id DESC
+                   LIMIT ?3
+               )",
+            params![session_id, speaker_id, cap],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_session_prototypes(
+        &self,
+        session_id: i64,
+    ) -> Result<Vec<SpeakerPrototypeRow>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, speaker_id, dim, embedding, duration_sec, quality_score, created_at
+             FROM session_speaker_prototypes
+             WHERE session_id = ?1
+             ORDER BY speaker_id ASC, quality_score DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![session_id], |r| {
+            let blob: Vec<u8> = r.get(4)?;
+            let dim: i64 = r.get(3)?;
+            Ok(SpeakerPrototypeRow {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                speaker_id: r.get(2)?,
+                dim: dim.max(0) as usize,
+                embedding: le_bytes_to_f32_vec(&blob),
+                duration_sec: r.get(5)?,
+                quality_score: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     pub fn add_entry(
         &self,
         session_id: i64,
@@ -404,12 +776,36 @@ impl SeaVoiceStore {
         original: &str,
         translation: &str,
     ) -> Result<i64, StorageError> {
+        self.add_entry_with_speaker_id(
+            session_id,
+            ts,
+            dur,
+            speaker,
+            parse_speaker_id(speaker),
+            lang,
+            original,
+            translation,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_entry_with_speaker_id(
+        &self,
+        session_id: i64,
+        ts: f64,
+        dur: f64,
+        speaker: &str,
+        speaker_id: Option<i64>,
+        lang: &str,
+        original: &str,
+        translation: &str,
+    ) -> Result<i64, StorageError> {
         let orig_norm = normalize_search_text(original);
         let tr_norm = normalize_search_text(translation);
         self.conn.execute(
-            "INSERT INTO entries(session_id, ts, dur, speaker, lang, original, translation, original_norm, translation_norm)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![session_id, ts, dur, speaker, lang, original, translation, orig_norm, tr_norm],
+            "INSERT INTO entries(session_id, ts, dur, speaker, speaker_id, lang, original, translation, original_norm, translation_norm)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![session_id, ts, dur, speaker, speaker_id, lang, original, translation, orig_norm, tr_norm],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -464,7 +860,11 @@ impl SeaVoiceStore {
 
     pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT s.id, s.title, s.mode, s.started, s.ended, COUNT(e.id) AS cnt
+            "SELECT s.id, s.title, s.mode, s.started, s.ended,
+                    COUNT(e.id) AS cnt,
+                    (SELECT COUNT(*) FROM session_speakers sp WHERE sp.session_id = s.id AND sp.merged_into IS NULL) AS spk_cnt,
+                    (SELECT COALESCE(SUM(LENGTH(p.embedding)), 0) FROM session_speaker_prototypes p WHERE p.session_id = s.id) AS voice_bytes,
+                    COALESCE(MAX(e.ts + e.dur) - MIN(e.ts), COALESCE(s.ended - s.started, 0.0)) AS dur_sec
              FROM sessions s
              LEFT JOIN entries e ON e.session_id = s.id
              GROUP BY s.id
@@ -472,6 +872,7 @@ impl SeaVoiceStore {
              LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |r| {
+            let dur: f64 = r.get(8)?;
             Ok(SessionSummary {
                 id: r.get(0)?,
                 title: r.get(1)?,
@@ -479,6 +880,9 @@ impl SeaVoiceStore {
                 started: r.get(3)?,
                 ended: r.get(4)?,
                 entry_count: r.get(5)?,
+                speaker_count: r.get(6)?,
+                voice_data_bytes: r.get(7)?,
+                duration_sec: dur.max(0.0),
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -486,7 +890,7 @@ impl SeaVoiceStore {
 
     pub fn get_entries(&self, session_id: i64) -> Result<Vec<TranscriptEntry>, StorageError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, session_id, ts, dur, speaker, lang, original, translation
+            "SELECT id, session_id, ts, dur, speaker, speaker_id, lang, original, translation
              FROM entries WHERE session_id = ?1 ORDER BY ts ASC, id ASC",
         )?;
         let rows = stmt.query_map(params![session_id], |r| {
@@ -496,9 +900,10 @@ impl SeaVoiceStore {
                 ts: r.get(2)?,
                 dur: r.get(3)?,
                 speaker: r.get(4)?,
-                lang: r.get(5)?,
-                original: r.get(6)?,
-                translation: r.get(7)?,
+                speaker_id: r.get(5)?,
+                lang: r.get(6)?,
+                original: r.get(7)?,
+                translation: r.get(8)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -539,7 +944,7 @@ impl SeaVoiceStore {
 
         let run_fts = |table: &str| -> Result<Vec<SearchHit>, StorageError> {
             let sql = format!(
-                "SELECT e.id, e.session_id, e.ts, e.dur, e.speaker, e.lang, e.original, e.translation,
+                "SELECT e.id, e.session_id, e.ts, e.dur, e.speaker, e.speaker_id, e.lang, e.original, e.translation,
                         bm25({table}) AS rank
                  FROM {table}
                  JOIN entries e ON e.id = {table}.rowid
@@ -556,11 +961,12 @@ impl SeaVoiceStore {
                         ts: r.get(2)?,
                         dur: r.get(3)?,
                         speaker: r.get(4)?,
-                        lang: r.get(5)?,
-                        original: r.get(6)?,
-                        translation: r.get(7)?,
+                        speaker_id: r.get(5)?,
+                        lang: r.get(6)?,
+                        original: r.get(7)?,
+                        translation: r.get(8)?,
                     },
-                    rank: r.get(8)?,
+                    rank: r.get(9)?,
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -581,7 +987,7 @@ impl SeaVoiceStore {
                 .replace('_', "\\_");
             let pattern = format!("%{escaped}%");
             let mut stmt = self.conn.prepare(
-                "SELECT id, session_id, ts, dur, speaker, lang, original, translation
+                "SELECT id, session_id, ts, dur, speaker, speaker_id, lang, original, translation
                  FROM entries
                  WHERE original_norm LIKE ?1 ESCAPE '\\' OR translation_norm LIKE ?1 ESCAPE '\\'
                  ORDER BY ts DESC
@@ -595,9 +1001,10 @@ impl SeaVoiceStore {
                         ts: r.get(2)?,
                         dur: r.get(3)?,
                         speaker: r.get(4)?,
-                        lang: r.get(5)?,
-                        original: r.get(6)?,
-                        translation: r.get(7)?,
+                        speaker_id: r.get(5)?,
+                        lang: r.get(6)?,
+                        original: r.get(7)?,
+                        translation: r.get(8)?,
                     },
                     rank: 0.0,
                 })
@@ -827,7 +1234,21 @@ fn format_srt_ts(seconds: f64) -> String {
     format!("{h:02}:{m:02}:{s:02},{rem:03}")
 }
 
+fn speaker_display_prefix(e: &TranscriptEntry) -> Option<String> {
+    if e.speaker == "you" {
+        return Some("[You] ".into());
+    }
+    if let Some(id) = e.speaker_id.or_else(|| parse_speaker_id(&e.speaker)) {
+        return Some(format!("[Speaker {id}] "));
+    }
+    None
+}
+
 pub fn render_srt(entries: &[TranscriptEntry]) -> String {
+    render_srt_opts(entries, false)
+}
+
+pub fn render_srt_opts(entries: &[TranscriptEntry], include_speakers: bool) -> String {
     let Some(first) = entries.first() else {
         return String::new();
     };
@@ -843,12 +1264,21 @@ pub fn render_srt(entries: &[TranscriptEntry]) -> String {
                 end = next_start - 0.05;
             }
         }
+        let prefix = if include_speakers {
+            speaker_display_prefix(e).unwrap_or_default()
+        } else {
+            String::new()
+        };
         out.push_str(&format!("{}\n{} --> {}\n", i + 1, format_srt_ts(start), format_srt_ts(end)));
         if !e.translation.is_empty() {
+            out.push_str(&prefix);
             out.push_str(&e.translation);
             out.push('\n');
         }
         if !e.original.is_empty() {
+            if e.translation.is_empty() {
+                out.push_str(&prefix);
+            }
             out.push_str(&e.original);
             out.push('\n');
         }
@@ -954,7 +1384,13 @@ pub fn render_markdown(title: &str, entries: &[TranscriptEntry], chapters: &[Mee
     }
     out.push_str("## Transcript\n\n");
     for e in entries {
-        let who = if e.speaker == "you" { "You" } else { "Them" };
+        let who = if e.speaker == "you" {
+            "You".to_string()
+        } else if let Some(id) = e.speaker_id.or_else(|| parse_speaker_id(&e.speaker)) {
+            format!("Speaker {id}")
+        } else {
+            "Them".to_string()
+        };
         out.push_str(&format!("- **{who}** (`{}`): {}\n", e.lang, e.original));
         if !e.translation.is_empty() {
             out.push_str(&format!("  > {}\n", e.translation));
@@ -1029,5 +1465,75 @@ mod tests {
         assert!(updated);
         assert_eq!(store.search_bm25("تازه", 10).unwrap().len(), 1);
         assert_eq!(store.search_bm25("خط دوم", 10).unwrap().len(), 1); // sid2 still intact
+    }
+
+    #[test]
+    fn per_session_speakers_merge_prune_and_cascade_delete() {
+        let store = SeaVoiceStore::open_in_memory().unwrap();
+        let s1 = store.new_session("Ep 1", "live", 100.0).unwrap();
+        let s2 = store.new_session("Empty", "live", 200.0).unwrap();
+
+        store.upsert_session_speaker(s1, 1, 2.5, 101.0).unwrap();
+        store.upsert_session_speaker(s1, 2, 3.0, 105.0).unwrap();
+        store
+            .save_speaker_prototype(s1, 1, &[1.0, 0.0, 0.0], 2.5, 0.9, 101.0, 5)
+            .unwrap();
+        store
+            .save_speaker_prototype(s1, 2, &[0.0, 1.0, 0.0], 3.0, 0.85, 105.0, 5)
+            .unwrap();
+        store
+            .add_entry_with_speaker_id(s1, 101.0, 2.5, "spk:1", Some(1), "en", "Hi", "سلام")
+            .unwrap();
+        store
+            .add_entry_with_speaker_id(s1, 105.0, 3.0, "spk:2", Some(2), "en", "Bye", "خداحافظ")
+            .unwrap();
+
+        assert!(store.rename_session(s1, "Episode 01").unwrap());
+        assert_eq!(store.get_session_title(s1).unwrap().as_deref(), Some("Episode 01"));
+
+        let list = store.list_sessions(10).unwrap();
+        let row1 = list.iter().find(|s| s.id == s1).unwrap();
+        assert_eq!(row1.speaker_count, 2);
+        assert_eq!(row1.voice_data_bytes, 24); // 2 * 3 * 4 bytes
+
+        assert!(store
+            .update_session_speaker(s1, 2, Some("female"), Some(3))
+            .unwrap());
+        let spks = store.list_session_speakers(s1).unwrap();
+        assert_eq!(spks[1].gender_hint, "female");
+        assert_eq!(spks[1].color_idx, 3);
+
+        // Merge Speaker 2 -> Speaker 1
+        let moved = store.merge_session_speakers(s1, 2, 1, 5).unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(store.list_session_speakers(s1).unwrap().len(), 1);
+        assert_eq!(store.load_session_prototypes(s1).unwrap().len(), 2);
+        assert!(store
+            .get_entries(s1)
+            .unwrap()
+            .iter()
+            .all(|e| e.speaker_id == Some(1) && e.speaker == "spk:1"));
+
+        // Speaker-tagged SRT & Markdown
+        let srt = render_srt_opts(&store.get_entries(s1).unwrap(), true);
+        assert!(srt.contains("[Speaker 1] سلام"));
+        let md = render_markdown("Ep", &store.get_entries(s1).unwrap(), &[]);
+        assert!(md.contains("**Speaker 1**"));
+
+        // Prune empty removes s2 but keeps s1 (excluded)
+        let (pruned, _) = store.prune_sessions(true, None, false, Some(s1)).unwrap();
+        assert_eq!(pruned, 1);
+        assert_eq!(store.list_sessions(10).unwrap().len(), 1);
+
+        // Clear voice data keeps entries intact
+        assert_eq!(store.clear_session_voice_data(s1).unwrap(), 2);
+        assert!(store.load_session_prototypes(s1).unwrap().is_empty());
+        assert_eq!(store.get_entries(s1).unwrap().len(), 2);
+
+        // Cascade delete wipes everything
+        assert!(store.delete_session(s1).unwrap());
+        assert!(store.list_session_speakers(s1).unwrap().is_empty());
+        assert!(store.get_entries(s1).unwrap().is_empty());
+        let _ = s2;
     }
 }

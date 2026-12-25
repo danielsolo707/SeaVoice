@@ -32,6 +32,8 @@ import {
 } from "../lib/daemon.js"
 import { lockBodyScroll } from "../lib/scrollLock.js"
 import { LocalProvidersPanel } from "./LocalProvidersPanel.js"
+import { RuntimeHardwareSection } from "./RuntimeHardwareSection.js"
+import { SessionHistorySection } from "./SessionHistorySection.js"
 import { SpeechModelPickerModal } from "./SpeechModelPickerModal.js"
 import { GlassSelect } from "./GlassSelect.js"
 import { CloudModelPickerModal } from "./providers/CloudModelPickerModal.js"
@@ -47,7 +49,7 @@ export function safeQrSvg(svg: string): string {
   return t
 }
 
-export type SettingsTab = "appearance" | "local" | "overlay" | "pipeline" | "fallback" | "system"
+export type SettingsTab = "appearance" | "local" | "overlay" | "pipeline" | "fallback" | "sessions" | "system"
 
 interface Props {
   open: boolean
@@ -139,6 +141,7 @@ export function SettingsModal(props: Props) {
     { tab: "appearance", title: "Theme Palette (Sea / Dune / Mineral)", keywords: "theme color palette room dusk day" },
     { tab: "appearance", title: "Interface Language (EN / FA / ZH)", keywords: "language farsi persian chinese english rtl" },
     { tab: "appearance", title: "Glass Sound (Foley)", keywords: "sound foley audio click" },
+    { tab: "local", title: "Runtime & Hardware (Auto GPU Vulkan → CPU)", keywords: "gpu cpu vulkan runtime hardware bundled llama-server vad verify device" },
     { tab: "local", title: "Speech Model Picker & Integrity Verification", keywords: "asr whisper parakeet qwen3 gguf model integrity repair incomplete transcribe.cpp" },
     { tab: "local", title: "LM Studio Auto-Discovery & Headless Load", keywords: "lm studio ollama llama local llm connect unload" },
     { tab: "overlay", title: "Movie Glass Overlay (Cinema / Stream)", keywords: "overlay cinema stream glass movie subtitle font opacity" },
@@ -146,6 +149,7 @@ export function SettingsModal(props: Props) {
     { tab: "pipeline", title: "Prompt Preset (Anime / Daily / Esports / Tech)", keywords: "prompt preset anime movie gaming technical tone" },
     { tab: "pipeline", title: "Streaming Translation & Dialogue Context", keywords: "stream sse context turns memory latency benchmark privacy" },
     { tab: "fallback", title: "Fallback Models & Auto-Promotion", keywords: "fallback chain promote primary failover cooldown route health" },
+    { tab: "sessions", title: "Session History, Speakers & Export", keywords: "history sessions delete rename export srt vtt ass speaker merge voice data prune" },
     { tab: "pipeline", title: "WASAPI Audio Device & Vocabulary", keywords: "audio device speaker loopback vad glossary vocabulary" },
     { tab: "system", title: "Global Movie Hotkeys (Ctrl+Alt+P/L/H/M/C)", keywords: "hotkey shortcut pause lock hide clear movie" },
     { tab: "system", title: "Memory Monitor & Restart Worker", keywords: "ram vram memory leak restart worker diagnostics logs" },
@@ -329,6 +333,7 @@ export function SettingsModal(props: Props) {
     { id: "overlay", labelKey: "set_tab_overlay", slot: "teal" },
     { id: "pipeline", labelKey: "set_tab_pipeline", slot: "amber" },
     { id: "fallback", labelKey: "set_tab_fallback", slot: "blue" },
+    { id: "sessions", labelKey: "set_tab_sessions", slot: "teal" },
     { id: "system", labelKey: "set_tab_system", slot: "magenta" },
   ]
 
@@ -577,6 +582,16 @@ export function SettingsModal(props: Props) {
                   ))}
                 </div>
               </div>
+
+              <RuntimeHardwareSection
+                t={props.t}
+                onToast={props.onToast}
+                pipeCfg={pipeCfg()}
+                onPipelineChanged={(cfg) => {
+                  setPipeCfg(cfg)
+                  props.onPipelineChanged?.(cfg)
+                }}
+              />
 
               <LocalProvidersPanel
                 t={props.t}
@@ -1808,6 +1823,11 @@ export function SettingsModal(props: Props) {
                   props.onClose()
                 }}
               />
+
+            {/* TAB: SESSION HISTORY & PER-SESSION SPEAKERS */}
+            <Show when={tab() === "sessions"}>
+              <SessionHistorySection t={props.t} onToast={props.onToast} />
+            </Show>
 
             {/* TAB 5: SYSTEM & INTEGRATIONS (AUTOSTART, OBS/QR, ANKI, MCP) */}
             <Show when={tab() === "system"}>

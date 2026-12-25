@@ -32,6 +32,15 @@ fn default_budget_action() -> String {
 fn default_promote_after() -> u32 {
     4
 }
+fn default_compute_device_mode() -> String {
+    "auto".into()
+}
+fn default_diarization_enabled() -> bool {
+    true
+}
+fn default_diarization_sensitivity() -> String {
+    "balanced".into()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FallbackRoute {
@@ -385,6 +394,14 @@ pub struct PipelineConfig {
     /// to primary (0 = never auto-promote; failures stay temporary failovers).
     #[serde(default = "default_promote_after")]
     pub promote_after_failures: u32,
+    #[serde(default = "default_compute_device_mode")]
+    pub compute_device_mode: String, // "auto" | "gpu" | "cpu"
+    #[serde(default = "default_diarization_enabled")]
+    pub diarization_enabled: bool,
+    #[serde(default = "default_compute_device_mode")]
+    pub diarization_device_mode: String, // "auto" | "gpu" | "cpu"
+    #[serde(default = "default_diarization_sensitivity")]
+    pub diarization_sensitivity: String, // "low" | "balanced" | "high"
     #[serde(default = "default_variant_policy")]
     pub live_variant_policy: String, // "fastest" | "balanced" | "quality" | "explicit"
     #[serde(default)]
@@ -429,6 +446,10 @@ impl Default for PipelineConfig {
             privacy_mode: false,
             fallback_chain: Vec::new(),
             promote_after_failures: 4,
+            compute_device_mode: "auto".into(),
+            diarization_enabled: true,
+            diarization_device_mode: "auto".into(),
+            diarization_sensitivity: "balanced".into(),
             live_variant_policy: "fastest".into(),
             translation_variant: None,
             lookup_ref: None,
@@ -896,6 +917,7 @@ async fn transcribe_wav_bytes_routed_with_oauth(
 pub struct OrderedContextBuffer {
     cap: usize,
     entries: std::collections::BTreeMap<u64, (String, String)>,
+    speaker_tags: std::collections::BTreeMap<u64, String>,
 }
 
 impl OrderedContextBuffer {
@@ -903,14 +925,31 @@ impl OrderedContextBuffer {
         Self {
             cap: cap.max(1),
             entries: std::collections::BTreeMap::new(),
+            speaker_tags: std::collections::BTreeMap::new(),
         }
     }
 
     pub fn insert(&mut self, utterance_id: u64, original: String, translation: String) {
+        self.insert_with_speaker(utterance_id, None, original, translation);
+    }
+
+    pub fn insert_with_speaker(
+        &mut self,
+        utterance_id: u64,
+        speaker_tag: Option<String>,
+        original: String,
+        translation: String,
+    ) {
         self.entries.insert(utterance_id, (original, translation));
+        if let Some(tag) = speaker_tag.filter(|t| !t.trim().is_empty()) {
+            self.speaker_tags.insert(utterance_id, tag);
+        } else {
+            self.speaker_tags.remove(&utterance_id);
+        }
         while self.entries.len() > self.cap {
             if let Some(first_key) = self.entries.keys().next().copied() {
                 self.entries.remove(&first_key);
+                self.speaker_tags.remove(&first_key);
             } else {
                 break;
             }
@@ -922,16 +961,24 @@ impl OrderedContextBuffer {
     }
 
     /// Context strictly before `utterance_id` (a re-dispatched older line must
-    /// not absorb later lines as its dialogue history).
+    /// not absorb later lines as its dialogue history). Prepends `[Speaker N]`
+    /// tag when present so translation keeps speaker tone and referent continuity.
     pub fn snapshot_before(&self, utterance_id: u64) -> Vec<(String, String)> {
         self.entries
             .range(..utterance_id)
-            .map(|(_, v)| v.clone())
+            .map(|(id, (orig, tr))| {
+                let tagged = match self.speaker_tags.get(id) {
+                    Some(tag) => format!("{tag} {orig}"),
+                    None => orig.clone(),
+                };
+                (tagged, tr.clone())
+            })
             .collect()
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.speaker_tags.clear();
     }
 }
 
@@ -1461,9 +1508,12 @@ async fn run_translation_dispatch(
             return;
         }
         if translation_ok && !final_text.is_empty() {
+            let tag = engine_storage::parse_speaker_id(&job.speaker)
+                .map(|id| format!("[Speaker {id}]"))
+                .or_else(|| (job.speaker == "you").then(|| "[You]".into()));
             context_pairs
                 .lock()
-                .insert(job.utterance_id, job.original.clone(), final_text.clone());
+                .insert_with_speaker(job.utterance_id, tag, job.original.clone(), final_text.clone());
         }
         let line = crate::LiveSubtitleLine {
             id: job.utterance_id,
@@ -1552,6 +1602,33 @@ pub async fn process_captured_segment(
     if !state.transcribe.contains_speech(&seg.samples) {
         return;
     }
+    // Kick off per-session speaker embedding IN PARALLEL with ASR for finalized "Them" segments
+    // so speaker identification adds effectively zero latency to live subtitles.
+    let diarize_handle = if !seg.partial
+        && seg.channel == SpeakerChannel::Them
+        && cfg.diarization_enabled
+        && seg.duration_sec >= engine_diarize::MIN_UPDATE_SPEECH_SEC
+    {
+        let diarizer = state.diarizer.clone();
+        let pcm_d = seg.samples.clone();
+        let d_mode = cfg.diarization_device_mode.clone();
+        let hw = state
+            .hardware_cache
+            .lock()
+            .as_ref()
+            .map(|(_, h)| (h.has_cuda || h.has_vulkan, h.vram_free_mb))
+            .unwrap_or((false, 0));
+        let llm_gpu = {
+            let mut mgr = state.llm_mgr.lock();
+            mgr.is_running() && mgr.active_ngl.unwrap_or(0) > 0
+        };
+        Some(tokio::task::spawn_blocking(move || {
+            diarizer.ensure_loaded(&d_mode, hw.0, hw.1, llm_gpu).ok()?;
+            diarizer.embed_with_overlap_check(&pcm_d).ok()
+        }))
+    } else {
+        None
+    };
     let asr = if cfg.asr_tier == "local" {
         // Check ASR circuit breaker before hammering a repeatedly failing model.
         if !state.watchdog.asr_breaker.lock().allow() {
@@ -1876,9 +1953,9 @@ pub async fn process_captured_segment(
         SpeakerChannel::Them => hyp_them,
         SpeakerChannel::You => hyp_you,
     };
-    let speaker = match seg.channel {
-        SpeakerChannel::You => "you",
-        SpeakerChannel::Them => "them",
+    let mut speaker = match seg.channel {
+        SpeakerChannel::You => "you".to_string(),
+        SpeakerChannel::Them => "them".to_string(),
     };
 
     if seg.partial {
@@ -1946,6 +2023,72 @@ pub async fn process_captured_segment(
     {
         tracing::debug!("Echo guard suppressed mic bleed: {}", finalized_text);
         return;
+    }
+
+    // Collect parallel per-session speaker embedding without ever blocking subtitles.
+    if seg.channel == SpeakerChannel::Them && cfg.diarization_enabled {
+        let embed_res = match diarize_handle {
+            Some(h) => tokio::time::timeout(std::time::Duration::from_millis(250), h)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten(),
+            None => None,
+        };
+        let active_sid = state.capture.lock().active_session_id;
+        let sens = engine_diarize::ClusterSensitivity::from_mode_str(&cfg.diarization_sensitivity);
+        let (decision, emb_to_save) = {
+            let mut cl = state.diarize_clusterer.lock();
+            cl.set_sensitivity(sens);
+            // Strictly scope speaker memory to `active_session_id` (restore only from this session!).
+            if cl.session_id() != active_sid {
+                if let Some(sid) = active_sid {
+                    let rows = state
+                        .store
+                        .lock()
+                        .load_session_prototypes(sid)
+                        .unwrap_or_default();
+                    cl.restore_prototypes(
+                        sid,
+                        rows.into_iter()
+                            .map(|r| (r.speaker_id, r.embedding, r.duration_sec as f32, r.quality_score as f32)),
+                    );
+                } else {
+                    cl.reset(None);
+                }
+            }
+            let (emb_ref, mixed) = match embed_res.as_ref() {
+                Some((v, m, _ms)) => (Some(v.as_slice()), *m),
+                None => (None, false),
+            };
+            let dec = cl.assign(emb_ref, seg.duration_sec, now, mixed);
+            let save_emb = if dec.updated_prototype {
+                embed_res.map(|(v, _, _)| v)
+            } else {
+                None
+            };
+            (dec, save_emb)
+        };
+        if let Some(spk_id) = decision.speaker_id {
+            speaker = format!("spk:{spk_id}");
+            if let Some(sid) = active_sid {
+                let store = state.store.lock();
+                let _ = store.upsert_session_speaker(sid, spk_id, seg.duration_sec as f64, now);
+                if let Some(emb) = emb_to_save {
+                    let qual = (seg.duration_sec.clamp(1.0, 6.0) / 6.0 * 0.6
+                        + decision.similarity.clamp(0.0, 1.0) * 0.4) as f64;
+                    let _ = store.save_speaker_prototype(
+                        sid,
+                        spk_id,
+                        &emb,
+                        seg.duration_sec as f64,
+                        qual,
+                        now,
+                        engine_diarize::MAX_PROTOTYPES_PER_SPEAKER,
+                    );
+                }
+            }
+        }
     }
 
     if seg.channel == SpeakerChannel::Them {
@@ -2030,7 +2173,7 @@ pub async fn process_captured_segment(
     // sees this exact line instead of reverting to the last ASR partial.
     state.record_and_broadcast(crate::LiveSubtitleLine {
         id: seg.utterance_id,
-        speaker: speaker.into(),
+        speaker: speaker.clone(),
         original: finalized_text.clone(),
         translation: String::new(),
         lang: eff_source.clone(),
@@ -2044,7 +2187,7 @@ pub async fn process_captured_segment(
         state.clone(),
         TranslationJob {
             utterance_id: seg.utterance_id,
-            speaker: speaker.to_string(),
+            speaker,
             channel_you: matches!(seg.channel, SpeakerChannel::You),
             original: finalized_text,
             source_lang: eff_source.clone(),

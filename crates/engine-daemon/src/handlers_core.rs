@@ -56,9 +56,16 @@ function displayTr(it){
   const k = it.id + ":" + targetLang;
   return trCache.get(k) || it.translation;
 }
+const spkColors = ['#7dd3c7','#7fb3f5','#f4c37b','#f2998e','#6ccbc2','#c99ae2','#8fd19e','#9aa5b1'];
+function spkStyle(sp){
+  const m = /^spk:(\d+)$/i.exec(String(sp||""));
+  if (!m) return "";
+  const c = spkColors[(Number(m[1])-1) % spkColors.length];
+  return ` style="border-inline-start:3px solid ${c}"`;
+}
 function render() {
   root.innerHTML = items.slice(-3).map(it =>
-    `<div class="line"><div class="orig" dir="auto">${esc(it.original)}</div><div class="trans" dir="auto">${esc(displayTr(it))}</div></div>`
+    `<div class="line"${spkStyle(it.speaker)}><div class="orig" dir="auto">${esc(it.original)}</div><div class="trans" dir="auto">${esc(displayTr(it))}</div></div>`
   ).join("");
 }
 function maybeTranslate(it){
@@ -1074,6 +1081,33 @@ pub(crate) struct SearchParams {
 #[derive(Deserialize)]
 pub(crate) struct ExportParams {
     pub(crate) format: Option<String>,
+    pub(crate) speakers: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RenameSessionReq {
+    pub(crate) title: String,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PruneSessionsReq {
+    #[serde(default)]
+    pub(crate) empty_only: bool,
+    pub(crate) older_than_days: Option<f64>,
+    #[serde(default)]
+    pub(crate) voice_only: bool,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct UpdateSpeakerReq {
+    pub(crate) gender_hint: Option<String>,
+    pub(crate) color_idx: Option<i64>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct MergeSpeakersReq {
+    pub(crate) from_speaker_id: i64,
+    pub(crate) into_speaker_id: i64,
 }
 
 pub(crate) async fn api_sessions(
@@ -1083,8 +1117,222 @@ pub(crate) async fn api_sessions(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    let sessions = st.store.lock().list_sessions(50).unwrap_or_default();
-    Json(json!({ "sessions": sessions })).into_response()
+    let active_id = st.capture.lock().active_session_id;
+    let sessions = st.store.lock().list_sessions(200).unwrap_or_default();
+    Json(json!({ "sessions": sessions, "active_session_id": active_id })).into_response()
+}
+
+pub(crate) async fn api_session_rename(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    Json(req): Json<RenameSessionReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let title = req.title.trim();
+    if title.is_empty() || title.chars().count() > 160 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Title must be 1 to 160 characters." })),
+        )
+            .into_response();
+    }
+    match st.store.lock().rename_session(id, title) {
+        Ok(true) => Json(json!({ "ok": true, "id": id, "title": title })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Session not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn api_session_delete(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    if st.capture.lock().active_session_id == Some(id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "ok": false, "error": "Cannot delete the active live session. Stop listening first." })),
+        )
+            .into_response();
+    }
+    match st.store.lock().delete_session(id) {
+        Ok(true) => Json(json!({ "ok": true, "id": id })).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Session not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn api_sessions_prune(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<PruneSessionsReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let active_id = st.capture.lock().active_session_id;
+    let cutoff = req
+        .older_than_days
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map(|d| unix_now() - d * 86_400.0);
+    match st
+        .store
+        .lock()
+        .prune_sessions(req.empty_only, cutoff, req.voice_only, active_id)
+    {
+        Ok((sessions_deleted, prototypes_deleted)) => Json(json!({
+            "ok": true,
+            "sessions_deleted": sessions_deleted,
+            "prototypes_deleted": prototypes_deleted,
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn api_session_voice_data_delete(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    match st.store.lock().clear_session_voice_data(id) {
+        Ok(deleted) => Json(json!({ "ok": true, "id": id, "prototypes_deleted": deleted })).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn api_session_speakers(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let speakers = st.store.lock().list_session_speakers(id).unwrap_or_default();
+    Json(json!({ "ok": true, "session_id": id, "speakers": speakers })).into_response()
+}
+
+pub(crate) async fn api_session_speaker_update(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath((id, speaker_id)): AxumPath<(i64, i64)>,
+    Json(req): Json<UpdateSpeakerReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let gender_hint = req.gender_hint.as_deref();
+    match st
+        .store
+        .lock()
+        .update_session_speaker(id, speaker_id, gender_hint, req.color_idx)
+    {
+        Ok(true) => {
+            let speakers = st.store.lock().list_session_speakers(id).unwrap_or_default();
+            Json(json!({ "ok": true, "session_id": id, "speakers": speakers })).into_response()
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "Speaker not found in session" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) async fn api_session_speakers_merge(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    Json(req): Json<MergeSpeakersReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    if req.from_speaker_id == req.into_speaker_id
+        || req.from_speaker_id <= 0
+        || req.into_speaker_id <= 0
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Choose two distinct valid speakers to merge." })),
+        )
+            .into_response();
+    }
+    match st
+        .store
+        .lock()
+        .merge_session_speakers(id, req.from_speaker_id, req.into_speaker_id, 5)
+    {
+        Ok(moved) => {
+            // If merging inside the active live session, update in-memory clusterer & recent lines too.
+            if st.capture.lock().active_session_id == Some(id) {
+                st.diarize_clusterer
+                    .lock()
+                    .merge_speakers(req.from_speaker_id, req.into_speaker_id);
+                let from_lbl = format!("spk:{}", req.from_speaker_id);
+                let into_lbl = format!("spk:{}", req.into_speaker_id);
+                let mut recent = st.recent.lock();
+                for ln in recent.iter_mut() {
+                    if ln.speaker == from_lbl {
+                        ln.speaker = into_lbl.clone();
+                        let _ = st.tx.send(ln.clone());
+                    }
+                }
+            }
+            let speakers = st.store.lock().list_session_speakers(id).unwrap_or_default();
+            Json(json!({
+                "ok": true,
+                "session_id": id,
+                "moved_entries": moved,
+                "speakers": speakers,
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 pub(crate) async fn api_session_export(
@@ -1096,14 +1344,27 @@ pub(crate) async fn api_session_export(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
+    let include_speakers = matches!(
+        p.speakers.as_deref().map(str::trim),
+        Some("1" | "true" | "yes")
+    );
     let store = st.store.lock();
     let entries = store.get_entries(id).unwrap_or_default();
     let chapters = store.get_chapters(id).unwrap_or_default();
-    let fmt = p.format.unwrap_or_else(|| "md".into());
-    let content = if fmt.eq_ignore_ascii_case("srt") {
-        render_srt(&entries)
-    } else {
-        render_markdown(&format!("Session #{id}"), &entries, &chapters)
+    let title = store
+        .get_session_title(id)
+        .ok()
+        .flatten()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| format!("Session #{id}"));
+    let fmt = p.format.unwrap_or_else(|| "md".into()).to_ascii_lowercase();
+    let content = match fmt.as_str() {
+        "srt" => render_srt_opts(&entries, include_speakers),
+        "ass" => render_ass(&title, &entries),
+        "vtt" => live_pro::export_entries_format(&entries, "vtt"),
+        "jsonl" => live_pro::export_entries_format(&entries, "jsonl"),
+        "txt" => live_pro::export_entries_format(&entries, "txt"),
+        _ => render_markdown(&title, &entries, &chapters),
     };
     Json(json!({ "session_id": id, "format": fmt, "content": content })).into_response()
 }
@@ -1810,6 +2071,8 @@ pub(crate) async fn api_worker_status(
         "vram_free_mb": hw.vram_free_mb,
         "vram_used_mb": hw.vram_total_mb.saturating_sub(hw.vram_free_mb),
         "backend": eng_status.backend,
+        "backend_requested": eng_status.backend_requested,
+        "fallback_reason": eng_status.fallback_reason,
         "is_gpu": eng_status.is_gpu,
         "vad_loaded": eng_status.vad_loaded,
         "asr_backends": ["transcribe-cpp", "silero-vad-v6.2"],

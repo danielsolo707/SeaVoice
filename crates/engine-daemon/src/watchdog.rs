@@ -552,10 +552,13 @@ pub async fn perform_recovery(st: &Arc<DaemonState>, hard: bool) -> Value {
         let eng = st.transcribe.clone();
         let ddir = st.data_dir.clone();
         let fallback_id = st.pipeline_cfg.lock().asr_model.clone();
+        let pref = engine_transcribe::BackendPreference::from_mode_str(
+            &st.pipeline_cfg.lock().compute_device_mode,
+        );
         let res = tokio::task::spawn_blocking(move || {
             let prev = eng.unload_sync();
             let target = prev.or_else(|| (!fallback_id.is_empty()).then_some(fallback_id));
-            target.map(|id| eng.load_model(&ddir, &id))
+            target.map(|id| eng.load_model_with_preference(&ddir, &id, pref, false))
         })
         .await;
         if let Ok(Some(Ok(status))) = res {

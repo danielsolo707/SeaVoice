@@ -2,14 +2,10 @@ import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-j
 import { glassClass } from "@seavoice/sea-glass-kit"
 import {
   daemon,
-  subscribeDaemonEvent,
   type DiscoveredLocalModel,
   type DiscoveredLocalProvider,
-  type DownloadProgress,
   type HardwareInfo,
-  type MemorySnapshot,
   type PipelineConfig,
-  type SystemPrereqs,
   type VerifiedAsrModel,
   type WorkerStatus,
 } from "../lib/daemon.js"
@@ -21,8 +17,6 @@ let cachedPipeCfg: PipelineConfig | null = null
 let cachedWorkerStat: WorkerStatus | null = null
 let cachedHw: HardwareInfo | null = null
 let cachedVerifiedAsr: VerifiedAsrModel[] = []
-let cachedMemSnap: MemorySnapshot | null = null
-let cachedPrereqs: SystemPrereqs | null = null
 
 interface Props {
   t: (k: string) => string
@@ -51,11 +45,6 @@ export function LocalProvidersPanel(props: Props) {
   const [workerStat, setWorkerStat] = createSignal<WorkerStatus | null>(cachedWorkerStat)
   const [hw, setHw] = createSignal<HardwareInfo | null>(cachedHw)
   const [verifiedAsr, setVerifiedAsr] = createSignal<VerifiedAsrModel[]>(cachedVerifiedAsr)
-  const [memSnap, setMemSnap] = createSignal<MemorySnapshot | null>(cachedMemSnap)
-  const [prereqs, setPrereqs] = createSignal<SystemPrereqs | null>(cachedPrereqs)
-  const [vulkanProg, setVulkanProg] = createSignal<DownloadProgress | null>(null)
-  const [vadProg, setVadProg] = createSignal<DownloadProgress | null>(null)
-  const [llamaProg, setLlamaProg] = createSignal<DownloadProgress | null>(null)
   const [pickerOpen, setPickerOpen] = createSignal(false)
   const [pickerView, setPickerView] = createSignal<"compare" | "all">("compare")
   const [scanning, setScanning] = createSignal(false)
@@ -91,15 +80,11 @@ export function LocalProvidersPanel(props: Props) {
     cachedWorkerStat = null
     cachedHw = null
     cachedVerifiedAsr = []
-    cachedMemSnap = null
-    cachedPrereqs = null
     setProviders([])
     setPipeCfg(null)
     setWorkerStat(null)
     setHw(null)
     setVerifiedAsr([])
-    setMemSnap(null)
-    setPrereqs(null)
     setBootstrapping(false)
   }
 
@@ -171,28 +156,7 @@ export function LocalProvidersPanel(props: Props) {
         }
         return verRes
       })
-      const pMem = daemon.systemMemory().then((memRes) => {
-        if (memRes?.ok) {
-          cachedMemSnap = memRes
-          setMemSnap(memRes)
-        } else {
-          cachedMemSnap = null
-          setMemSnap(null)
-        }
-        return memRes
-      })
-      const pPre = daemon.systemPrereqs().then((preRes) => {
-        if (preRes?.ok) {
-          cachedPrereqs = preRes
-          setPrereqs(preRes)
-        } else {
-          cachedPrereqs = null
-          setPrereqs(null)
-        }
-        return preRes
-      })
-
-      const [provRes, cfgRes, wRes] = await Promise.all([pProv, pCfg, pWorker, pHw, pVer, pMem, pPre])
+      const [provRes, cfgRes, wRes] = await Promise.all([pProv, pCfg, pWorker, pHw, pVer])
       const provOk = Boolean(provRes?.ok)
       const provs = provOk ? (provRes?.providers ?? []) : []
       if (!provOk) {
@@ -262,14 +226,11 @@ export function LocalProvidersPanel(props: Props) {
   onMount(() => {
     let disposed = false
     let waitTimer: ReturnType<typeof setInterval> | undefined
-    let offProg: (() => void) | null = null
 
     onCleanup(() => {
       disposed = true
       if (waitTimer) clearInterval(waitTimer)
       waitTimer = undefined
-      offProg?.()
-      offProg = null
     })
 
     void (async () => {
@@ -281,60 +242,6 @@ export function LocalProvidersPanel(props: Props) {
           void refresh(false)
         }
       }, 2500)
-      const sub = subscribeDaemonEvent("progress", (raw) => {
-        if (disposed) return
-        let prog: DownloadProgress
-        try {
-          prog = JSON.parse(raw) as DownloadProgress
-        } catch {
-          return
-        }
-        if (prog.model_id === "vulkan-sdk") {
-          setVulkanProg(prog)
-          if (prog.stage === "downloaded" || prog.stage === "installed") {
-            props.onToast(prog.message || "Vulkan SDK installer ready — click Run Installer!")
-            void refresh(false)
-          } else if (prog.stage === "error") {
-            setInlineError({
-              title: "Vulkan SDK download failed",
-              detail: prog.message || "Could not reach LunarG servers.",
-            })
-          } else if (prog.stage === "cancelled") {
-            void refresh(false)
-          }
-        } else if (prog.model_id === "silero-vad") {
-          setVadProg(prog)
-          if (prog.stage === "installed") {
-            props.onToast(prog.message || "Silero VAD v6.2 installed!")
-            void refresh(false)
-          } else if (prog.stage === "error") {
-            setInlineError({
-              title: "Silero VAD download failed",
-              detail: prog.message || "Download failed.",
-            })
-          }
-        } else if (prog.model_id === "llama-server") {
-          setLlamaProg(prog)
-          if (prog.stage === "installed") {
-            props.onToast(prog.message || "llama-server installed!")
-            void refresh(false)
-          } else if (prog.stage === "error") {
-            setInlineError({
-              title: "llama-server install failed",
-              detail: prog.message || "Could not download llama-server.",
-            })
-          } else if (prog.stage === "cancelled") {
-            void refresh(false)
-          }
-        }
-      })
-      if (disposed) {
-        if (waitTimer) clearInterval(waitTimer)
-        waitTimer = undefined
-        sub()
-        return
-      }
-      offProg = sub
 
       if (props.autoBootstrap && init && !init.inProgress) {
         const lm = init.provs.find((p) => p.id === "lmstudio")
@@ -507,11 +414,11 @@ export function LocalProvidersPanel(props: Props) {
   const activeAsrLoaded = () => loadedAsrList().some((x) => x.includes(activeAsrId()))
 
   const vramTotalGb = () => {
-    const mb = memSnap()?.vram_total_mb || workerStat()?.health?.vram_total_mb || hw()?.vram_total_mb || 0
+    const mb = workerStat()?.health?.vram_total_mb || hw()?.vram_total_mb || 0
     return mb > 0 ? mb / 1024 : 0
   }
   const vramFreeGb = () => {
-    const mb = memSnap()?.vram_free_mb || workerStat()?.health?.vram_free_mb || hw()?.vram_free_mb || 0
+    const mb = workerStat()?.health?.vram_free_mb || hw()?.vram_free_mb || 0
     return mb > 0 ? mb / 1024 : 0
   }
   const vramUsedGb = () => Math.max(0, vramTotalGb() - vramFreeGb())
@@ -598,361 +505,8 @@ export function LocalProvidersPanel(props: Props) {
             </div>
           </div>
 
-          <Show when={vramTotalGb() > 0 || (memSnap()?.combined_rss_mb ?? 0) > 0}>
-            <div class="sv-list-row" style={{ "padding-top": "9px", "padding-bottom": "11px" }}>
-              <div class="sv-list-row__main" style={{ gap: "6px" }}>
-                <div class="sv-row sv-space">
-                  <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11.5px" }}>
-                    VRAM {vramUsedGb().toFixed(1)} / {vramTotalGb().toFixed(1)} GB ({vramPct()}%)
-                    <Show when={memSnap()}>
-                      {(m) => <> · RAM {Math.round(m().combined_rss_mb)} MB</>}
-                    </Show>
-                  </span>
-                  <button
-                    type="button"
-                    disabled={Boolean(busyKey())}
-                    class="sv-link-btn"
-                    onClick={() => void restartGpuWorker()}
-                  >
-                    {busyKey() === "worker-restart" ? props.t("loc_reloading") : props.t("loc_reload_engine")}
-                  </button>
-                </div>
-                <Show when={vramTotalGb() > 0}>
-                  <div class="sv-meter sv-meter--slim">
-                    <div class="sv-meter__fill" style={{ width: `${vramPct()}%` }} />
-                  </div>
-                </Show>
-              </div>
-            </div>
-          </Show>
-
         </div>
       </div>
-
-      {/* 1b. UNIFIED PREREQUISITES & RUNTIME MANAGER */}
-      <Show when={prereqs()}>
-        {(pr) => {
-          const isDlActive = (p: DownloadProgress | null) =>
-            p?.stage === "downloading" || p?.stage === "verifying"
-          const copyText = async (txt: string, label: string) => {
-            try {
-              await navigator.clipboard.writeText(txt)
-              props.onToast(`${label} copied`)
-            } catch {
-              /* ignore */
-            }
-          }
-          return (
-            <div class="sv-hex-section">
-              <div class="sv-hex-section__head">
-                <span class="sv-hex-label">{props.t("pre_sec_title")}</span>
-                <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
-                  {pr().gpu_acceleration_ready
-                    ? props.t("pre_mode_vulkan")
-                    : props.t("pre_mode_cpu")}
-                </span>
-              </div>
-              <div class="sv-group-card">
-                {/* GPU Driver / Vulkan Runtime */}
-                <div class="sv-list-row">
-                  <div class="sv-list-row__main">
-                    <div class="sv-row" style={{ gap: "7px" }}>
-                      <strong>{props.t("pre_gpu_driver")}</strong>
-                      <span class={`sv-mini-tag ${pr().vulkan_dll_present ? "is-green" : "is-amber"}`}>
-                        {pr().vulkan_dll_present ? `✓ ${props.t("pre_ready")}` : props.t("pre_missing")}
-                      </span>
-                    </div>
-                    <span class="sv-muted sv-mono" style={{ "font-size": "11.5px" }}>
-                      {pr().gpu_name}
-                      {pr().vram_total_mb ? ` · ${(pr().vram_total_mb! / 1024).toFixed(1)} GB VRAM` : ""}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Silero VAD v6.2 */}
-                <div class="sv-list-row">
-                  <div class="sv-list-row__main">
-                    <div class="sv-row" style={{ gap: "7px" }}>
-                      <strong>{props.t("pre_vad_title")}</strong>
-                      <span class={`sv-mini-tag ${pr().vad_installed ? "is-green" : "is-amber"}`}>
-                        {pr().vad_installed ? `✓ ${props.t("pre_ready")}` : props.t("pre_not_installed")}
-                      </span>
-                    </div>
-                    <span class="sv-muted" style={{ "font-size": "12px" }}>
-                      {props.t("pre_vad_desc")}
-                    </span>
-                    <Show when={isDlActive(vadProg())}>
-                      <div class="sv-dl-inline" style={{ "max-width": "340px" }}>
-                        <div class="sv-dl-inline__meta">
-                          <span class="sv-mono">{Math.round(vadProg()!.percent)}%</span>
-                          <span class="sv-muted sv-mono">{vadProg()!.message}</span>
-                        </div>
-                        <div class="sv-meter sv-meter--slim">
-                          <div class="sv-meter__fill" style={{ width: `${Math.max(4, vadProg()!.percent)}%` }} />
-                        </div>
-                      </div>
-                    </Show>
-                  </div>
-                  <Show when={!pr().vad_installed && !isDlActive(vadProg())}>
-                    <div class="sv-list-row__action">
-                      <button
-                        type="button"
-                        class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
-                        onClick={async () => {
-                          setInlineError(null)
-                          const r = await daemon.installVad()
-                          if (r.ok && r.data?.ok) {
-                            props.onToast(
-                              r.data.already_installed
-                                ? "Silero VAD already ready"
-                                : "Downloading Silero VAD v6.2 (1.2 MB)...",
-                            )
-                            if (r.data.already_installed) void refresh(false)
-                          } else {
-                            setInlineError({
-                              title: "Failed to install Silero VAD",
-                              detail: r.data?.error ?? "Daemon did not respond.",
-                            })
-                          }
-                        }}
-                      >
-                        {props.t("pre_install_vad")}
-                      </button>
-                    </div>
-                  </Show>
-                </div>
-
-                {/* Standalone llama-server (optional) */}
-                <div class="sv-list-row">
-                  <div class="sv-list-row__main">
-                    <div class="sv-row" style={{ gap: "7px" }}>
-                      <strong>{props.t("pre_llama_title")}</strong>
-                      <span class={`sv-mini-tag ${pr().llama_server_installed ? "is-green" : ""}`}>
-                        {pr().llama_server_installed ? `✓ ${props.t("pre_installed")}` : props.t("pre_optional")}
-                      </span>
-                    </div>
-                    <span class="sv-muted" style={{ "font-size": "12px" }}>
-                      {pr().llama_server_installed
-                        ? props.t("pre_llama_ready_desc")
-                        : pr().lmstudio_cli_available
-                          ? props.t("pre_llama_opt_lms")
-                          : props.t("hub_llama_desc")}
-                    </span>
-                    <Show when={isDlActive(llamaProg())}>
-                      <div class="sv-dl-inline" style={{ "max-width": "340px" }}>
-                        <div class="sv-dl-inline__meta">
-                          <span class="sv-mono">{Math.round(llamaProg()!.percent)}%</span>
-                          <span class="sv-muted sv-mono">{llamaProg()!.message}</span>
-                        </div>
-                        <div class="sv-meter sv-meter--slim">
-                          <div class="sv-meter__fill" style={{ width: `${Math.max(4, llamaProg()!.percent)}%` }} />
-                        </div>
-                      </div>
-                    </Show>
-                  </div>
-                  <div class="sv-list-row__action">
-                    <Show
-                      when={isDlActive(llamaProg())}
-                      fallback={
-                        <button
-                          type="button"
-                          class={`${glassClass(pr().llama_server_installed ? "white" : "blue", { button: true, ripple: true })} g-btn g-btn--sm`}
-                          onClick={async () => {
-                            setInlineError(null)
-                            const r = await daemon.installRuntime("llama-server")
-                            if (r.ok && r.data?.ok) {
-                              props.onToast("Downloading llama-server Vulkan runtime...")
-                            } else {
-                              setInlineError({
-                                title: "Failed to start llama-server download",
-                                detail: r.data?.error ?? "Daemon did not respond.",
-                              })
-                            }
-                          }}
-                        >
-                          {pr().llama_server_installed ? props.t("pre_update") : props.t("hub_llama_install")}
-                        </button>
-                      }
-                    >
-                      <button
-                        type="button"
-                        class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
-                        onClick={async () => {
-                          await daemon.modelCancel("llama-server")
-                          setLlamaProg(null)
-                          props.onToast("Cancelled llama-server download")
-                        }}
-                      >
-                        {props.t("hub_cancel")}
-                      </button>
-                    </Show>
-                  </div>
-                </div>
-
-                {/* Vulkan SDK (Build-Time GPU Accelerator) */}
-                <div
-                  class="sv-list-row"
-                  style={{ "flex-direction": "column", "align-items": "stretch", gap: "10px" }}
-                >
-                  <div class="sv-list-row__main" style={{ gap: "5px", flex: "1 1 auto" }}>
-                    <div class="sv-row" style={{ gap: "7px" }}>
-                      <strong>{props.t("pre_vulkan_sdk_title")}</strong>
-                      <span
-                        class={`sv-mini-tag ${
-                          pr().gpu_acceleration_ready
-                            ? "is-green"
-                            : pr().vulkan_sdk_installed
-                              ? "is-amber"
-                              : ""
-                        }`}
-                      >
-                        {pr().gpu_acceleration_ready
-                          ? `✓ ${props.t("pre_mode_vulkan")}`
-                          : pr().vulkan_sdk_installed
-                            ? props.t("loc_vulkan_rebuild")
-                            : pr().installer_downloaded
-                              ? props.t("pre_installer_ready")
-                              : props.t("pre_optional_build")}
-                      </span>
-                    </div>
-                    <span class="sv-muted" style={{ "font-size": "12px" }}>
-                      {pr().warning_message || props.t("pre_vulkan_active_desc")}
-                    </span>
-                    <Show when={pr().installer_downloaded && !pr().vulkan_sdk_installed}>
-                      <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11px" }}>
-                        {formatBytes(pr().installer_size_bytes)} · {pr().installer_path}
-                      </span>
-                    </Show>
-                    <Show when={!pr().vulkan_build_enabled && pr().rebuild_command}>
-                      <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11px" }}>
-                        {pr().rebuild_command}
-                        {pr().build_tools_available ? "" : ` · (${props.t("pre_cmake_missing")})`}
-                      </span>
-                    </Show>
-                    <Show when={isDlActive(vulkanProg())}>
-                      <div class="sv-dl-inline" style={{ "max-width": "380px" }}>
-                        <div class="sv-dl-inline__meta">
-                          <span class="sv-mono">{Math.round(vulkanProg()!.percent)}%</span>
-                          <span class="sv-muted sv-mono">{vulkanProg()!.message}</span>
-                        </div>
-                        <div class="sv-meter sv-meter--slim">
-                          <div
-                            class="sv-meter__fill"
-                            style={{ width: `${Math.max(4, vulkanProg()!.percent)}%` }}
-                          />
-                        </div>
-                      </div>
-                    </Show>
-                  </div>
-
-                  <Show when={!pr().gpu_acceleration_ready}>
-                    <div class="sv-list-row__action" style={{ "flex-wrap": "wrap" }}>
-                      <Show
-                        when={isDlActive(vulkanProg())}
-                        fallback={
-                          <>
-                            <Show when={pr().installer_downloaded && !pr().vulkan_sdk_installed}>
-                              <button
-                                type="button"
-                                class={`${glassClass("green", { button: true, ripple: true })} g-btn g-btn--sm`}
-                                onClick={async () => {
-                                  const r = await daemon.installVulkan("launch")
-                                  if (r.ok && r.data?.ok) {
-                                    props.onToast("Launched Vulkan SDK installer (approve UAC prompt)")
-                                  } else {
-                                    setInlineError({
-                                      title: "Failed to launch installer",
-                                      detail: r.data?.error ?? "Unknown error",
-                                    })
-                                  }
-                                }}
-                              >
-                                {props.t("loc_run_installer")}
-                              </button>
-                            </Show>
-                            <Show when={!pr().vulkan_sdk_installed}>
-                              <button
-                                type="button"
-                                class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
-                                onClick={async () => {
-                                  setInlineError(null)
-                                  const r = await daemon.installVulkan("download")
-                                  if (r.ok && r.data?.ok) {
-                                    props.onToast("Downloading official LunarG Vulkan SDK...")
-                                  } else {
-                                    setInlineError({
-                                      title: "Failed to start Vulkan SDK download",
-                                      detail: r.data?.error ?? "Daemon did not respond.",
-                                    })
-                                  }
-                                }}
-                              >
-                                {pr().installer_downloaded
-                                  ? props.t("loc_redownload_sdk")
-                                  : pr().partial_bytes
-                                    ? props.t("loc_resume_sdk")
-                                    : props.t("loc_download_sdk")}
-                              </button>
-                            </Show>
-                            <Show when={pr().winget_available && !pr().vulkan_sdk_installed}>
-                              <button
-                                type="button"
-                                class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                                onClick={async () => {
-                                  const r = await daemon.installVulkan("winget")
-                                  if (r.ok && r.data?.ok) {
-                                    props.onToast("Opened winget Vulkan SDK installer terminal")
-                                  } else {
-                                    setInlineError({
-                                      title: "Failed to start winget installer",
-                                      detail: r.data?.error ?? "winget unavailable",
-                                    })
-                                  }
-                                }}
-                              >
-                                winget
-                              </button>
-                            </Show>
-                            <Show when={pr().rebuild_command && !pr().vulkan_build_enabled}>
-                              <button
-                                type="button"
-                                class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                                onClick={() => void copyText(pr().rebuild_command!, "Rebuild command")}
-                              >
-                                {props.t("pre_copy_cmd")}
-                              </button>
-                            </Show>
-                            <button
-                              type="button"
-                              class="sv-link-btn"
-                              onClick={() => void daemon.installVulkan("open_url")}
-                            >
-                              {props.t("loc_official_page")}
-                            </button>
-                          </>
-                        }
-                      >
-                        <button
-                          type="button"
-                          class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
-                          onClick={async () => {
-                            await daemon.modelCancel("vulkan-sdk")
-                            setVulkanProg(null)
-                            props.onToast("Paused Vulkan SDK download")
-                            void refresh(false)
-                          }}
-                        >
-                          {props.t("hub_cancel")}
-                        </button>
-                      </Show>
-                    </div>
-                  </Show>
-                </div>
-              </div>
-            </div>
-          )
-        }}
-      </Show>
 
       {/* 2. UNIFIED HEX-STYLE SPEECH MODEL ROW (SINGLE CLEAN ENTRY POINT TO COMPARISON & INTEGRITY PICKER) */}
       <div class="sv-hex-section">

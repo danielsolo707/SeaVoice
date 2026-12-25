@@ -104,8 +104,25 @@ jobs:
       - name: Rust unit & integration tests
         run: cargo test --workspace --exclude seavoice-desktop
 
-      - name: Desktop (Tauri) compile check
+      - name: Desktop (Tauri) compile check (CPU)
         run: cargo check -p seavoice-desktop
+
+      - name: Install Vulkan SDK (cached) & check Vulkan feature builds
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path "C:\VulkanSDK")) {
+            choco install vulkan-sdk -y --no-progress
+          }
+          $sdk = Get-ChildItem "C:\VulkanSDK" -Directory | Sort-Object Name -Descending | Select-Object -First 1
+          if ($sdk) {
+            $env:VULKAN_SDK = $sdk.FullName
+            "VULKAN_SDK=$($sdk.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "LIB=$($sdk.FullName)\Lib;$env:LIB" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "$($sdk.FullName)\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
+          glslc.exe --version
+          cargo check -p seavoice-cli -p seavoice-desktop --features vulkan
 
       - name: Build CLI daemon binary
         run: cargo build -p seavoice-cli

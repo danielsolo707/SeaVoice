@@ -588,171 +588,71 @@ pub(crate) async fn api_system_prereqs(
     Json(res).into_response()
 }
 
-#[derive(Deserialize, Default)]
-pub(crate) struct InstallVulkanReq {
-    pub(crate) action: Option<String>, // "download" | "launch" | "winget" | "open_url"
-}
-
-pub(crate) async fn api_system_install_vulkan(
-    State(st): State<Arc<DaemonState>>,
-    headers: HeaderMap,
-    body: Option<Json<InstallVulkanReq>>,
-) -> impl IntoResponse {
-    if let Err(code) = check_host(&headers, st.allow_lan) {
-        return code.into_response();
-    }
-    let action = body
-        .and_then(|b| b.0.action)
-        .unwrap_or_else(|| "download".into());
-
-    match action.as_str() {
-        "open_url" => {
-            #[cfg(windows)]
-            let _ = std::process::Command::new("cmd")
-                .args(["/c", "start", "", live_pro::VULKAN_SDK_OFFICIAL_PAGE])
-                .spawn();
-            Json(json!({ "ok": true, "opened": live_pro::VULKAN_SDK_OFFICIAL_PAGE }))
-                .into_response()
-        }
-        "winget" => {
-            #[cfg(windows)]
-            let launched = std::process::Command::new("cmd")
-                .args([
-                    "/c",
-                    "start",
-                    "Vulkan SDK Setup",
-                    "powershell",
-                    "-NoExit",
-                    "-Command",
-                    "winget install --id KhronosGroup.VulkanSDK --accept-package-agreements --accept-source-agreements",
-                ])
-                .spawn()
-                .is_ok();
-            #[cfg(not(windows))]
-            let launched = false;
-            Json(json!({ "ok": launched, "mode": "winget" })).into_response()
-        }
-        "launch" => {
-            let installer = live_pro::vulkan_installer_path(&st.data_dir);
-            if !installer.is_file() {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "ok": false, "error": "Installer not downloaded yet. Click Download Vulkan SDK first." })),
-                )
-                    .into_response();
-            }
-            #[cfg(windows)]
-            let launched = {
-                use std::os::windows::process::CommandExt;
-                let escaped = installer.to_string_lossy().replace('\'', "''");
-                let ps_cmd = format!("Start-Process -FilePath '{escaped}' -Verb RunAs");
-                std::process::Command::new("powershell")
-                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
-                    .creation_flags(0x0800_0000)
-                    .spawn()
-                    .is_ok()
-            };
-            #[cfg(not(windows))]
-            let launched = false;
-            if launched {
-                st.log_event(
-                    "info",
-                    "vulkan-sdk",
-                    "Launched Vulkan SDK installer (awaiting Windows UAC approval)",
-                    Some(installer.to_string_lossy().into_owned()),
-                    Some(
-                        "Complete the setup wizard, then return to Local AI and click Rescan."
-                            .into(),
-                    ),
-                );
-                Json(json!({ "ok": true, "launched": installer.to_string_lossy() })).into_response()
-            } else {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "ok": false, "error": "Could not launch Vulkan SDK installer." })),
-                )
-                    .into_response()
-            }
-        }
-        _ => {
-            if let Some(prev) = st.download_cancels.lock().remove("vulkan-sdk") {
-                prev.store(true, Ordering::SeqCst);
-            }
-            let cancel = Arc::new(AtomicBool::new(false));
-            st.download_cancels
-                .lock()
-                .insert("vulkan-sdk".into(), cancel.clone());
-            let st_bg = st.clone();
-            tokio::spawn(async move {
-                live_pro::download_vulkan_sdk_native(st_bg.clone(), cancel).await;
-                st_bg.download_cancels.lock().remove("vulkan-sdk");
-            });
-            Json(json!({ "ok": true, "downloading": true, "model_id": "vulkan-sdk" }))
-                .into_response()
-        }
-    }
-}
-
-pub(crate) async fn api_system_install_vad(
+pub(crate) async fn api_system_verify_runtime(
     State(st): State<Arc<DaemonState>>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    if engine_transcribe::resolve_silero_vad_path(&st.data_dir).is_some() {
-        let _ = st.transcribe.ensure_vad(&st.data_dir);
-        return Json(json!({ "ok": true, "already_installed": true })).into_response();
-    }
-    if let Some(prev) = st.download_cancels.lock().remove("silero-vad") {
-        prev.store(true, Ordering::SeqCst);
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    st.download_cancels
-        .lock()
-        .insert("silero-vad".into(), cancel.clone());
-    let st_bg = st.clone();
-    tokio::spawn(async move {
-        let dl_tx = st_bg.download_tx.clone();
-        let res = engine_transcribe::download_silero_vad(&st_bg.data_dir, &cancel, |ev| {
-            let stage = match ev.stage {
-                engine_transcribe::DownloadStage::Downloading => "downloading",
-                engine_transcribe::DownloadStage::Verifying => "verifying",
-                engine_transcribe::DownloadStage::Installed => "installed",
-                engine_transcribe::DownloadStage::Cancelled => "cancelled",
-                engine_transcribe::DownloadStage::Error => "error",
-            };
-            let _ = dl_tx.send(DownloadProgress {
-                model_id: "silero-vad".into(),
-                stage: stage.into(),
-                bytes_done: ev.bytes_done,
-                bytes_total: ev.bytes_total,
-                percent: ev.percent,
-                message: ev.message,
-            });
+    let data_dir = st.data_dir.clone();
+    let trans = st.transcribe.clone();
+    let mode = st.pipeline_cfg.lock().compute_device_mode.clone();
+    let (vad_ok, vad_err) = tokio::task::spawn_blocking(move || match trans.ensure_vad(&data_dir) {
+        Ok(loaded) => (loaded, None),
+        Err(e) => (false, Some(e)),
+    })
+    .await
+    .unwrap_or((false, Some("VAD verify task failed".into())));
+
+    let eng = st.transcribe.status();
+    let diarize_cfg = {
+        let p = st.pipeline_cfg.lock();
+        (p.diarization_enabled, p.diarization_device_mode.clone())
+    };
+    let hw = engine_native_win::probe_local_hardware();
+    let llm_gpu = {
+        let mut mgr = st.llm_mgr.lock();
+        mgr.is_running() && mgr.active_ngl.unwrap_or(0) > 0
+    };
+    let diarize_clone = st.diarizer.clone();
+    let (diarize_status, diarize_err) = if diarize_cfg.0 {
+        let dmode = diarize_cfg.1.clone();
+        tokio::task::spawn_blocking(move || {
+            let err = diarize_clone
+                .ensure_loaded(&dmode, hw.has_cuda || hw.has_vulkan, hw.vram_free_mb, llm_gpu)
+                .err();
+            (diarize_clone.status(), err)
         })
-        .await;
-        if res.is_ok() {
-            let _ = st_bg.transcribe.ensure_vad(&st_bg.data_dir);
-            st_bg.log_event(
-                "info",
-                "vad",
-                "Installed & verified Silero VAD v6.2 GGUF",
-                None,
-                None,
-            );
-        } else if let Err(e) = res {
-            st_bg.log_event(
-                "error",
-                "vad",
-                format!("Silero VAD download failed: {e}"),
-                None,
-                None,
-            );
-        }
-        st_bg.download_cancels.lock().remove("silero-vad");
-    });
-    Json(json!({ "ok": true, "downloading": true, "model_id": "silero-vad" })).into_response()
+        .await
+        .unwrap_or_else(|_| (st.diarizer.status(), Some("Diarizer verify failed".into())))
+    } else {
+        (st.diarizer.status(), None)
+    };
+    let prereqs = live_pro::detect_system_prereqs(&st.data_dir);
+    let llama_found = discover_llama_server(&st.data_dir).is_some();
+    let ok = prereqs["vulkan_dll_present"].as_bool().unwrap_or(false) || !eng.is_gpu;
+    Json(json!({
+        "ok": ok,
+        "compute_device_mode": mode,
+        "asr_loaded": eng.loaded,
+        "asr_backend": eng.backend,
+        "asr_backend_requested": eng.backend_requested,
+        "asr_is_gpu": eng.is_gpu,
+        "asr_device_name": eng.device_name,
+        "asr_fallback_reason": eng.fallback_reason,
+        "vad_ready": vad_ok,
+        "vad_error": vad_err,
+        "llama_server_ready": llama_found,
+        "diarizer_assets_present": diarize_status.assets_present,
+        "diarizer_loaded": diarize_status.loaded,
+        "diarizer_backend": diarize_status.backend,
+        "diarizer_fallback_reason": diarize_status.fallback_reason,
+        "diarizer_error": diarize_err,
+        "diarizer_last_embed_ms": diarize_status.last_embed_ms,
+        "runtime": prereqs,
+    }))
+    .into_response()
 }
 
 pub(crate) async fn api_models_found(
@@ -883,12 +783,17 @@ pub(crate) async fn api_worker_restart(
         let m = st.pipeline_cfg.lock().asr_model.clone();
         (!m.is_empty()).then_some(m)
     });
+    let pref = engine_transcribe::BackendPreference::from_mode_str(
+        &st.pipeline_cfg.lock().compute_device_mode,
+    );
     let mut reloaded = None;
     if let Some(mid) = target {
         let eng = st.transcribe.clone();
         let ddir = st.data_dir.clone();
-        if let Ok(Ok(status)) =
-            tokio::task::spawn_blocking(move || eng.load_model(&ddir, &mid)).await
+        if let Ok(Ok(status)) = tokio::task::spawn_blocking(move || {
+            eng.load_model_with_preference(&ddir, &mid, pref, false)
+        })
+        .await
         {
             st.watchdog.heartbeat("asr", "healthy");
             reloaded = Some(status);

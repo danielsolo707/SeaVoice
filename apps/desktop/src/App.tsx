@@ -426,6 +426,7 @@ export function App() {
               setLocalOnline(st.online)
               setLocalStarting(st.starting)
             }}
+            onOpenRuntimeSettings={() => openSettings("local")}
             onToast={showToast}
           />
         </Show>

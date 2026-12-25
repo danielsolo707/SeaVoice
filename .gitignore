@@ -2,6 +2,7 @@ node_modules/
 target/
 dist/
 dist-release/
+build-cache/
 dub_work/
 .venv/
 __pycache__/

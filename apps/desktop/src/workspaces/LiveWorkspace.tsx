@@ -5,6 +5,7 @@ import { closeStalePartials, wrapCueText, type ComputeTier } from "@seavoice/pro
 import type { SettingsTab } from "../components/SettingsModal.js"
 import { GlassSelect, type GlassSelectOption } from "../components/GlassSelect.js"
 import { formatUsd } from "../components/providers/format.js"
+import { parseSpeakerId, speakerColorSlot } from "../lib/speakers.js"
 import {
   DEFAULT_OVERLAY_PREFS,
   daemon,
@@ -16,7 +17,6 @@ import {
   type AudioTelemetry,
   type LiveCue,
   type PipelineConfig,
-  type SessionSummary,
 } from "../lib/daemon.js"
 
 // Module-level snapshot so switching between Live & Compute tabs never flashes empty!
@@ -63,13 +63,9 @@ export function LiveWorkspace(props: Props) {
   const [summaryOpen, setSummaryOpen] = createSignal(false)
   const [summaryBusy, setSummaryBusy] = createSignal(false)
   const [summaryText, setSummaryText] = createSignal("")
-  const [historyOpen, setHistoryOpen] = createSignal(false)
-  const [historySessions, setHistorySessions] = createSignal<SessionSummary[]>([])
-  const [historyQuery, setHistoryQuery] = createSignal("")
-  const [selectedHistoryLines, setSelectedHistoryLines] = createSignal<
-    Array<{ id: number; lang: string; original: string; translation: string }>
-  >([])
-  const [selectedHistoryId, setSelectedHistoryId] = createSignal<number | null>(null)
+  const [activeSessionId, setActiveSessionId] = createSignal<number | null>(null)
+  const [openSpeakerMenuId, setOpenSpeakerMenuId] = createSignal<number | null>(null)
+  const [speakerGenders, setSpeakerGenders] = createSignal<Record<number, string>>({})
   const [lookupOpen, setLookupOpen] = createSignal(false)
   const [lookupBusy, setLookupBusy] = createSignal(false)
   const [lookupError, setLookupError] = createSignal("")
@@ -207,6 +203,22 @@ export function LiveWorkspace(props: Props) {
         return
       }
       if (!daemonOnline()) setDaemonOnline(true)
+      if (stateRes.session_id !== undefined) {
+        const nextSid = stateRes.session_id ?? null
+        if (nextSid !== activeSessionId()) {
+          setActiveSessionId(nextSid)
+          setSpeakerGenders({})
+          setOpenSpeakerMenuId(null)
+          if (nextSid != null) {
+            void daemon.sessionSpeakers(nextSid).then((sr) => {
+              if (disposed || !sr?.speakers) return
+              const map: Record<number, string> = {}
+              for (const sp of sr.speakers) map[sp.speaker_id] = sp.gender_hint || "auto"
+              setSpeakerGenders(map)
+            })
+          }
+        }
+      }
       const seq = typeof stateRes.state_seq === "number" ? stateRes.state_seq : null
       if (seq === null || seq >= lastStateSeq) {
         if (seq !== null) lastStateSeq = seq
@@ -291,10 +303,6 @@ export function LiveWorkspace(props: Props) {
           e.preventDefault()
           e.stopPropagation()
           setSummaryOpen(false)
-        } else if (historyOpen()) {
-          e.preventDefault()
-          e.stopPropagation()
-          setHistoryOpen(false)
         }
       }
     }
@@ -818,27 +826,6 @@ export function LiveWorkspace(props: Props) {
     }
   }
 
-  const openHistoryModal = async () => {
-    setHistoryOpen(true)
-    setSelectedHistoryId(null)
-    setSelectedHistoryLines([])
-    const res = await daemon.sessions()
-    if (res?.sessions) setHistorySessions(res.sessions)
-  }
-
-  const loadHistorySession = async (id: number) => {
-    setSelectedHistoryId(id)
-    const res = await daemon.sessionEntries(id)
-    if (res?.entries) setSelectedHistoryLines(res.entries)
-  }
-
-  const filteredHistorySessions = () => {
-    const q = historyQuery().trim().toLowerCase()
-    return historySessions().filter(
-      (s) => !q || s.title.toLowerCase().includes(q) || s.mode.toLowerCase().includes(q) || String(s.id).includes(q),
-    )
-  }
-
   return (
     <div class="sv-main">
       {/* Compact Setup Assistant / Error Banner (dismissible with ×) */}
@@ -1155,7 +1142,7 @@ export function LiveWorkspace(props: Props) {
               type="button"
               class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
               title={props.t("live_history_hint")}
-              onClick={() => void openHistoryModal()}
+              onClick={() => props.onOpenSettings?.("sessions")}
             >
               {props.t("live_history")}
             </button>
@@ -1207,10 +1194,66 @@ export function LiveWorkspace(props: Props) {
           >
             {(item) => {
               const isFav = () => Boolean(favorites()[item.id])
+              const sid = () => parseSpeakerId(item.speaker)
+              const spkSlot = () => speakerColorSlot(sid())
+              const otherSpeakers = () => {
+                const cur = sid()
+                const ids = new Set<number>()
+                for (const c of feed()) {
+                  const s = parseSpeakerId(c.speaker)
+                  if (s != null && s !== cur) ids.add(s)
+                }
+                return Array.from(ids).sort((a, b) => a - b)
+              }
+              const updateSpkGender = async (targetSid: number, g: "auto" | "female" | "male") => {
+                const sessId = activeSessionId()
+                if (sessId == null) return
+                const r = await daemon.updateSessionSpeaker(sessId, targetSid, { gender_hint: g })
+                if (r.ok) {
+                  setSpeakerGenders((prev) => ({ ...prev, [targetSid]: g }))
+                  setOpenSpeakerMenuId(null)
+                  props.onToast(`${props.t("spk_prefix")} ${targetSid} → ${g}`)
+                }
+              }
+              const mergeInto = async (fromSid: number, intoSid: number) => {
+                const sessId = activeSessionId()
+                if (sessId == null || fromSid === intoSid) return
+                const r = await daemon.mergeSessionSpeakers(sessId, fromSid, intoSid)
+                if (r.ok) {
+                  const next = feed().map((c) =>
+                    parseSpeakerId(c.speaker) === fromSid ? { ...c, speaker: `spk:${intoSid}` } : c,
+                  )
+                  cachedFeedSnapshot = next
+                  setFeed(next)
+                  setOpenSpeakerMenuId(null)
+                  props.onToast(`${props.t("spk_merged")} ${fromSid} → ${intoSid}`)
+                }
+              }
               return (
-                <article class={`${glassClass(isFav() ? "amber" : "gray", { still: true })} sv-item-card sv-cue-card`}>
+                <article
+                  class={`${glassClass(isFav() ? "amber" : "gray", { still: true })} sv-item-card sv-cue-card`}
+                  style={
+                    sid() != null
+                      ? { "border-inline-start": `3px solid ${spkSlot().accentVar}` }
+                      : undefined
+                  }
+                >
                   <div class="sv-row sv-space">
-                    <div class="sv-row" style={{ gap: "6px" }}>
+                    <div class="sv-row" style={{ gap: "6px", "flex-wrap": "wrap" }}>
+                      <Show when={sid() != null}>
+                        <button
+                          type="button"
+                          class={`sv-mini-tag`}
+                          style={{
+                            cursor: "pointer",
+                            "border-inline-start": `3px solid ${spkSlot().accentVar}`,
+                          }}
+                          title={props.t("spk_merge")}
+                          onClick={() => setOpenSpeakerMenuId(openSpeakerMenuId() === item.id ? null : item.id)}
+                        >
+                          {props.t("spk_prefix")} {sid()}
+                        </button>
+                      </Show>
                       <span class="sv-muted sv-mono">[{item.lang.toUpperCase()}]</span>
                       <Show when={item.partial}>
                         <span class="sv-mini-tag">{props.t("live_streaming")}</span>
@@ -1267,6 +1310,43 @@ export function LiveWorkspace(props: Props) {
                       </button>
                     </div>
                   </div>
+                  <Show when={sid() != null && openSpeakerMenuId() === item.id}>
+                    <div
+                      class="sv-row"
+                      style={{
+                        gap: "6px",
+                        "flex-wrap": "wrap",
+                        padding: "6px 8px",
+                        "border-radius": "10px",
+                        background: "var(--sg-surface-soft, rgba(127,127,127,0.08))",
+                      }}
+                    >
+                      {(["auto", "female", "male"] as const).map((g) => (
+                        <button
+                          type="button"
+                          class={`${glassClass((speakerGenders()[sid()!] || "auto") === g ? "mint" : "white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={() => void updateSpkGender(sid()!, g)}
+                        >
+                          {g === "auto"
+                            ? props.t("spk_gender_auto")
+                            : g === "female"
+                              ? props.t("spk_gender_female")
+                              : props.t("spk_gender_male")}
+                        </button>
+                      ))}
+                      <For each={otherSpeakers()}>
+                        {(targetSid) => (
+                          <button
+                            type="button"
+                            class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
+                            onClick={() => void mergeInto(sid()!, targetSid)}
+                          >
+                            {props.t("spk_merge")} → {targetSid}
+                          </button>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
                   <div class="sv-muted sv-bidi" dir="auto">
                     <For each={wrapCueText(item.original, 42, 12)}>
                       {(part) => (
@@ -1440,125 +1520,6 @@ export function LiveWorkspace(props: Props) {
               >
                 {props.t("live_copy_summary")}
               </button>
-            </div>
-          </div>
-        </div>
-        </Portal>
-      </Show>
-
-      {/* LIVE SESSION HISTORY MODAL */}
-      <Show when={historyOpen()}>
-        <Portal>
-        <div
-          class="sv-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label={props.t("live_history_title")}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setHistoryOpen(false)
-          }}
-        >
-          <div class={`${glassClass("white", { still: true })} sv-picker-modal`}>
-            <header class="sv-settings-head">
-              <div class="sv-row" style={{ gap: "10px" }}>
-                <h2 class="sv-settings-head__title" style={{ "font-size": "17px" }}>
-                  {props.t("live_history_title")}
-                </h2>
-                <input
-                  type="search"
-                  class="sv-input sv-input--compact"
-                  placeholder={props.t("live_history_filter_ph")}
-                  value={historyQuery()}
-                  onInput={(e) => setHistoryQuery(e.currentTarget.value)}
-                />
-              </div>
-              <button type="button" class="g-dialog__close" aria-label={props.t("live_close")} onClick={() => setHistoryOpen(false)}>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-                  <path d="M18 6 6 18M6 6l12 12" />
-                </svg>
-              </button>
-            </header>
-
-            <div class="sv-history-split">
-              <div class="sv-group-card sv-history-list">
-                <For
-                  each={filteredHistorySessions()}
-                  fallback={<div class="sv-list-row"><span class="sv-muted">{props.t("live_history_none")}</span></div>}
-                >
-                  {(s) => (
-                    <div
-                      class={`sv-list-row sv-list-row--interactive ${selectedHistoryId() === s.id ? "is-selected" : ""}`}
-                      onClick={() => void loadHistorySession(s.id)}
-                    >
-                      <div class="sv-list-row__main">
-                        <strong>
-                          #{s.id} · {s.title}
-                        </strong>
-                        <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
-                          {s.mode} · {s.entry_count} {props.t("live_history_lines")} · {new Date(s.started * 1000).toLocaleString()}
-                        </span>
-                      </div>
-                      <span class="sv-chevron">›</span>
-                    </div>
-                  )}
-                </For>
-              </div>
-
-              <div class="sv-picker-list sv-selectable">
-                <Show
-                  when={selectedHistoryId() !== null}
-                  fallback={<p class="sv-muted">{props.t("live_history_pick")}</p>}
-                >
-                  <div class="sv-row sv-space" style={{ "margin-bottom": "6px" }}>
-                    <strong>Session #{selectedHistoryId()} ({selectedHistoryLines().length} {props.t("live_history_lines")})</strong>
-                    <div class="sv-row" style={{ gap: "6px" }}>
-                      <button
-                        type="button"
-                        class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
-                        onClick={async () => {
-                          const exp = await daemon.exportSession(selectedHistoryId()!, "srt")
-                          if (exp?.content) {
-                            const blob = new Blob([exp.content], { type: "text/plain;charset=utf-8" })
-                            const u = URL.createObjectURL(blob)
-                            const a = document.createElement("a")
-                            a.href = u
-                            a.download = `seavoice-session-${selectedHistoryId()}.srt`
-                            a.click()
-                            URL.revokeObjectURL(u)
-                            props.onToast(props.t("toast_exported_srt"))
-                          }
-                        }}
-                      >
-                        {props.t("live_export_srt")}
-                      </button>
-                      <button
-                        type="button"
-                        class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                        onClick={async () => {
-                          const exp = await daemon.exportSession(selectedHistoryId()!, "md")
-                          if (exp?.content) void copy(exp.content, props.t("toast_md_transcript"))
-                        }}
-                      >
-                        {props.t("live_copy_md")}
-                      </button>
-                    </div>
-                  </div>
-                  <div class="sv-group-card">
-                    <For each={selectedHistoryLines()}>
-                      {(ln) => (
-                        <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "3px" }}>
-                          <span class="sv-muted sv-bidi" dir="auto" style={{ "font-size": "12px" }}>
-                            [{ln.lang.toUpperCase()}] {ln.original}
-                          </span>
-                          <span class="sv-bidi" dir="auto" style={{ "font-weight": "700", "font-size": "13.5px" }}>
-                            {ln.translation}
-                          </span>
-                        </div>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-              </div>
             </div>
           </div>
         </div>

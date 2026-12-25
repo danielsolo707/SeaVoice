@@ -989,6 +989,17 @@ pub fn resolve_model_path(data_dir: &Path, model_id: &str) -> Option<(PathBuf, &
 }
 
 pub fn resolve_silero_vad_path(data_dir: &Path) -> Option<PathBuf> {
+    if let Some(bundled) = engine_local_models::resolve_bundled_file(&format!(
+        "models/{}",
+        SILERO_VAD_ARTIFACT.local_name()
+    )) {
+        if fs::metadata(&bundled)
+            .map(|m| m.len() == SILERO_VAD_ARTIFACT.bytes)
+            .unwrap_or(false)
+        {
+            return Some(bundled);
+        }
+    }
     resolve_artifact_path(data_dir, &SILERO_VAD_ARTIFACT).map(|(p, _)| p)
 }
 

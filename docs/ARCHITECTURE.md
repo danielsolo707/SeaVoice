@@ -15,9 +15,11 @@ SeaVoice/
 │   │   │   ├── overlay.tsx         # Draggable click-through Movie Glass Overlay
 │   │   │   ├── lib/
 │   │   │   │   ├── daemon.ts       # Typed REST/SSE/Tauri IPC client + shared /api/stream multiplexer
+│   │   │   │   ├── speakers.ts     # Shared speaker ID parser & Sea Glass color slot mapping
 │   │   │   │   └── scrollLock.ts   # Ref-counted body scroll lock for Portal modals
 │   │   │   ├── i18n/index.ts       # EN / FA (RTL) / ZH localization catalog
-│   │   │   ├── components/         # SettingsModal, SpeechModelPickerModal, LocalProvidersPanel, StartupSplash,
+│   │   │   ├── components/         # SettingsModal, RuntimeHardwareSection, SessionHistorySection,
+│   │   │   │                       # SpeechModelPickerModal, LocalProvidersPanel, StartupSplash,
 │   │   │   │                       # FirstRunWizard, GlassSelect, ExitConfirmModal
 │   │   │   │   └── providers/      # ProviderConnectDialog, CustomProviderModal, CloudModelPickerModal,
 │   │   │   │                       # ManageModelsModal, QuickSwitcherModal (Ctrl+K), ProviderLogo, format
@@ -29,6 +31,7 @@ SeaVoice/
 ├── crates/
 │   ├── engine-core/                # Pure Rust: LocalAgreement-2, Consensus Lock, Hallucination Filter, Redactor, CJK guards
 │   ├── engine-audio/               # WASAPI loopback/mic capture (`cpal`), 16kHz resampler, adaptive VAD, dBFS/Peak
+│   ├── engine-diarize/             # Bundled WeSpeaker ResNet34-LM (ort load-dynamic, DirectML/CPU) + per-session clustering
 │   ├── engine-transcribe/          # Pure Rust transcribe.cpp v0.6.0 + Silero VAD v6.2 + 21 Hex GGUFs + SHA-256 downloader
 │   ├── engine-providers/           # Embedded models.dev v2 catalog (341 providers / 11,957 models), multi-account
 │   │   ├── assets/                 # models-dev.v2.json.gz, meta.json, voice-overlay.json
@@ -48,6 +51,7 @@ SeaVoice/
     ├── audit-seaglass.mjs          # Automated Sea Glass compliance contract audit
     ├── benchmark-seavoice.ps1      # Live Release cold launch, idle RAM & API benchmark
     ├── eval-golden.ts              # Headless golden evaluation suite (daemon API/SSE/security/performance)
+    ├── fetch-bundled-runtimes.ps1  # Pinned SHA-256/SHA-512 fetcher for bundled runtime/ (llama-server, VAD, diarize)
     ├── gen_app_icon.py             # Developer-only multi-size icon generator (not required to build/run the app)
     ├── package-release.ps1         # Portable Windows x64 release bundler (version check, VC runtime, checksums)
     └── sync-models-dev.mjs         # Reproducible models.dev v2 catalog + SVG logo allowlist sanitizer/sync
@@ -63,7 +67,7 @@ All routes enforce `host_allowed()` DNS-rebinding protection (localhost-only by 
 | `GET /api/health` | Daemon health & version |
 | `GET /api/hardware` | GPU (`nvidia-smi`), Vulkan DLL, VRAM & LAN IP probe |
 | `GET /api/system/memory` | Single-process daemon RSS & GPU VRAM snapshot |
-| `GET /api/system/prereqs` · `POST /api/system/install-vulkan` · `POST /api/system/install-vad` | Vulkan SDK (`glslc.exe`) + `vulkan` feature + `winget` readiness, LunarG SDK download (`MZ` PE check)/launch/`winget`/open page, Silero VAD v6.2 GGUF install |
+| `GET /api/system/prereqs` · `POST /api/system/verify-runtime` | Bundled runtime (`runtime/` Vulkan ASR, `llama-server`, Silero VAD v6.2, `engine-diarize`) hardware status & self-test (no in-app prerequisite downloads) |
 | `GET /api/system/watchdog` · `POST /api/system/recover` | Crash sentinel, sanitized panic reports, component heartbeats/stalls & soft/hard recovery |
 | `GET/POST /api/system/autostart` · `POST /api/system/pick-file` | Windows Registry autostart toggle & native Win32 file dialog |
 | `GET /api/devices` · `GET /api/audio/apps` · `POST /api/audio/duck` | WASAPI audio devices, CoreAudio per-app sessions & audio ducking |
@@ -73,14 +77,13 @@ All routes enforce `host_allowed()` DNS-rebinding protection (localhost-only by 
 | `GET /api/telemetry` · `GET /api/state` · `GET /api/events` · `POST /api/publish` | Telemetry SSE stream, state snapshot, legacy subtitle SSE stream, manual subtitle publish |
 | `GET /api/stream` | Unified SSE multiplexer emitting `subtitle`, `telemetry`, `progress` & `provider` named events from one socket |
 | `GET /api/qr` · `GET /api/room/translate` | LAN SVG QR code (embeds room token) & QR-authenticated companion translation |
-| `GET /api/sessions` · `GET /api/sessions/{id}/entries` · `GET /api/sessions/{id}/export` · `GET /api/search` | SQLite WAL + FTS5 BM25 history, entries, export & full-text search |
+| `GET /api/sessions` · `PATCH/DELETE /api/sessions/{id}` · `POST /api/sessions/prune` · `GET /api/sessions/{id}/entries` · `GET /api/sessions/{id}/export` · `GET /api/sessions/{id}/speakers` · `PATCH /api/sessions/{id}/speakers/{speaker_id}` · `POST /api/sessions/{id}/speakers/merge` · `DELETE /api/sessions/{id}/voice-data` · `GET /api/search` | SQLite WAL + FTS5 BM25 history, rename/delete/prune, per-session speaker clusters/merge/pronoun hint, voice-data cleanup, speaker-tagged export (`?speakers=1`) & full-text search |
 | `POST /api/lookup` | Cached single-word dictionary lookup through the active translator |
 | `GET/POST /api/pipeline/config` · `GET /api/pipeline/diagnostics` | Persistent settings, presets, vocabulary, context turns, privacy/budget config & readiness |
 | `GET/POST /api/overlay/prefs` | Real-time sync of Movie Glass Overlay style, colors, position & Day/Dusk mode |
 | `GET /api/diagnostics/logs` · `POST /api/diagnostics/clear` | Structured warning/error diagnostics log (incl. missing Vulkan SDK) |
 | `GET /api/models/installed` · `GET /api/models/catalog` · `GET /api/models/verify?lang=...` | Installed model manifest, downloadable catalog, 21-model Hex catalog + custom GGUFs + `top_choices` ranking & integrity |
 | `POST /api/models/download` · `POST /api/models/repair` · `POST /api/models/cancel/{id}` · `GET /api/models/progress` | Resumable `.gguf.partial` download (mirror fallback + SHA-256), repair, cancel & SSE progress |
-| `POST /api/models/install-runtime` | 1-click local runtime installers (`llama-server`, etc.) |
 | `GET /api/models/found` · `POST /api/models/add-file` · `DELETE /api/models/custom/{id}` | Read-only HuggingFace cache GGUF header scanner, native Win32 `.gguf` import & custom model removal (`custom-<16 hex>`) |
 | `POST /api/asr/load` · `POST /api/asr/unload` · `GET /api/worker/status` · `POST /api/worker/restart` | In-process pure-Rust `transcribe.cpp` single-model load/unload & engine status/reload |
 | `GET /api/local/providers` · `POST /api/local/providers/connect` · `/unload` · `POST /api/local/bootstrap` | Headless LM Studio (`lms`) discovery/auto-start, Ollama & `llama-server` |
