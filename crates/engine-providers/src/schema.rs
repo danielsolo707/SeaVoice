@@ -386,6 +386,13 @@ impl CatalogModel {
     }
 
     pub fn preferred_api(&self, preferred_protocols: &[&str]) -> Option<&ApiEndpoint> {
+        if let Some(rec) = &self.recommended_api {
+            if preferred_protocols.contains(&rec.as_str()) {
+                if let Some(ep) = self.apis.iter().find(|a| &a.protocol == rec) {
+                    return Some(ep);
+                }
+            }
+        }
         for want in preferred_protocols {
             if let Some(ep) = self.apis.iter().find(|a| a.protocol == *want) {
                 return Some(ep);

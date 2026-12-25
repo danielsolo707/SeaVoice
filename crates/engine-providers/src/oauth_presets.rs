@@ -194,7 +194,7 @@ pub fn oauth_presets_full_for(provider_id: &str) -> Vec<OAuthPreset> {
                     device_headers: vec![],
                     device_poll_padding_ms: 0,
                     device_default_interval_secs: 5,
-                    account_base_url: None,
+                    account_base_url: Some("https://chatgpt.com/backend-api/codex".into()),
                     account_extra_headers: vec![("originator".into(), "opencode".into())],
                 },
                 OAuthPreset {
@@ -226,7 +226,7 @@ pub fn oauth_presets_full_for(provider_id: &str) -> Vec<OAuthPreset> {
                     device_headers: vec![],
                     device_poll_padding_ms: 3000,
                     device_default_interval_secs: 5,
-                    account_base_url: None,
+                    account_base_url: Some("https://chatgpt.com/backend-api/codex".into()),
                     account_extra_headers: vec![("originator".into(), "opencode".into())],
                 },
             ];
@@ -460,7 +460,8 @@ mod tests {
         }
         let full = find_preset("openai-codex", "chatgpt-browser").unwrap();
         assert_eq!(full.account_base_url.as_deref(), Some("https://chatgpt.com/backend-api/codex"));
-        assert_eq!(find_preset("openai", "chatgpt-browser").unwrap().account_base_url, None);
+        assert_eq!(find_preset("openai", "chatgpt-browser").unwrap().account_base_url.as_deref(), Some("https://chatgpt.com/backend-api/codex"));
+        assert_eq!(find_preset("openai-chatgpt", "chatgpt-browser").unwrap().account_base_url.as_deref(), Some("https://chatgpt.com/backend-api/codex"));
     }
 
     #[test]

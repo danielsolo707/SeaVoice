@@ -27,6 +27,40 @@ pub const DEFAULT_MODELS_DEV_URL: &str =
     "https://models.dev/experimental/v2.0/api.json?type=chat,transcription,speech,realtime,embedding,image,video,decision&include=openai-codex,openai-chatgpt,google-ai-plan";
 pub const CACHE_SCHEMA_VERSION: u32 = 2;
 pub const DEFAULT_REFRESH_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_CATALOG_BYTES: u64 = 64 * 1024 * 1024;
+
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if !s.is_empty() && !parts.last().is_some_and(|p| p.contains(&s)) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    crate::secret::redact_text(&parts.join(": "))
+}
+
+fn decode_catalog_bytes(raw: &[u8], content_encoding: Option<&str>) -> Result<Vec<u8>, String> {
+    let header_gzip = content_encoding.is_some_and(|ce| ce.to_ascii_lowercase().contains("gzip"));
+    let magic_gzip = raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b;
+    if !header_gzip && !magic_gzip {
+        if (raw.len() as u64) > MAX_CATALOG_BYTES {
+            return Err("models.dev catalog payload exceeded maximum allowed size (64 MiB)".into());
+        }
+        return Ok(raw.to_vec());
+    }
+    let mut decoder = GzDecoder::new(raw).take(MAX_CATALOG_BYTES + 1);
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| format!("Failed to decompress gzip models.dev catalog: {e}"))?;
+    if (out.len() as u64) > MAX_CATALOG_BYTES {
+        return Err("models.dev gzip catalog exceeded maximum allowed size (64 MiB)".into());
+    }
+    Ok(out)
+}
 
 /// Self-hosted / local providers that live in SeaVoice's Local Providers section,
 /// not in the External APIs catalog (`ollama-cloud` is a hosted API, so it stays external).
@@ -982,35 +1016,67 @@ impl CatalogStore {
         }
 
         let mut last_err = String::new();
-        let mut resp_opt = None;
+        let mut fetched: Option<(reqwest::StatusCode, Option<String>, Vec<u8>)> = None;
         for attempt in 0..3 {
             let mut req = http
                 .get(&self.source_url)
                 .header("User-Agent", concat!("SeaVoice/", env!("CARGO_PKG_VERSION")))
-                .timeout(Duration::from_secs(12));
+                .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+                .timeout(Duration::from_secs(45));
             if !force {
                 if let Some(et) = old_etag.as_deref() {
                     req = req.header("If-None-Match", et);
                 }
             }
             match req.send().await {
-                Ok(r) => {
-                    resp_opt = Some(r);
-                    break;
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status == reqwest::StatusCode::NOT_MODIFIED || !status.is_success() {
+                        fetched = Some((status, None, Vec::new()));
+                        break;
+                    }
+                    let etag = resp
+                        .headers()
+                        .get(reqwest::header::ETAG)
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from);
+                    let ce = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_ENCODING)
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from);
+                    match resp.bytes().await {
+                        Ok(bytes) => match decode_catalog_bytes(&bytes, ce.as_deref()) {
+                            Ok(decoded) => {
+                                fetched = Some((status, etag, decoded));
+                                break;
+                            }
+                            Err(e) => {
+                                last_err = e;
+                                break;
+                            }
+                        },
+                        Err(e) => {
+                            last_err = format_error_chain(&e);
+                            if attempt < 2 {
+                                tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
-                    last_err = crate::secret::redact_text(&e.to_string());
+                    last_err = format_error_chain(&e);
                     if attempt < 2 {
-                        tokio::time::sleep(Duration::from_millis(200 * (1 << attempt))).await;
+                        tokio::time::sleep(Duration::from_millis(250 * (1 << attempt))).await;
                     }
                 }
             }
         }
-        let Some(resp) = resp_opt else {
+        let Some((status, etag, raw)) = fetched else {
             self.set_last_error(Some(last_err.clone()));
             return Err(last_err);
         };
-        if resp.status() == reqwest::StatusCode::NOT_MODIFIED {
+        if status == reqwest::StatusCode::NOT_MODIFIED {
             let mut next = (*self.snapshot()).clone();
             next.meta.updated_at_epoch = unix_now();
             next.meta.last_refresh_error = None;
@@ -1021,17 +1087,11 @@ impl CatalogStore {
             *self.snap.write() = Arc::new(next);
             return Ok((false, meta));
         }
-        if !resp.status().is_success() {
-            let msg = format!("models.dev HTTP {}", resp.status());
+        if !status.is_success() {
+            let msg = format!("models.dev HTTP {status}");
             self.set_last_error(Some(msg.clone()));
             return Err(msg);
         }
-        let etag = resp
-            .headers()
-            .get(reqwest::header::ETAG)
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
-        let raw = resp.bytes().await.map_err(|e| e.to_string())?;
         let sha = hex::encode(Sha256::digest(&raw));
         if !force && sha == old_sha {
             let mut next = (*self.snapshot()).clone();
@@ -1502,5 +1562,18 @@ mod tests {
         assert_eq!(res.len(), 2); // favorite kept for standard, -fast kept separately!
         assert!(res.iter().any(|m| m.id == "gpt-5-2026-01-01"));
         assert!(res.iter().any(|m| m.id == "gpt-5-fast"));
+    }
+
+    #[test]
+    fn decode_catalog_bytes_handles_plain_and_gzip() {
+        let plain = br#"{"openai":{"id":"openai"}}"#;
+        assert_eq!(decode_catalog_bytes(plain, None).unwrap(), plain);
+
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(plain).unwrap();
+        let gz = enc.finish().unwrap();
+        assert_eq!(decode_catalog_bytes(&gz, Some("gzip")).unwrap(), plain);
+        assert_eq!(decode_catalog_bytes(&gz, None).unwrap(), plain);
+        assert!(decode_catalog_bytes(b"\x1f\x8bnot-valid-gzip", Some("gzip")).is_err());
     }
 }

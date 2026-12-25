@@ -3,7 +3,7 @@
 
 use crate::catalog::CatalogStore;
 use crate::classify::{classify_http_failure, classify_transport_error, headers_to_btree, ClassifiedError, RateLimitInfo};
-use crate::protocols::{apply_auth_headers, build_text_request, parse_text_response, ChatMessage, TextRequestPayload};
+use crate::protocols::{apply_auth_headers, build_text_request, parse_sse_text_response, parse_text_response, ChatMessage, TextRequestPayload};
 use crate::schema::{CatalogModel, ModelLimits, ModelStatus, ModelType, RouteSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -396,7 +396,9 @@ pub async fn verify_provider_connection(
         .timeout(Duration::from_secs(15))
         .json(&built.body);
     for (k, v) in built.headers {
-        rb = rb.header(&k, &v);
+        if !k.eq_ignore_ascii_case("content-type") {
+            rb = rb.header(&k, &v);
+        }
     }
     match rb.send().await {
         Ok(resp) => {
@@ -404,20 +406,46 @@ pub async fn verify_provider_connection(
             let rh = headers_to_btree(resp.headers());
             let rl = crate::classify::parse_rate_limit_details(&rh);
             if resp.status().is_success() {
-                let v: Value = resp.json().await.unwrap_or(Value::Null);
-                let parsed = parse_text_response(&route.protocol, &v);
-                // Best-effort count from catalog when available.
-                let mc = catalog.get_provider(&route.provider_id).map(|p| p.model_count);
-                VerifyReport {
-                    ok: true,
-                    provider_id: route.provider_id.clone(),
-                    model_id: Some(route.model_id.clone()),
-                    protocol: route.protocol.clone(),
-                    latency_ms: t0.elapsed().as_millis() as u64,
-                    sample_output: Some(parsed.text.trim().chars().take(80).collect()),
-                    models_count: mc,
-                    rate_limit: rl,
-                    error: None,
+                let is_sse = rh
+                    .get("content-type")
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+                let body_text = resp.text().await.unwrap_or_default();
+                let parsed_res = if is_sse
+                    || body_text.trim_start().starts_with("event:")
+                    || body_text.trim_start().starts_with("data:")
+                {
+                    parse_sse_text_response(&route.protocol, &body_text)
+                } else {
+                    let v: Value = serde_json::from_str(&body_text).unwrap_or(Value::Null);
+                    Ok(parse_text_response(&route.protocol, &v))
+                };
+                match parsed_res {
+                    Ok(parsed) => {
+                        // Best-effort count from catalog when available.
+                        let mc = catalog.get_provider(&route.provider_id).map(|p| p.model_count);
+                        VerifyReport {
+                            ok: true,
+                            provider_id: route.provider_id.clone(),
+                            model_id: Some(route.model_id.clone()),
+                            protocol: route.protocol.clone(),
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            sample_output: Some(parsed.text.trim().chars().take(80).collect()),
+                            models_count: mc,
+                            rate_limit: rl,
+                            error: None,
+                        }
+                    }
+                    Err(msg) => VerifyReport {
+                        ok: false,
+                        provider_id: route.provider_id.clone(),
+                        model_id: Some(route.model_id.clone()),
+                        protocol: route.protocol.clone(),
+                        latency_ms: t0.elapsed().as_millis() as u64,
+                        sample_output: None,
+                        models_count: None,
+                        rate_limit: rl,
+                        error: Some(classify_http_failure(&route.provider_id, status, &msg, &rh)),
+                    },
                 }
             } else {
                 let txt = resp.text().await.unwrap_or_default();

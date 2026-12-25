@@ -22,9 +22,13 @@ pub mod verify;
 pub use catalog::{collapse_aliases, compare_newest_first, default_auth_header_mode, is_local_provider_id, speed_tier_of_id, CatalogMeta, CatalogSnapshot, CatalogStore};
 pub use classify::{actionable_fix_hint, classify_http_failure, classify_transport_error, headers_to_btree, ClassifiedError, ErrorKind, RateLimitInfo};
 pub use cost::{estimate_cost_usd, estimate_per_1k_lines_usd, evaluate_budget, BudgetAction, BudgetPolicy, BudgetStatus, TokenUsage};
-pub use oauth::{OAuthAttemptStatus, OAuthManager, OAuthStartReq};
+pub use oauth::{
+    extract_chatgpt_account_id_from_jwt, is_chatgpt_codex_base_url, is_openai_platform_default,
+    is_raw_github_oauth_token, CopilotSessionToken, OAuthAttemptStatus, OAuthManager,
+    OAuthStartReq, CHATGPT_CODEX_BASE_URL,
+};
 pub use oauth_presets::{oauth_presets_for, OAuthPresetInfo};
-pub use protocols::{apply_auth_headers, build_text_request, parse_sse_delta, parse_text_response, BuiltHttpRequest, ChatMessage, TextRequestPayload, TextResponse};
+pub use protocols::{apply_auth_headers, build_text_request, parse_sse_delta, parse_sse_text_response, parse_text_response, BuiltHttpRequest, ChatMessage, TextRequestPayload, TextResponse};
 pub use retry::{timeouts_for_model, FamilyTimeouts, RetryPolicy};
 pub use schema::{canonical_provider_alias, resolve_url_templates, ApiCompat, ApiEndpoint, CatalogModel, CatalogProvider, ModelCost, ModelLimits, ModelRef, ModelStatus, ModelType, ProviderFormField, ProviderSummary, ReasoningSpec, RouteSpec, SpeedTierInfo, VariantOption};
 pub use secret::{is_sensitive_header, key_hint, redact_and_truncate, redact_text, redact_url, Secret};

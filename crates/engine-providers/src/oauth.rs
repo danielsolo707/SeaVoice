@@ -199,9 +199,63 @@ async fn write_http_response(socket: &mut tokio::net::TcpStream, status: &str, b
     let _ = socket.shutdown().await;
 }
 
+pub const CHATGPT_CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
+
+#[derive(Debug, Clone)]
+pub struct CopilotSessionToken {
+    pub token: String,
+    pub api_base_url: Option<String>,
+    pub expires_at_ms: u64,
+}
+
+pub fn is_chatgpt_codex_base_url(base_url: &str) -> bool {
+    base_url
+        .to_ascii_lowercase()
+        .contains("chatgpt.com/backend-api/codex")
+}
+
+pub fn is_openai_platform_default(base_url: Option<&str>) -> bool {
+    match base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        None => true,
+        Some(u) => Url::parse(u)
+            .ok()
+            .and_then(|p| p.host_str().map(|h| h.eq_ignore_ascii_case("api.openai.com")))
+            .unwrap_or(false),
+    }
+}
+
+pub fn is_raw_github_oauth_token(token: &str) -> bool {
+    let t = token.trim();
+    t.starts_with("ghu_") || t.starts_with("gho_") || t.starts_with("github_pat_") || t.starts_with("ghp_")
+}
+
+/// Extract the `chatgpt_account_id` routing header value from an OpenAI ChatGPT OAuth JWT
+/// (`id_token` or `access_token`) without logging or validating signatures.
+pub fn extract_chatgpt_account_id_from_jwt(token: &str) -> Option<String> {
+    let payload_b64 = token.trim().split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&decoded).ok()?;
+    let candidates = [
+        claims["https://api.openai.com/auth"]["chatgpt_account_id"].as_str(),
+        claims["chatgpt_account_id"].as_str(),
+        claims["https://api.openai.com/auth"]["organizations"][0]["id"].as_str(),
+        claims["organizations"][0]["id"].as_str(),
+    ];
+    candidates
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .map(String::from)
+}
+
 pub struct OAuthManager {
     attempts: Arc<Mutex<HashMap<String, AttemptRecord>>>,
     refresh_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    copilot_cache: Arc<Mutex<HashMap<String, CopilotSessionToken>>>,
 }
 
 impl Default for OAuthManager {
@@ -215,7 +269,70 @@ impl OAuthManager {
         Self {
             attempts: Arc::new(Mutex::new(HashMap::new())),
             refresh_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            copilot_cache: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Exchange a raw GitHub OAuth token (`ghu_` / `gho_`) for a short-lived Copilot
+    /// inference session token via `GET https://api.github.com/copilot_internal/v2/token`.
+    /// Cached in memory by SHA-256 hash of the raw token until 5 minutes before expiry.
+    pub async fn resolve_copilot_session_token(
+        &self,
+        http: &reqwest::Client,
+        github_token: &str,
+    ) -> Result<CopilotSessionToken, String> {
+        let cache_key = hex::encode(Sha256::digest(github_token.trim().as_bytes()));
+        let now = unix_ms();
+        let margin_ms = 5 * 60 * 1_000;
+        if let Some(hit) = self.copilot_cache.lock().get(&cache_key).cloned() {
+            if hit.expires_at_ms > now.saturating_add(margin_ms) {
+                return Ok(hit);
+            }
+        }
+        let resp = http
+            .get("https://api.github.com/copilot_internal/v2/token")
+            .header("Authorization", format!("token {}", github_token.trim()))
+            .header("Accept", "application/json")
+            .header("User-Agent", concat!("SeaVoice/", env!("CARGO_PKG_VERSION")))
+            .header("Editor-Version", "opencode/1.0")
+            .header("X-GitHub-Api-Version", "2026-08-01")
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+            .map_err(|e| format!("Copilot token exchange failed: {}", crate::secret::redact_text(&e.to_string())))?;
+        let status = resp.status();
+        let body_text = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(format!(
+                "GitHub Copilot token exchange HTTP {status}: {} (verify your GitHub account has an active Copilot plan).",
+                crate::secret::redact_and_truncate(&body_text, 220)
+            ));
+        }
+        let v: Value = serde_json::from_str(&body_text)
+            .map_err(|e| format!("GitHub Copilot token exchange returned invalid JSON: {e}"))?;
+        let token = v["token"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "GitHub Copilot token exchange returned empty 'token'".to_string())?
+            .to_string();
+        let expires_at_ms = v["expires_at"]
+            .as_u64()
+            .filter(|&s| s > 0)
+            .map(|s| s.saturating_mul(1_000))
+            .unwrap_or_else(|| now.saturating_add(25 * 60 * 1_000));
+        let api_base_url = v["endpoints"]["api"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| s.starts_with("https://"))
+            .map(|s| s.trim_end_matches('/').to_string());
+        let entry = CopilotSessionToken {
+            token,
+            api_base_url,
+            expires_at_ms,
+        };
+        self.copilot_cache.lock().insert(cache_key, entry.clone());
+        Ok(entry)
     }
 
     /// Backwards-compatible entry point; resolves presets via `start`.
@@ -914,7 +1031,20 @@ async fn complete_from_redirect_inner(
             return Err(msg);
         }
     };
-    let headers: HashMap<String, String> = rec.account_extra_headers.into_iter().collect();
+    let mut headers: HashMap<String, String> = rec.account_extra_headers.into_iter().collect();
+    if matches!(
+        rec.provider_id.as_str(),
+        "openai" | "openai-codex" | "openai-chatgpt"
+    ) && !headers.keys().any(|k| k.eq_ignore_ascii_case("chatgpt-account-id"))
+    {
+        let account_id = v["id_token"]
+            .as_str()
+            .and_then(extract_chatgpt_account_id_from_jwt)
+            .or_else(|| extract_chatgpt_account_id_from_jwt(&token.access));
+        if let Some(acct_id) = account_id {
+            headers.insert("chatgpt-account-id".into(), acct_id);
+        }
+    }
     let acc = match vault.save_oauth_account_with_meta(
         &rec.provider_id,
         rec.label.as_deref(),
@@ -1532,6 +1662,31 @@ mod tests {
         assert!(constant_time_eq("abc", "abc"));
         assert!(!constant_time_eq("abc", "abd"));
         assert!(!constant_time_eq("abc", "abcd"));
+    }
+
+    #[test]
+    fn codex_jwt_and_copilot_token_helpers_work() {
+        let payload = b64url(br#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_12345"}}"#);
+        let jwt = format!("header.{payload}.sig");
+        assert_eq!(extract_chatgpt_account_id_from_jwt(&jwt).as_deref(), Some("acct_12345"));
+
+        let org_payload = b64url(br#"{"organizations":[{"id":"org_999"}]}"#);
+        let org_jwt = format!("header.{org_payload}.sig");
+        assert_eq!(extract_chatgpt_account_id_from_jwt(&org_jwt).as_deref(), Some("org_999"));
+        assert_eq!(extract_chatgpt_account_id_from_jwt("not-a-jwt"), None);
+
+        assert!(is_chatgpt_codex_base_url("https://chatgpt.com/backend-api/codex"));
+        assert!(is_chatgpt_codex_base_url("https://chatgpt.com/backend-api/codex/"));
+        assert!(!is_chatgpt_codex_base_url("https://api.openai.com/v1"));
+
+        assert!(is_openai_platform_default(None));
+        assert!(is_openai_platform_default(Some("https://api.openai.com/v1")));
+        assert!(!is_openai_platform_default(Some("https://chatgpt.com/backend-api/codex")));
+        assert!(!is_openai_platform_default(Some("https://proxy.example.com/v1")));
+
+        assert!(is_raw_github_oauth_token("ghu_abc123"));
+        assert!(is_raw_github_oauth_token("gho_xyz789"));
+        assert!(!is_raw_github_oauth_token("tid=short_lived_session_token"));
     }
 
     #[tokio::test]

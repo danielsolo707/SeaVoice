@@ -173,22 +173,46 @@ pub fn build_text_request(
             Ok(BuiltHttpRequest { url, headers, body })
         }
         "responses" => {
+            let is_codex = crate::oauth::is_chatgpt_codex_base_url(base);
             let input: Vec<Value> = payload
                 .messages
                 .iter()
-                .map(|m| json!({ "role": m.role, "content": m.content }))
+                .map(|m| {
+                    if is_codex {
+                        let part_type = if m.role == "assistant" {
+                            "output_text"
+                        } else {
+                            "input_text"
+                        };
+                        json!({
+                            "type": "message",
+                            "role": m.role,
+                            "content": [{ "type": part_type, "text": m.content }],
+                        })
+                    } else {
+                        json!({ "role": m.role, "content": m.content })
+                    }
+                })
                 .collect();
             let mut body = json!({
                 "model": route.model_id,
                 "instructions": payload.system,
                 "input": input,
-                "max_output_tokens": payload.max_tokens.max(128),
             });
-            if payload.stream {
+            if is_codex {
+                // ChatGPT Codex Responses endpoint requires store=false and SSE stream=true,
+                // and rejects max_output_tokens on backend-api/codex/responses.
+                body["store"] = json!(false);
                 body["stream"] = json!(true);
-            }
-            if let Some(tier) = &route.service_tier {
-                body["service_tier"] = json!(tier);
+                headers.insert("Accept".into(), "text/event-stream".into());
+            } else {
+                body["max_output_tokens"] = json!(payload.max_tokens.max(128));
+                if payload.stream {
+                    body["stream"] = json!(true);
+                }
+                if let Some(tier) = &route.service_tier {
+                    body["service_tier"] = json!(tier);
+                }
             }
             if let Some(v) = &payload.variant {
                 if let Some(eff) = &v.reasoning_effort {
@@ -529,6 +553,68 @@ pub fn parse_sse_delta(protocol: &str, data: &str) -> (Option<String>, Option<To
     }
 }
 
+/// Parse a full response body that may be either JSON or an SSE event stream
+/// (e.g., ChatGPT Codex `/backend-api/codex/responses`, which always streams SSE).
+pub fn parse_sse_text_response(protocol: &str, raw_body: &str) -> Result<TextResponse, String> {
+    let trimmed = raw_body.trim();
+    if trimmed.starts_with('{') {
+        let v: Value = serde_json::from_str(trimmed).map_err(|e| format!("Invalid JSON response: {e}"))?;
+        if let Some(msg) = v["error"]["message"].as_str().filter(|s| !s.trim().is_empty()) {
+            return Err(msg.to_string());
+        }
+        return Ok(parse_text_response(protocol, &v));
+    }
+    let mut text = String::new();
+    let mut usage = TokenUsage::default();
+    let mut completed_fallback: Option<TextResponse> = None;
+    for line in raw_body.lines() {
+        let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+            continue;
+        };
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(data) {
+            let ev_type = v["type"].as_str().unwrap_or("");
+            if ev_type == "error" || ev_type == "response.failed" {
+                let msg = v["error"]["message"]
+                    .as_str()
+                    .or_else(|| v["response"]["error"]["message"].as_str())
+                    .or_else(|| v["message"].as_str())
+                    .unwrap_or(data);
+                return Err(crate::secret::redact_and_truncate(msg, 256));
+            }
+            if protocol == "responses" && ev_type == "response.completed" && v["response"].is_object() {
+                completed_fallback = Some(parse_text_response("responses", &v["response"]));
+            }
+        }
+        let (delta, u) = parse_sse_delta(protocol, data);
+        if let Some(d) = delta {
+            text.push_str(&d);
+        }
+        if let Some(uu) = u {
+            if uu.input_tokens > 0 { usage.input_tokens = uu.input_tokens; }
+            if uu.output_tokens > 0 { usage.output_tokens = uu.output_tokens; }
+            if uu.reasoning_tokens > 0 { usage.reasoning_tokens = uu.reasoning_tokens; }
+            if uu.cache_read_tokens > 0 { usage.cache_read_tokens = uu.cache_read_tokens; }
+            if uu.cache_write_tokens > 0 { usage.cache_write_tokens = uu.cache_write_tokens; }
+        }
+    }
+    if text.is_empty() {
+        if let Some(fb) = completed_fallback {
+            return Ok(TextResponse {
+                text: fb.text,
+                usage: if usage.input_tokens == 0 && usage.output_tokens == 0 {
+                    fb.usage
+                } else {
+                    usage
+                },
+            });
+        }
+    }
+    Ok(TextResponse { text, usage })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,5 +662,56 @@ mod tests {
 
         let (rd, _) = parse_sse_delta("responses", r#"{"type":"response.output_text.delta","delta":"hello"}"#);
         assert_eq!(rd.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn codex_responses_shaping_and_sse_text_response_parser_work() {
+        let codex_route = RouteSpec {
+            provider_id: "openai".into(),
+            model_id: "gpt-5.4-mini".into(),
+            protocol: "responses".into(),
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            path: None,
+            compat: ApiCompat::default(),
+            temperature_allowed: true,
+            reasoning: ReasoningSpec::default(),
+            variant: None,
+            service_tier: Some("priority".into()),
+            auth_header_mode: "bearer".into(),
+            extra_headers: BTreeMap::new(),
+            unresolved_vars: vec![],
+        };
+        let req = build_text_request(
+            &codex_route,
+            "tok",
+            &BTreeMap::new(),
+            &TextRequestPayload {
+                system: "Reply OK".into(),
+                messages: vec![ChatMessage { role: "user".into(), content: "ping".into() }],
+                max_tokens: 16,
+                temperature: Some(0.0),
+                stream: false,
+                variant: None,
+                prompt_cache_key: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(req.url, "https://chatgpt.com/backend-api/codex/responses");
+        assert_eq!(req.body["store"], false);
+        assert_eq!(req.body["stream"], true);
+        assert!(req.body.get("max_output_tokens").is_none());
+        assert!(req.body.get("service_tier").is_none());
+        assert_eq!(req.body["input"][0]["type"], "message");
+        assert_eq!(req.body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(req.body["input"][0]["content"][0]["text"], "ping");
+
+        let sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"O\"}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"K\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n";
+        let parsed = parse_sse_text_response("responses", sse).unwrap();
+        assert_eq!(parsed.text, "OK");
+        assert_eq!(parsed.usage.input_tokens, 5);
+        assert_eq!(parsed.usage.output_tokens, 2);
+
+        let err_sse = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"Unsupported model\"}}}\n\n";
+        assert!(parse_sse_text_response("responses", err_sse).unwrap_err().contains("Unsupported model"));
     }
 }

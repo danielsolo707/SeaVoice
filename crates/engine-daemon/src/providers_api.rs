@@ -17,11 +17,13 @@ use axum::{
 use engine_providers::{
     build_text_request, canonical_provider_alias, classify_http_failure, classify_transport_error,
     detected_env_names, discover_remote_models, estimate_cost_usd, evaluate_budget,
-    headers_to_btree, is_local_provider_id, oauth_presets_for, parse_sse_delta,
-    parse_text_response, pick_variant_for_policy, verify_provider_connection, AccountUpsertReq,
-    BudgetAction, BudgetPolicy, CatalogModel, ChatMessage, CustomProviderDef, ModelCost, ModelRef,
-    ModelStatus, ModelType, OAuthStartReq, ProviderSummary, RouteSpec, SanitizedExport,
-    TextRequestPayload, TokenUsage,
+    extract_chatgpt_account_id_from_jwt, headers_to_btree, is_chatgpt_codex_base_url,
+    is_local_provider_id, is_openai_platform_default, is_raw_github_oauth_token, oauth_presets_for,
+    parse_sse_delta, parse_sse_text_response, parse_text_response, pick_variant_for_policy,
+    verify_provider_connection, AccountUpsertReq, AuthKind, BudgetAction, BudgetPolicy,
+    CatalogModel, ChatMessage, CustomProviderDef, ModelCost, ModelRef, ModelStatus, ModelType,
+    OAuthStartReq, ProviderSummary, RouteSpec, SanitizedExport, TextRequestPayload, TokenUsage,
+    CHATGPT_CODEX_BASE_URL,
 };
 use engine_storage::{ModelPrefRow, UsageEventRow};
 use futures_util::StreamExt;
@@ -201,16 +203,46 @@ pub(crate) async fn sync_connected_providers_live(st: &DaemonState) -> Vec<Value
     }
     let futs = connected_ids.into_iter().map(|pid| async move {
         let cred = st.vault_v2.get_active_credential(&pid, &[], false);
-        let Some(cred) = cred else {
+        let Some(mut cred) = cred else {
             return json!({ "provider_id": pid, "skipped": true, "reason": "no_credential" });
         };
-        let base = cred
+        let mut base = cred
             .base_url
             .clone()
             .or_else(|| st.catalog.get_provider(&pid).and_then(|p| p.default_base_url))
             .unwrap_or_default();
         if base.trim().is_empty() || check_route_allowed(st, &pid, &base).is_err() {
             return json!({ "provider_id": pid, "skipped": true, "reason": "no_url_or_blocked" });
+        }
+        if cred.auth_kind == AuthKind::Oauth {
+            if let Some(Ok(updated)) = refresh_oauth_if_expiring(
+                st,
+                &pid,
+                cred.account_id.as_deref(),
+                cred.oauth.as_ref(),
+            )
+            .await
+            {
+                cred.api_key = updated.access;
+            }
+            if let Err(e) = apply_oauth_provider_routing(
+                st,
+                &pid,
+                cred.auth_kind.clone(),
+                true,
+                &mut cred.api_key,
+                &mut base,
+                None,
+                None,
+                &mut cred.extra_headers,
+            )
+            .await
+            {
+                return json!({ "provider_id": pid, "ok": false, "error": e });
+            }
+            if is_chatgpt_codex_base_url(&base) {
+                return json!({ "provider_id": pid, "skipped": true, "reason": "codex_oauth_uses_catalog" });
+            }
         }
         let auth_mode = cred
             .auth_header_mode
@@ -975,6 +1007,100 @@ pub(crate) async fn api_custom_provider_delete(
 
 // ── Live Test & Model Discovery ──
 
+fn has_header_ci(headers: &BTreeMap<String, String>, name: &str) -> bool {
+    headers.keys().any(|k| k.eq_ignore_ascii_case(name))
+}
+
+/// Normalize OAuth inference routing for providers whose OAuth token cannot be sent
+/// verbatim to the standard public API endpoint:
+/// - `openai` / `openai-codex` / `openai-chatgpt` OAuth -> `chatgpt.com/backend-api/codex`
+///   with `responses` protocol, `chatgpt-account-id` JWT claim, and `originator`.
+/// - `github-copilot` OAuth (`ghu_` / `gho_`) -> short-lived `copilot_internal/v2/token`
+///   session token (and returned `endpoints.api` base URL).
+async fn apply_oauth_provider_routing(
+    st: &DaemonState,
+    pid: &str,
+    auth_kind: AuthKind,
+    allow_auto_base_redirect: bool,
+    api_key: &mut String,
+    base_url: &mut String,
+    protocol: Option<&mut String>,
+    path: Option<&mut Option<String>>,
+    extra_headers: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    if auth_kind != AuthKind::Oauth || api_key.trim().is_empty() {
+        return Ok(());
+    }
+    if matches!(pid, "openai" | "openai-codex" | "openai-chatgpt") {
+        if allow_auto_base_redirect && is_openai_platform_default(Some(base_url.as_str())) {
+            *base_url = CHATGPT_CODEX_BASE_URL.to_string();
+        }
+        if is_chatgpt_codex_base_url(base_url) {
+            if let Some(p) = protocol {
+                *p = "responses".to_string();
+            }
+            if let Some(pth) = path {
+                *pth = None;
+            }
+            if !has_header_ci(extra_headers, "chatgpt-account-id") {
+                if let Some(acct_id) = extract_chatgpt_account_id_from_jwt(api_key) {
+                    extra_headers.insert("chatgpt-account-id".into(), acct_id);
+                }
+            }
+            if !has_header_ci(extra_headers, "originator") {
+                extra_headers.insert("originator".into(), "opencode".into());
+            }
+        }
+    } else if pid == "github-copilot" && is_raw_github_oauth_token(api_key) {
+        let session = st
+            .oauth
+            .resolve_copilot_session_token(&st.http, api_key)
+            .await?;
+        *api_key = session.token;
+        if allow_auto_base_redirect {
+            if let Some(api_base) = session.api_base_url {
+                *base_url = api_base;
+            }
+        }
+        if !has_header_ci(extra_headers, "Editor-Version") {
+            extra_headers.insert("Editor-Version".into(), "opencode/1.0".into());
+        }
+        if !has_header_ci(extra_headers, "X-GitHub-Api-Version") {
+            extra_headers.insert("X-GitHub-Api-Version".into(), "2026-08-01".into());
+        }
+        if !has_header_ci(extra_headers, "Openai-Intent") {
+            extra_headers.insert("Openai-Intent".into(), "conversation-edits".into());
+        }
+    }
+    Ok(())
+}
+
+async fn refresh_oauth_if_expiring(
+    st: &DaemonState,
+    pid: &str,
+    account_id: Option<&str>,
+    oauth: Option<&engine_providers::OAuthTokenData>,
+) -> Option<Result<engine_providers::OAuthTokenData, String>> {
+    let (aid, tok) = (account_id?, oauth?);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if tok.expires_at_ms == 0 || tok.expires_at_ms > now_ms.saturating_add(5 * 60 * 1000) {
+        return None;
+    }
+    let preset = engine_providers::oauth_presets::oauth_presets_full_for(pid)
+        .into_iter()
+        .find(|p| p.info.token_url.is_some())?;
+    let token_url = preset.info.token_url.unwrap_or_default();
+    let client_id = preset.client_id.unwrap_or_default();
+    Some(
+        st.oauth
+            .refresh_if_needed(&st.vault_v2, &st.http, aid, &token_url, &client_id)
+            .await,
+    )
+}
+
 #[derive(Deserialize)]
 pub(crate) struct ProviderTestReq {
     pub provider_id: String,
@@ -1099,10 +1225,38 @@ pub(crate) async fn api_provider_test(
         }
     }
 
-    let api_key = explicit_key
+    let mut api_key = explicit_key
         .map(String::from)
         .or_else(|| stored.as_ref().map(|c| c.api_key.clone()))
         .unwrap_or_default();
+    let mut auth_kind = if explicit_key.is_some() {
+        AuthKind::ApiKey
+    } else {
+        stored.as_ref().map(|s| s.auth_kind.clone()).unwrap_or(AuthKind::ApiKey)
+    };
+    if explicit_key.is_none() && auth_kind == AuthKind::Oauth {
+        if let Some(res) = refresh_oauth_if_expiring(
+            &st,
+            &pid,
+            stored.as_ref().and_then(|s| s.account_id.as_deref()),
+            stored.as_ref().and_then(|s| s.oauth.as_ref()),
+        )
+        .await
+        {
+            match res {
+                Ok(updated) => {
+                    api_key = updated.access;
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "ok": false, "error": format!("OAuth refresh failed: {}", engine_providers::redact_text(&e)) })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
     let mut setup_vars = stored
         .as_ref()
         .map(|c| c.setup_vars.clone())
@@ -1154,7 +1308,7 @@ pub(crate) async fn api_provider_test(
         .or_else(|| st.catalog.default_model_for(&pid, mt))
         .unwrap_or_default();
 
-    let route = if let Some(cp) = custom_def {
+    let mut route = if let Some(cp) = custom_def {
         RouteSpec {
             provider_id: cp.id,
             model_id,
@@ -1204,6 +1358,29 @@ pub(crate) async fn api_provider_test(
             }
         }
     };
+
+    if explicit_key.is_some() {
+        auth_kind = AuthKind::ApiKey;
+    }
+    if let Err(e) = apply_oauth_provider_routing(
+        &st,
+        &pid,
+        auth_kind,
+        override_base.is_none(),
+        &mut api_key,
+        &mut route.base_url,
+        Some(&mut route.protocol),
+        Some(&mut route.path),
+        &mut route.extra_headers,
+    )
+    .await
+    {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response();
+    }
 
     let client = if is_loopback_url(&route.base_url) {
         &st.local_http
@@ -1367,7 +1544,8 @@ pub(crate) async fn api_provider_discover_models(
         )
             .into_response();
     };
-    let api_key = explicit_key
+    let mut base_url = base_url;
+    let mut api_key = explicit_key
         .map(String::from)
         .or_else(|| stored.as_ref().map(|s| s.api_key.clone()))
         .unwrap_or_default();
@@ -1385,6 +1563,51 @@ pub(crate) async fn api_provider_discover_models(
     }
     if let Some(eh) = req.extra_headers {
         extra.extend(eh);
+    }
+    let auth_kind = if explicit_key.is_some() {
+        AuthKind::ApiKey
+    } else {
+        stored.as_ref().map(|s| s.auth_kind.clone()).unwrap_or(AuthKind::ApiKey)
+    };
+    if explicit_key.is_none() && auth_kind == AuthKind::Oauth {
+        if let Some(res) = refresh_oauth_if_expiring(
+            &st,
+            &pid,
+            stored.as_ref().and_then(|s| s.account_id.as_deref()),
+            stored.as_ref().and_then(|s| s.oauth.as_ref()),
+        )
+        .await
+        {
+            match res {
+                Ok(updated) => api_key = updated.access,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "ok": false, "error": format!("OAuth refresh failed: {}", engine_providers::redact_text(&e)) })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+    if let Err(e) = apply_oauth_provider_routing(
+        &st,
+        &pid,
+        auth_kind,
+        explicit_base.is_none(),
+        &mut api_key,
+        &mut base_url,
+        None,
+        None,
+        &mut extra,
+    )
+    .await
+    {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "ok": false, "error": e })),
+        )
+            .into_response();
     }
     let client = if is_loopback_url(&base_url) {
         &st.local_http
@@ -1953,7 +2176,7 @@ pub(crate) async fn execute_routed_text(
             .unwrap_or_default();
         extra_headers.extend(cred.extra_headers.clone());
 
-        let route = if let Some(cp) = &custom_def {
+        let mut route = if let Some(cp) = &custom_def {
             RouteSpec {
                 provider_id: cp.id.clone(),
                 model_id: model_id.clone(),
@@ -1998,62 +2221,56 @@ pub(crate) async fn execute_routed_text(
         let t0 = Instant::now();
 
         // Refresh expiring OAuth access tokens before sending this candidate's request.
-        if let (Some(aid), Some(tok)) = (cred.account_id.clone(), cred.oauth.clone()) {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            if tok.expires_at_ms > 0 && tok.expires_at_ms <= now_ms.saturating_add(5 * 60 * 1000) {
-                if let Some(preset) = engine_providers::oauth_presets::oauth_presets_full_for(&pid)
-                    .into_iter()
-                    .find(|p| p.info.token_url.is_some())
-                {
-                    let token_url = preset.info.token_url.unwrap_or_default();
-                    let client_id = preset.client_id.unwrap_or_default();
-                    match st
-                        .oauth
-                        .refresh_if_needed(&st.vault_v2, &st.http, &aid, &token_url, &client_id)
-                        .await
-                    {
-                        Ok(updated) => {
-                            if let Some(fresh) = st.vault_v2.get_account_credential(&aid) {
-                                cred.api_key = fresh.api_key;
-                                cred.oauth = fresh.oauth.or(Some(updated));
-                            } else {
-                                cred.api_key = updated.access.clone();
-                                cred.oauth = Some(updated);
-                            }
-                        }
-                        Err(e) => {
-                            let msg = engine_providers::redact_text(&e);
-                            let latency_ms = t0.elapsed().as_millis() as u64;
-                            st.vault_v2.record_account_health(
-                                &aid,
-                                false,
-                                Some(latency_ms),
-                                Some(engine_providers::ErrorKind::Authentication),
-                                Some(&msg),
-                                None,
-                                None,
-                            );
-                            record_usage_row(
-                                st,
-                                task,
-                                &pid,
-                                Some(&aid),
-                                &model_id,
-                                route.variant.as_deref(),
-                                &TokenUsage::default(),
-                                0.0,
-                                latency_ms,
-                                0,
-                                false,
-                                Some(engine_providers::ErrorKind::Authentication.as_str()),
-                            );
-                            last_err = format!("OAuth refresh failed: {msg}");
-                            continue;
+        if let Some(res) = refresh_oauth_if_expiring(
+            st,
+            &pid,
+            cred.account_id.as_deref(),
+            cred.oauth.as_ref(),
+        )
+        .await
+        {
+            match res {
+                Ok(updated) => {
+                    if let Some(aid) = cred.account_id.as_deref() {
+                        if let Some(fresh) = st.vault_v2.get_account_credential(aid) {
+                            cred.api_key = fresh.api_key;
+                            cred.oauth = fresh.oauth.or(Some(updated));
+                        } else {
+                            cred.api_key = updated.access.clone();
+                            cred.oauth = Some(updated);
                         }
                     }
+                }
+                Err(e) => {
+                    let msg = engine_providers::redact_text(&e);
+                    let latency_ms = t0.elapsed().as_millis() as u64;
+                    if let Some(aid) = cred.account_id.as_deref() {
+                        st.vault_v2.record_account_health(
+                            aid,
+                            false,
+                            Some(latency_ms),
+                            Some(engine_providers::ErrorKind::Authentication),
+                            Some(&msg),
+                            None,
+                            None,
+                        );
+                    }
+                    record_usage_row(
+                        st,
+                        task,
+                        &pid,
+                        cred.account_id.as_deref(),
+                        &model_id,
+                        route.variant.as_deref(),
+                        &TokenUsage::default(),
+                        0.0,
+                        latency_ms,
+                        0,
+                        false,
+                        Some(engine_providers::ErrorKind::Authentication.as_str()),
+                    );
+                    last_err = format!("OAuth refresh failed: {msg}");
+                    continue;
                 }
             }
         }
@@ -2095,6 +2312,28 @@ pub(crate) async fn execute_routed_text(
             }
         }
 
+        if let Err(e) = apply_oauth_provider_routing(
+            st,
+            &pid,
+            if override_api_key.is_some() {
+                AuthKind::ApiKey
+            } else {
+                cred.auth_kind
+            },
+            override_base.is_none(),
+            &mut cred.api_key,
+            &mut route.base_url,
+            Some(&mut route.protocol),
+            Some(&mut route.path),
+            &mut route.extra_headers,
+        )
+        .await
+        {
+            last_err = e;
+            continue;
+        }
+        check_route_allowed(st, &pid, &route.base_url)?;
+
         let eff_max_tokens: u64 = if task == "translate" || task == "live_translate" {
             let last_chars = messages
                 .last()
@@ -2129,7 +2368,9 @@ pub(crate) async fn execute_routed_text(
             .timeout(timeout_cfg.total)
             .json(&built.body);
         for (k, v) in &built.headers {
-            rb = rb.header(k, v);
+            if !k.eq_ignore_ascii_case("content-type") {
+                rb = rb.header(k, v);
+            }
         }
 
         let resp = match rb.send().await {
@@ -2141,7 +2382,9 @@ pub(crate) async fn execute_routed_text(
                     .timeout(timeout_cfg.total)
                     .json(&built.body);
                 for (k, v) in &built.headers {
-                    retry = retry.header(k, v);
+                    if !k.eq_ignore_ascii_case("content-type") {
+                        retry = retry.header(k, v);
+                    }
                 }
                 match retry.send().await {
                     Ok(r) => r,
@@ -2428,8 +2671,19 @@ pub(crate) async fn execute_routed_text(
                 }
             }
         } else {
-            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
-            let parsed = parse_text_response(&route.protocol, &v);
+            let is_sse = rh
+                .get("content-type")
+                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+            let body_text = resp.text().await.map_err(|e| e.to_string())?;
+            let parsed = if is_sse
+                || body_text.trim_start().starts_with("event:")
+                || body_text.trim_start().starts_with("data:")
+            {
+                parse_sse_text_response(&route.protocol, &body_text)?
+            } else {
+                let v: Value = serde_json::from_str(&body_text).map_err(|e| e.to_string())?;
+                parse_text_response(&route.protocol, &v)
+            };
             final_text = parsed.text;
             usage = parsed.usage;
         }
