@@ -161,18 +161,36 @@ export function SettingsModal(props: Props) {
   const [fbHealth, setFbHealth] = createSignal<RouteHealthEntry[]>([])
   const [fbStreak, setFbStreak] = createSignal(0)
   const [fbLastPromotion, setFbLastPromotion] = createSignal<PromotionRecord | null>(null)
+  const [fbPromotionHistory, setFbPromotionHistory] = createSignal<PromotionRecord[]>([])
+  const [fbNowMs, setFbNowMs] = createSignal(Date.now())
   const refreshFallbackHealth = async () => {
     const d = await daemon.pipelineDiagnostics()
+    setFbNowMs(Date.now())
     if (d) {
       setFbHealth(d.route_health ?? [])
       setFbStreak(d.primary_fail_streak ?? 0)
       setFbLastPromotion(d.last_promotion ?? null)
+      setFbPromotionHistory(d.promotion_history ?? [])
     }
   }
-  const healthFor = (provider: string, model: string) =>
-    fbHealth().find(
-      (h) => h.provider_id.toLowerCase() === provider.toLowerCase() && h.model === model,
-    )
+  const routeMatchKey = (provider: string, model: string, variant?: string | null) =>
+    `${provider.trim().toLowerCase()}|${model.trim()}|${(variant ?? "").trim()}`
+  const healthFor = (provider: string, model: string, variant?: string | null) => {
+    const want = routeMatchKey(provider, model, variant)
+    return fbHealth().find((h) => routeMatchKey(h.provider_id, h.model, h.variant) === want)
+  }
+  const syncFallbackPatch = (chain: NonNullable<PipelineConfig["fallback_chain"]>) => ({
+    fallback_chain: chain,
+    fallback_provider_id: chain[0]?.provider_id ?? null,
+    fallback_model: chain[0]?.model ?? null,
+  })
+  const formatPromotionTime = (ts: number) => {
+    try {
+      return new Date(ts * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+    } catch {
+      return ""
+    }
+  }
   createEffect(() => {
     if (tab() !== "fallback") return
     void refreshFallbackHealth()
@@ -1067,7 +1085,7 @@ export function SettingsModal(props: Props) {
                     </button>
                   </div>
 
-<div class="sv-list-row">
+                  <div class="sv-list-row">
                     <div class="sv-list-row__main">
                       <strong>{props.t("pipe_lookup_override")}</strong>
                       <span class="sv-muted">{pipeCfg().lookup_ref || props.t("pipe_uses_primary")}</span>
@@ -1557,9 +1575,6 @@ export function SettingsModal(props: Props) {
                 <span class="sv-hex-label">{props.t("pipe_fallback_chain")}</span>
                 <div class="sv-group-card">
                   <p class="sv-muted" style={{ "font-size": "12.5px" }}>{props.t("fb_page_desc")}</p>
-                  <p class="sv-muted" style={{ "font-size": "12.5px" }}>
-                    {props.t("fb_promote_rule").replace("{n}", String(pipeCfg().promote_after_failures ?? 4))}
-                  </p>
 
                   <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "6px" }}>
                     <div class="sv-row sv-space">
@@ -1571,11 +1586,30 @@ export function SettingsModal(props: Props) {
                           {pipeCfg().translation_variant ? `#${pipeCfg().translation_variant}` : ""}
                         </span>
                       </span>
-                      <span class="sv-muted" style={{ "font-size": "12px" }}>
-                        {(pipeCfg().promote_after_failures ?? 4) > 0 && fbStreak() > 0
-                          ? `${props.t("fb_fail_streak")}: ${fbStreak()}/${pipeCfg().promote_after_failures}`
-                          : props.t("fb_health_ok")}
-                      </span>
+                      {(() => {
+                        const ph = () =>
+                          healthFor(
+                            pipeCfg().translation_provider_id,
+                            pipeCfg().translation_model,
+                            pipeCfg().translation_variant,
+                          )
+                        const threshold = () => pipeCfg().promote_after_failures ?? 4
+                        const inCooldown = () => {
+                          const h = ph()
+                          return Boolean(h && h.cooldown_until * 1000 > fbNowMs())
+                        }
+                        return (
+                          <span class="sv-muted" style={{ "font-size": "12px" }} title={ph()?.last_error ?? ""}>
+                            {inCooldown()
+                              ? `${props.t("fb_cooldown")} (~${Math.ceil((ph()!.cooldown_until * 1000 - fbNowMs()) / 60000)}m)`
+                              : fbStreak() > 0
+                                ? threshold() > 0
+                                  ? `${props.t("fb_fail_streak")}: ${fbStreak()}/${threshold()}`
+                                  : `${props.t("fb_fail_streak")}: ${fbStreak()}`
+                                : props.t("fb_health_ok")}
+                          </span>
+                        )
+                      })()}
                     </div>
                   </div>
 
@@ -1597,7 +1631,7 @@ export function SettingsModal(props: Props) {
                     >
                       <For each={pipeCfg().fallback_chain ?? []}>
                         {(hop, idx) => {
-                          const h = () => healthFor(hop.provider_id, hop.model)
+                          const h = () => healthFor(hop.provider_id, hop.model, hop.variant)
                           return (
                             <div class="sv-row sv-space" style={{ gap: "6px" }}>
                               <span class="sv-row" style={{ gap: "6px" }}>
@@ -1609,9 +1643,11 @@ export function SettingsModal(props: Props) {
                                 <Show when={h()}>
                                   {(hh) => (
                                     <span class="sv-muted" style={{ "font-size": "11px" }} title={hh().last_error ?? ""}>
-                                      {hh().cooldown_until * 1000 > Date.now()
-                                        ? `${props.t("fb_cooldown")} (~${Math.ceil((hh().cooldown_until * 1000 - Date.now()) / 60000)}m)`
-                                        : props.t("fb_health_ok")}
+                                      {hh().cooldown_until * 1000 > fbNowMs()
+                                        ? `${props.t("fb_cooldown")} (~${Math.ceil((hh().cooldown_until * 1000 - fbNowMs()) / 60000)}m)`
+                                        : hh().fail_streak > 0
+                                          ? `${props.t("fb_fail_streak")}: ${hh().fail_streak}`
+                                          : props.t("fb_health_ok")}
                                     </span>
                                   )}
                                 </Show>
@@ -1626,7 +1662,7 @@ export function SettingsModal(props: Props) {
                                     const tmp = arr[idx() - 1]
                                     arr[idx() - 1] = arr[idx()]
                                     arr[idx()] = tmp
-                                    void updatePipe({ fallback_chain: arr })
+                                    void updatePipe(syncFallbackPatch(arr))
                                   }}
                                 >
                                   ↑
@@ -1640,7 +1676,7 @@ export function SettingsModal(props: Props) {
                                     const tmp = arr[idx() + 1]
                                     arr[idx() + 1] = arr[idx()]
                                     arr[idx()] = tmp
-                                    void updatePipe({ fallback_chain: arr })
+                                    void updatePipe(syncFallbackPatch(arr))
                                   }}
                                 >
                                   ↓
@@ -1650,7 +1686,7 @@ export function SettingsModal(props: Props) {
                                   class="sv-link-btn"
                                   onClick={() => {
                                     const arr = (pipeCfg().fallback_chain ?? []).filter((_, i) => i !== idx())
-                                    void updatePipe({ fallback_chain: arr })
+                                    void updatePipe(syncFallbackPatch(arr))
                                   }}
                                 >
                                   ×
@@ -1666,7 +1702,11 @@ export function SettingsModal(props: Props) {
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
                       <strong>{props.t("fb_threshold")}</strong>
-                      <span class="sv-muted">{props.t("fb_promote_rule").replace("{n}", String(pipeCfg().promote_after_failures ?? 4))}</span>
+                      <span class="sv-muted">
+                        {(pipeCfg().promote_after_failures ?? 4) > 0
+                          ? props.t("fb_promote_rule").replace("{n}", String(pipeCfg().promote_after_failures ?? 4))
+                          : props.t("fb_promote_rule_off")}
+                      </span>
                     </div>
                     <GlassSelect
                       id="set-promote-after"
@@ -1687,13 +1727,29 @@ export function SettingsModal(props: Props) {
                     />
                   </div>
 
-                  <div class="sv-list-row">
-                    <span class="sv-muted" style={{ "font-size": "12px" }}>
-                      {props.t("fb_last_promotion")}:{" "}
-                      {fbLastPromotion()
-                        ? `${fbLastPromotion()!.from_provider_id}/${fbLastPromotion()!.from_model} → ${fbLastPromotion()!.to_provider_id}/${fbLastPromotion()!.to_model}`
-                        : props.t("fb_none")}
-                    </span>
+                  <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "4px" }}>
+                    <Show
+                      when={fbPromotionHistory().length > 0}
+                      fallback={
+                        <span class="sv-muted" style={{ "font-size": "12px" }}>
+                          {props.t("fb_last_promotion")}:{" "}
+                          {fbLastPromotion()
+                            ? `${fbLastPromotion()!.from_provider_id}/${fbLastPromotion()!.from_model} → ${fbLastPromotion()!.to_provider_id}/${fbLastPromotion()!.to_model} (${formatPromotionTime(fbLastPromotion()!.ts)})`
+                            : props.t("fb_none")}
+                        </span>
+                      }
+                    >
+                      <span class="sv-muted" style={{ "font-size": "12px", "font-weight": "600" }}>
+                        {props.t("fb_recent_promotions")}
+                      </span>
+                      <For each={fbPromotionHistory().slice(0, 5)}>
+                        {(rec) => (
+                          <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11.5px" }}>
+                            {formatPromotionTime(rec.ts)} · {rec.from_provider_id}/{rec.from_model} → {rec.to_provider_id}/{rec.to_model}
+                          </span>
+                        )}
+                      </For>
+                    </Show>
                   </div>
                 </div>
               </div>
@@ -1724,11 +1780,23 @@ export function SettingsModal(props: Props) {
                       translation_variant: variant ?? null,
                     })
                   } else if (target === "fallback") {
-                    const chain = [...(pipeCfg().fallback_chain ?? [])]
-                    if (!chain.some((c) => c.provider_id === model.provider_id && c.model === model.id)) {
-                      chain.push({ provider_id: model.provider_id, model: model.id, variant: variant ?? null })
+                    const pickKey = routeMatchKey(model.provider_id, model.id, variant)
+                    const primaryKey = routeMatchKey(
+                      pipeCfg().translation_provider_id,
+                      pipeCfg().translation_model,
+                      pipeCfg().translation_variant,
+                    )
+                    if (pickKey === primaryKey) {
+                      props.onToast(props.t("fb_already_primary"))
+                      return
                     }
-                    void updatePipe({ fallback_chain: chain })
+                    const chain = [...(pipeCfg().fallback_chain ?? [])]
+                    if (chain.some((c) => routeMatchKey(c.provider_id, c.model, c.variant) === pickKey)) {
+                      props.onToast(props.t("fb_already_in_chain"))
+                      return
+                    }
+                    chain.push({ provider_id: model.provider_id, model: model.id, variant: variant ?? null })
+                    void updatePipe(syncFallbackPatch(chain))
                   } else if (target === "lookup") {
                     void updatePipe({ lookup_ref: `${model.provider_id}/${model.id}${variant ? `#${variant}` : ""}` })
                   } else if (target === "retranslate") {

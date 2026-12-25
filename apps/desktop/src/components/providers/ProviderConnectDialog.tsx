@@ -187,7 +187,12 @@ export function ProviderConnectDialog(props: Props) {
   // Once connected, those collapse away and only Accounts + Models stay visible,
   // unless the user is explicitly adding or editing an account.
   const showConnectTabs = createMemo(
-    () => accounts().length === 0 || addingAccount() || editingId() !== null,
+    () =>
+      accounts().length === 0 ||
+      addingAccount() ||
+      editingId() !== null ||
+      step() === "auth" ||
+      step() === "oauth",
   )
   const activeAccountId = createMemo(() => accounts().find((a) => a.active)?.id ?? accounts()[0]?.id ?? null)
   const editingAccount = createMemo(() => accounts().find((a) => a.id === editingId()) ?? null)

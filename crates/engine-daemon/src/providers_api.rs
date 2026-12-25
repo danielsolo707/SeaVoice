@@ -41,6 +41,18 @@ use tokio_stream::wrappers::BroadcastStream;
 /// dispatcher treats this as "re-dispatch this line under the new config",
 /// never as a model failure (no fail-streak increment).
 pub(crate) const CONFIG_CHANGED_ERR: &str = "CONFIG_CHANGED";
+/// Sentinel error: a newer dispatch token superseded this attempt.
+pub(crate) const SUPERSEDED_ERR: &str = "DISPATCH_SUPERSEDED";
+
+#[derive(Clone, Copy)]
+pub(crate) struct StreamCtx<'a> {
+    pub utterance_id: u64,
+    pub speaker: &'a str,
+    pub original: &'a str,
+    pub target_lang: &'a str,
+    pub source_lang: &'a str,
+    pub dispatch_token: Option<u64>,
+}
 
 impl DaemonState {
     pub(crate) fn emit_provider_event(&self, kind: &str, payload: Value) {
@@ -673,6 +685,7 @@ pub(crate) async fn api_vault_v2_upsert(
                 "credential.updated",
                 json!({ "provider_id": acc.provider_id, "account_id": acc.id }),
             );
+            crate::pipeline::reconcile_pending_translations(st.clone());
             Json(json!({ "ok": true, "account": acc })).into_response()
         }
         Err(e) => (
@@ -699,6 +712,7 @@ pub(crate) async fn api_vault_v2_patch(
                 "credential.updated",
                 json!({ "provider_id": acc.provider_id, "account_id": acc.id }),
             );
+            crate::pipeline::reconcile_pending_translations(st.clone());
             Json(json!({ "ok": true, "account": acc })).into_response()
         }
         Err(e) => (
@@ -748,6 +762,7 @@ pub(crate) async fn api_vault_v2_activate(
                 "credential.switched",
                 json!({ "provider_id": acc.provider_id, "account_id": acc.id }),
             );
+            crate::pipeline::reconcile_pending_translations(st.clone());
             Json(json!({ "ok": true, "account": acc })).into_response()
         }
         Err(e) => (
@@ -1713,7 +1728,7 @@ pub(crate) async fn execute_routed_text(
     model_ref: &ModelRef,
     system: String,
     messages: Vec<ChatMessage>,
-    stream_ctx: Option<(u64, &str, &str, &str, &str)>, // (utterance_id, speaker, original, target_lang, source_lang)
+    stream_ctx: Option<StreamCtx<'_>>,
     variant_policy: &str,
     live: bool,
     override_api_key: Option<&str>,
@@ -2101,7 +2116,13 @@ pub(crate) async fn execute_routed_text(
         let mut usage = TokenUsage::default();
         let mut ttft_ms = 0u64;
         if want_stream && route.protocol != "converse" {
-            let (uid, speaker, original, target_lang, source_lang) = stream_ctx.unwrap();
+            let sctx = stream_ctx.unwrap();
+            let uid = sctx.utterance_id;
+            let speaker = sctx.speaker;
+            let original = sctx.original;
+            let target_lang = sctx.target_lang;
+            let source_lang = sctx.source_lang;
+            let dispatch_token = sctx.dispatch_token;
             let start_gen = st.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
             let start_config_gen = st.config_gen();
             let mut stream = resp.bytes_stream();
@@ -2180,6 +2201,11 @@ pub(crate) async fn execute_routed_text(
                 }
                 if st.config_gen() != start_config_gen {
                     return Err(CONFIG_CHANGED_ERR.into());
+                }
+                if let Some(tok) = dispatch_token {
+                    if !st.is_current_dispatch(uid, tok) {
+                        return Err(SUPERSEDED_ERR.into());
+                    }
                 }
                 let bytes = chunk;
                 sse_buf.extend_from_slice(&bytes);

@@ -358,6 +358,36 @@ pub(crate) async fn api_pipeline_diagnostics(
         String::new()
     };
 
+    let primary_fail_streak = st
+        .route_health_get(&crate::pipeline::route_key_of(
+            &cfg.translation_provider_id,
+            &cfg.translation_model,
+            cfg.translation_variant.as_deref(),
+        ))
+        .fail_streak;
+    let last_promotion = st.last_promotion.lock().clone();
+    let promotion_history: Vec<_> = st.promotion_history.lock().iter().cloned().collect();
+    let route_health: Vec<Value> = st
+        .route_health
+        .lock()
+        .iter()
+        .map(|(key, h)| {
+            let mut parts = key.splitn(3, '|');
+            json!({
+                "key": key,
+                "provider_id": parts.next().unwrap_or(""),
+                "model": parts.next().unwrap_or(""),
+                "variant": parts.next().unwrap_or(""),
+                "fail_streak": h.fail_streak,
+                "cooldown_until": h.cooldown_until,
+                "cooldown_kind": h.cooldown_kind,
+                "last_error": h.last_error,
+                "last_failure_ts": h.last_failure_ts,
+                "last_success_ts": h.last_success_ts,
+            })
+        })
+        .collect();
+
     Json(json!({
         "ok": true,
         "asr_ready": asr_ready,
@@ -382,36 +412,15 @@ pub(crate) async fn api_pipeline_diagnostics(
         "unclean_exit_detected": st.watchdog.unclean_exit_detected.load(Ordering::Relaxed),
         "config_gen": st.config_gen(),
         "promote_after_failures": cfg.promote_after_failures,
-        "primary_fail_streak": st
-            .route_health_get(&crate::pipeline::route_key_of(
-                &cfg.translation_provider_id,
-                &cfg.translation_model,
-                cfg.translation_variant.as_deref(),
-            ))
-            .fail_streak,
+        "primary_fail_streak": primary_fail_streak,
         "promotions_count": st.promotions_count.load(Ordering::Relaxed),
-        "last_promotion": st.last_promotion.lock().clone(),
+        "last_promotion": last_promotion,
+        "promotion_history": promotion_history,
         "live_pending_count": st.live_pending.lock().len(),
-        "route_health": st
-            .route_health
-            .lock()
-            .iter()
-            .map(|(key, h)| {
-                let mut parts = key.splitn(3, '|');
-                json!({
-                    "key": key,
-                    "provider_id": parts.next().unwrap_or(""),
-                    "model": parts.next().unwrap_or(""),
-                    "variant": parts.next().unwrap_or(""),
-                    "fail_streak": h.fail_streak,
-                    "cooldown_until": h.cooldown_until,
-                    "cooldown_kind": h.cooldown_kind,
-                    "last_error": h.last_error,
-                    "last_failure_ts": h.last_failure_ts,
-                    "last_success_ts": h.last_success_ts,
-                })
-            })
-            .collect::<Vec<_>>(),
+        "queue_depth": st.live_queue_depth.load(Ordering::Relaxed),
+        "cooldown_skips": st.cooldown_skips.load(Ordering::Relaxed),
+        "failover_hops": st.failover_hops.load(Ordering::Relaxed),
+        "route_health": route_health,
     }))
     .into_response()
 }

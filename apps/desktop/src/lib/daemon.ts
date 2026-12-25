@@ -1048,7 +1048,11 @@ export const daemon = {
       primary_fail_streak?: number
       promotions_count?: number
       last_promotion?: PromotionRecord | null
+      promotion_history?: PromotionRecord[]
       live_pending_count?: number
+      queue_depth?: number
+      cooldown_skips?: number
+      failover_hops?: number
       route_health?: RouteHealthEntry[]
     }>("/api/pipeline/diagnostics"),
   localProviders: (opts?: { lmstudio_url?: string; ollama_url?: string; custom_url?: string; force?: boolean }) => {

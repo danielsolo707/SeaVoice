@@ -131,6 +131,7 @@ pub struct PendingTranslation {
     pub token: u64,
     pub config_gen: u64,
     pub enqueued_at: f64,
+    pub owner: std::sync::Weak<()>,
     pub sem: Arc<tokio::sync::Semaphore>,
     pub context: Arc<parking_lot::Mutex<pipeline::OrderedContextBuffer>>,
 }
@@ -413,11 +414,17 @@ pub struct DaemonState {
     pub route_health: Mutex<HashMap<String, RouteHealth>>,
     pub promotions_count: AtomicU64,
     pub last_promotion: Mutex<Option<PromotionRecord>>,
+    pub promotion_history: Mutex<VecDeque<PromotionRecord>>,
+    /// Global monotonic dispatch token source (never reused, ABA-free).
+    pub live_dispatch_counter: AtomicU64,
     /// Latest dispatch token per utterance_id; only the newest dispatch may
     /// finalize (single DB row + broadcast) for that line.
     pub live_dispatch_seq: Mutex<HashMap<u64, u64>>,
     /// Finalized utterances awaiting/in translation, for switch reconciliation.
     pub live_pending: Mutex<HashMap<u64, PendingTranslation>>,
+    pub live_queue_depth: AtomicU64,
+    pub cooldown_skips: AtomicU64,
+    pub failover_hops: AtomicU64,
     pub live_state_seq: AtomicU64,
     pub watchdog: WatchdogState,
     pub last_speech_epoch: AtomicU64,
@@ -558,8 +565,13 @@ impl DaemonState {
             route_health: Mutex::new(HashMap::new()),
             promotions_count: AtomicU64::new(0),
             last_promotion: Mutex::new(None),
+            promotion_history: Mutex::new(VecDeque::new()),
+            live_dispatch_counter: AtomicU64::new(0),
             live_dispatch_seq: Mutex::new(HashMap::new()),
             live_pending: Mutex::new(HashMap::new()),
+            live_queue_depth: AtomicU64::new(0),
+            cooldown_skips: AtomicU64::new(0),
+            failover_hops: AtomicU64::new(0),
             live_state_seq: AtomicU64::new(0),
             watchdog,
             last_speech_epoch: AtomicU64::new(0),
@@ -830,13 +842,12 @@ impl DaemonState {
         g
     }
 
-    /// Claim the next dispatch token for an utterance. Only the holder of the
-    /// latest token may finalize the line (one DB row, one final broadcast).
+    /// Claim the next globally unique dispatch token for an utterance. Only the
+    /// holder of the latest token may finalize the line (one DB row, one final broadcast).
     pub fn next_dispatch_token(&self, utterance_id: u64) -> u64 {
-        let mut map = self.live_dispatch_seq.lock();
-        let slot = map.entry(utterance_id).or_insert(0);
-        *slot += 1;
-        *slot
+        let token = self.live_dispatch_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        self.live_dispatch_seq.lock().insert(utterance_id, token);
+        token
     }
 
     pub fn is_current_dispatch(&self, utterance_id: u64, token: u64) -> bool {
@@ -846,6 +857,22 @@ impl DaemonState {
             .copied()
             .unwrap_or(0)
             == token
+    }
+
+    pub fn release_dispatch_token(&self, utterance_id: u64, token: u64) {
+        let mut map = self.live_dispatch_seq.lock();
+        if map.get(&utterance_id).copied() == Some(token) {
+            map.remove(&utterance_id);
+        }
+    }
+
+    pub fn record_promotion(&self, rec: PromotionRecord) {
+        *self.last_promotion.lock() = Some(rec.clone());
+        let mut hist = self.promotion_history.lock();
+        hist.push_front(rec);
+        while hist.len() > 20 {
+            hist.pop_back();
+        }
     }
 
     pub fn route_health_get(&self, key: &str) -> RouteHealth {
@@ -1312,6 +1339,7 @@ pub fn clear_live_subtitles(st: &DaemonState) {
     st.recent.lock().clear();
     st.translation_cache.lock().clear();
     st.live_pending.lock().clear();
+    st.live_dispatch_seq.lock().clear();
     st.bump_live_reset_gen();
     let _ = st.tx.send(LiveSubtitleLine {
         id: 0,

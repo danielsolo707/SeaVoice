@@ -1247,19 +1247,40 @@ pub(crate) async fn api_local_provider_connect(
         default_model: Some(model.clone()),
     });
 
-    let updated_cfg = {
+    let (prev_key, prev_tier, updated_cfg) = {
         let mut cfg = st.pipeline_cfg.lock();
+        let prev_key = crate::pipeline::route_key_of(
+            &cfg.translation_provider_id,
+            &cfg.translation_model,
+            cfg.translation_variant.as_deref(),
+        );
+        let prev_tier = cfg.translation_tier.clone();
         cfg.translation_tier = "local".into();
         cfg.translation_provider_id = pid.clone();
         cfg.translation_model = model.clone();
-        cfg.clone()
+        cfg.translation_variant = None;
+        cfg.fallback_chain = crate::pipeline::normalize_fallback_chain(&cfg);
+        cfg.fallback_provider_id = cfg.fallback_chain.first().map(|h| h.provider_id.clone());
+        cfg.fallback_model = cfg.fallback_chain.first().map(|h| h.model.clone());
+        (prev_key, prev_tier, cfg.clone())
     };
     *st.last_pipeline_error.lock() = None;
     save_persisted_settings(&st);
-    // Switching the primary to this local route mid-session: in-flight and
-    // queued lines re-dispatch under it, and stranded pending lines reconcile.
-    st.bump_config_gen();
-    st.record_route_success(&crate::pipeline::route_key_of(&pid, &model, None));
+    let new_key = crate::pipeline::route_key_of(&pid, &model, None);
+    st.record_route_success(&new_key);
+    if prev_key != new_key || prev_tier != "local" {
+        // Switching the primary to this local route mid-session: abort/re-dispatch
+        // queued & in-flight lines, notify UI, and reconcile any stranded lines.
+        st.bump_config_gen();
+        st.emit_provider_event(
+            "route.config_switched",
+            json!({
+                "provider_id": pid,
+                "model": model,
+                "variant": Value::Null,
+            }),
+        );
+    }
     crate::pipeline::reconcile_pending_translations(st.clone());
 
     Json(json!({
@@ -1442,7 +1463,7 @@ pub(crate) async fn api_local_bootstrap(
                 }
             });
         if !want_lm {
-            return (false, lm_model_used, None);
+            return (false, lm_model_used, None, None);
         }
         let lm_base = st
             .vault
@@ -1475,18 +1496,33 @@ pub(crate) async fn api_local_bootstrap(
                     default_model: (!lm_model_used.is_empty()).then(|| lm_model_used.clone()),
                 });
                 let mut pipe = st.pipeline_cfg.lock();
+                let prev_key = crate::pipeline::route_key_of(
+                    &pipe.translation_provider_id,
+                    &pipe.translation_model,
+                    pipe.translation_variant.as_deref(),
+                );
+                let prev_tier = pipe.translation_tier.clone();
                 pipe.translation_tier = "local".into();
                 pipe.translation_provider_id = "lmstudio".into();
                 if !lm_model_used.is_empty() {
                     pipe.translation_model = lm_model_used.clone();
                 }
-                (true, lm_model_used, None)
+                pipe.translation_variant = None;
+                pipe.fallback_chain = crate::pipeline::normalize_fallback_chain(&pipe);
+                pipe.fallback_provider_id = pipe.fallback_chain.first().map(|h| h.provider_id.clone());
+                pipe.fallback_model = pipe.fallback_chain.first().map(|h| h.model.clone());
+                let new_key = crate::pipeline::route_key_of(
+                    &pipe.translation_provider_id,
+                    &pipe.translation_model,
+                    None,
+                );
+                (true, lm_model_used, Some((prev_key, prev_tier, new_key, pipe.translation_model.clone())), None)
             }
-            Err(e) => (false, lm_model_used, Some(format!("LM Studio: {e}"))),
+            Err(e) => (false, lm_model_used, None, Some(format!("LM Studio: {e}"))),
         }
     };
 
-    let ((worker_health, asr_warn), (lm_online, lm_model_used, lm_warn)) =
+    let ((worker_health, asr_warn), (lm_online, lm_model_used, lm_switched, lm_warn)) =
         tokio::join!(asr_task, lm_task);
     if let Some(w) = asr_warn {
         warnings.push(w);
@@ -1497,6 +1533,21 @@ pub(crate) async fn api_local_bootstrap(
 
     *st.last_pipeline_error.lock() = None;
     save_persisted_settings(&st);
+    if let Some((prev_key, prev_tier, new_key, new_model)) = lm_switched {
+        st.record_route_success(&new_key);
+        if prev_key != new_key || prev_tier != "local" {
+            st.bump_config_gen();
+            st.emit_provider_event(
+                "route.config_switched",
+                json!({
+                    "provider_id": "lmstudio",
+                    "model": new_model,
+                    "variant": Value::Null,
+                }),
+            );
+        }
+        crate::pipeline::reconcile_pending_translations(st.clone());
+    }
     let final_cfg = st.pipeline_cfg.lock().clone();
 
     Json(json!({

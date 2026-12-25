@@ -405,10 +405,23 @@ function FloatingOverlay() {
             const field = (key: string): unknown =>
               payload[key] !== undefined ? payload[key] : nested?.[key]
 
-            if (kind === "route.failover" || kind === "failover") {
+            if (kind === "route.promoted" || kind === "promoted") {
+              const to = `${String(field("to_provider") ?? "fallback")}/${String(field("to_model") ?? "")}`
+              setNoticePill(`Promoted → ${to}`)
+            } else if (kind === "route.failover" || kind === "failover") {
               const to = field("to")
               if (to !== undefined && to !== null && String(to).trim() !== "") {
-                setNoticePill(`Failover → ${String(to)}`)
+                if (field("temporary") === true) {
+                  const streakVal = String(field("fail_streak") ?? "?")
+                  const thrRaw = Number(field("threshold") ?? 0)
+                  setNoticePill(
+                    thrRaw > 0
+                      ? `Temp fallback (${streakVal}/${thrRaw}) → ${String(to)}`
+                      : `Temp fallback (${streakVal}) → ${String(to)}`,
+                  )
+                } else {
+                  setNoticePill(`Failover → ${String(to)}`)
+                }
               } else {
                 const pid = field("provider_id")
                 const reason = field("reason")

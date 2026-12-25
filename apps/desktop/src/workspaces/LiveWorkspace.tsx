@@ -392,7 +392,34 @@ export function LiveWorkspace(props: Props) {
       }
       setFeed((prev) => {
         const idx = prev.findIndex((x) => x.id === line.id)
-        const next = idx >= 0 ? prev.map((item, i) => (i === idx ? line : item)) : [...prev, line].slice(-120)
+        if (idx >= 0) {
+          const next = prev.map((item, i) => (i === idx ? line : item))
+          cachedFeedSnapshot = next
+          return next
+        }
+        // Collapse an adjacent older empty partial card with identical normalized
+        // text (ASR backtrack duplicate) without touching finalized rows.
+        const normText = (s: string) => s.replace(/[\s\p{P}\p{S}]+/gu, "").toLowerCase()
+        const normIn = normText(line.original)
+        const base = prev.slice()
+        const last = base[base.length - 1]
+        if (
+          last &&
+          last.id !== line.id &&
+          last.partial &&
+          last.translation === "" &&
+          normIn.length >= 4 &&
+          normText(last.original) === normIn
+        ) {
+          base.pop()
+        }
+        // Insert in utterance-id order if a previously collapsed/older line arrives late.
+        let insertAt = base.length
+        while (insertAt > 0 && base[insertAt - 1].id > line.id) {
+          insertAt--
+        }
+        base.splice(insertAt, 0, line)
+        const next = base.slice(-120)
         cachedFeedSnapshot = next
         return next
       })
@@ -413,9 +440,10 @@ export function LiveWorkspace(props: Props) {
           payload[key] !== undefined ? payload[key] : nested?.[key]
 
         if (kind === "route.promoted" || kind === "promoted") {
-          setFailoverPill(
-            `Promoted to primary: ${String(field("to_provider") ?? "fallback")}/${String(field("to_model") ?? "")}`,
-          )
+          const route = `${String(field("to_provider") ?? "fallback")}/${String(field("to_model") ?? "")}`
+          const msg = tf("pill_promoted", { route })
+          setFailoverPill(msg)
+          props.onToast(msg)
           if (failoverTimer) clearTimeout(failoverTimer)
           failoverTimer = setTimeout(() => setFailoverPill(null), 10000)
           // Header engine label + metrics must reflect the swapped config now.
@@ -436,15 +464,28 @@ export function LiveWorkspace(props: Props) {
                 : "Account failover",
             )
           } else if (field("temporary") === true) {
+            const to = String(field("to") ?? "fallback")
+            const streakVal = String(field("fail_streak") ?? "?")
+            const thrRaw = Number(field("threshold") ?? 0)
             setFailoverPill(
-              `Temporary fallback (${String(field("fail_streak") ?? "?")}/${String(field("threshold") ?? "?")}) → ${String(field("to") ?? "fallback")}`,
+              thrRaw > 0
+                ? tf("pill_temp_failover", { n: streakVal, t: String(thrRaw), to })
+                : tf("pill_temp_failover_plain", { n: streakVal, to }),
             )
           } else {
-            setFailoverPill(`Failover → ${String(field("to") ?? "fallback")}`)
+            setFailoverPill(tf("pill_failover", { to: String(field("to") ?? "fallback") }))
           }
           if (failoverTimer) clearTimeout(failoverTimer)
           failoverTimer = setTimeout(() => setFailoverPill(null), 6000)
         } else if (kind === "route.config_switched") {
+          const route = `${String(field("provider_id") ?? "")}/${String(field("model") ?? "")}`
+          if (route !== "/") {
+            const msg = tf("pill_config_switched", { route })
+            setFailoverPill(msg)
+            props.onToast(msg)
+            if (failoverTimer) clearTimeout(failoverTimer)
+            failoverTimer = setTimeout(() => setFailoverPill(null), 6000)
+          }
           void daemon.pipelineGet().then((cfgRes) => {
             if (!disposed && cfgRes) {
               setPipeCfg(cfgRes)

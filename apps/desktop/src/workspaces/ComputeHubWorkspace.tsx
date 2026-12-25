@@ -249,12 +249,15 @@ export function ComputeHubWorkspace(props: Props) {
       }
     } else {
       const chain = [...(cur.fallback_chain ?? [])]
-      const exists = chain.some((c) => c.provider_id === model.provider_id && c.model === model.id)
+      const normKey = (p: string, m: string, v?: string | null) =>
+        `${p.trim().toLowerCase()}|${m.trim()}|${(v ?? "").trim()}`
+      const targetKey = normKey(model.provider_id, model.id, variant)
+      const exists = chain.some((c) => normKey(c.provider_id, c.model, c.variant) === targetKey)
       if (!exists) chain.push({ provider_id: model.provider_id, model: model.id, variant: variant ?? null })
       next = {
         ...cur,
-        fallback_provider_id: cur.fallback_provider_id || model.provider_id,
-        fallback_model: cur.fallback_model || model.id,
+        fallback_provider_id: chain[0]?.provider_id ?? null,
+        fallback_model: chain[0]?.model ?? null,
         fallback_chain: chain,
       }
     }

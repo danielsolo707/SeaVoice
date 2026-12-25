@@ -439,6 +439,7 @@ pub async fn translate_with_streaming_and_context(
         target_lang,
         context_pairs,
         glossary,
+        None,
     )
     .await
 }
@@ -459,12 +460,17 @@ pub async fn translate_route_with_streaming_and_context(
     target_lang: &str,
     context_pairs: &[(String, String)],
     glossary: &str,
+    dispatch_token: Option<u64>,
 ) -> Result<(String, u64, bool), String> {
     let cfg = st.pipeline_cfg.lock().clone();
     let preset = cfg.prompt_preset.clone();
     // ASR writes 他 for tā even for women; repair on strong evidence before
     // the model sees the line (displayed text keeps the ASR original).
-    let normalized_original = crate::pipeline::normalize_ta_pronouns(original, context_pairs);
+    let normalized_original = if crate::pipeline::is_chinese_source(source_lang) {
+        crate::pipeline::normalize_ta_pronouns(original, context_pairs)
+    } else {
+        original.to_string()
+    };
     let pid = engine_providers::canonical_provider_alias(route_provider);
     let cache_key = translation_cache_key(
         &pid,
@@ -520,7 +526,14 @@ pub async fn translate_route_with_streaming_and_context(
         .with_variant(route_variant.map(str::to_string));
     let stream_ctx = cfg
         .streaming
-        .then_some((utterance_id, speaker, original, target_lang, source_lang));
+        .then_some(crate::providers_api::StreamCtx {
+            utterance_id,
+            speaker,
+            original,
+            target_lang,
+            source_lang,
+            dispatch_token,
+        });
     // Also honor legacy v1 vault credentials seamlessly during transition.
     let v1_key = st
         .vault
@@ -552,7 +565,7 @@ pub async fn translate_route_with_streaming_and_context(
         v1_base.as_deref(),
     )
     .await?;
-    let mut final_clean = clean_subtitle_translation(&normalized_original, &outcome.text, target_lang);
+    let mut final_clean = clean_subtitle_translation(original, &outcome.text, target_lang);
     if final_clean.is_empty() {
         return Err("Empty translation response".into());
     }
@@ -580,7 +593,7 @@ pub async fn translate_route_with_streaming_and_context(
         .await;
         let retry_clean = retry
             .as_ref()
-            .map(|o| clean_subtitle_translation(&normalized_original, &o.text, target_lang))
+            .map(|o| clean_subtitle_translation(original, &o.text, target_lang))
             .unwrap_or_default();
         if !retry_clean.is_empty()
             && !detect_repetition_loop(&retry_clean)
@@ -612,7 +625,7 @@ pub async fn translate_route_with_streaming_and_context(
     // masculine-only pronouns — retry once with an explicit correction.
     if gender_mismatch(&normalized_original, &final_clean, target_lang) {
         let sys_gender = format!(
-            "{sys}\n\nIMPORTANT: the referent in the previous line is female (她). Rewrite the translation with correct feminine pronouns (she/her), never he/him/his for her."
+            "{sys}\n\nIMPORTANT: the referent in the current line is female (她). Rewrite the translation with correct feminine pronouns (she/her), never he/him/his for her."
         );
         let retry = crate::providers_api::execute_routed_text(
             st,
@@ -629,7 +642,7 @@ pub async fn translate_route_with_streaming_and_context(
         .await;
         let retry_clean = retry
             .as_ref()
-            .map(|o| clean_subtitle_translation(&normalized_original, &o.text, target_lang))
+            .map(|o| clean_subtitle_translation(original, &o.text, target_lang))
             .unwrap_or_default();
         if !retry_clean.is_empty()
             && !detect_repetition_loop(&retry_clean)

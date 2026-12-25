@@ -164,38 +164,131 @@ pub fn classify_route_error(err: &str) -> (&'static str, u64) {
     }
 }
 
+/// True when `source_lang` is empty, `auto`, or a Chinese locale/name so the
+/// spoken `tā` (`他`/`她`) ASR repair never touches non-Chinese text (e.g. Japanese).
+pub fn is_chinese_source(source_lang: &str) -> bool {
+    let s = source_lang.trim().to_ascii_lowercase();
+    s.is_empty()
+        || s == "auto"
+        || s == "zh"
+        || s.starts_with("zh-")
+        || s.starts_with("zh_")
+        || s == "yue"
+        || s.starts_with("yue-")
+        || s == "cmn"
+        || s.contains("chinese")
+        || s.contains("mandarin")
+        || s.contains("cantonese")
+}
+
+const FEMALE_ROLE_WORDS: &[&str] = &[
+    "弟媳", "老婆", "妻子", "媳妇", "女朋友", "侄女", "女儿", "姐姐", "妹妹", "姑妈", "姑姑",
+    "阿姨", "妈妈",
+];
+const MALE_ROLE_WORDS: &[&str] = &[
+    "老公", "丈夫", "女婿", "哥哥", "弟弟", "儿子", "爸爸", "父亲", "先生", "男人",
+];
+
+fn starts_with_female_role(s: &str) -> bool {
+    FEMALE_ROLE_WORDS.iter().any(|w| s.starts_with(w))
+}
+
+fn has_female_predicate(text: &str) -> bool {
+    // Only treat a female role word as naming the pronoun referent when it is
+    // predicated/equated (e.g. 是你弟媳, 当你的老婆, 是我老婆), NOT when it is
+    // possessed/modified by 他/他的 (他老婆 = his wife, 他妈妈 = his mom) or
+    // itself a possessor (妈妈的骄傲 = mom's pride).
+    const COPULA_MARKERS: &[&str] = &["变成", "成为", "作为", "算是", "算", "是", "当"];
+    const DETERMINERS: &[&str] = &[
+        "咱们的", "我们的", "他们的", "她们的", "你的", "我的", "他的", "她的", "一个", "那个",
+        "这个", "咱们", "我们", "你们", "你", "我", "个", "那", "这", "好", "小", "大", "新",
+    ];
+    for role in FEMALE_ROLE_WORDS {
+        for (pos, _) in text.match_indices(role) {
+            let after = &text[pos + role.len()..];
+            if after.starts_with('的') {
+                continue;
+            }
+            let before = &text[..pos];
+            if before.ends_with("他") || before.ends_with("他的") {
+                continue;
+            }
+            let mut trimmed = before;
+            // Strip up to two short determiner/possessive prefixes right before the role.
+            for _ in 0..2 {
+                if let Some(d) = DETERMINERS.iter().find(|d| trimmed.ends_with(**d)) {
+                    trimmed = &trimmed[..trimmed.len() - d.len()];
+                } else {
+                    break;
+                }
+            }
+            if *role == "弟媳" || COPULA_MARKERS.iter().any(|m| trimmed.ends_with(m)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rewrite_standalone_ta(original: &str) -> String {
+    let mut out = String::with_capacity(original.len());
+    let mut prev: Option<char> = None;
+    for (idx, ch) in original.char_indices() {
+        if ch == '\u{4ed6}' {
+            let rest = &original[idx + ch.len_utf8()..];
+            let non_pronoun_prev = matches!(prev, Some('其' | '利' | '无' | '吉' | '排'));
+            let non_pronoun_next = rest.starts_with('们') || rest.starts_with('人');
+            let possessive_female = starts_with_female_role(rest)
+                || rest
+                    .strip_prefix('的')
+                    .is_some_and(starts_with_female_role);
+            if non_pronoun_prev || non_pronoun_next || possessive_female {
+                out.push(ch);
+            } else {
+                out.push('\u{5979}');
+            }
+        } else {
+            out.push(ch);
+        }
+        prev = Some(ch);
+    }
+    out
+}
+
 /// Conservative ASR pronoun repair before translation. Spoken tā is ambiguous
 /// and ASR overwhelmingly writes 他 (he) — in one 555-line history 她 appeared
-/// 5 times vs 他 69 times despite a female-heavy cast, and lines about a
-/// sister-in-law/wife came out as "call him your sister-in-law". We rewrite
-/// 他→她 only on strong evidence: a female role word (弟媳/老婆/妻子/侄女…)
-/// appears in the same line at/after the pronoun, or an explicit 她 screened
-/// the immediately preceding context lines — and never when a male role word
-/// is present. Displayed subtitle text keeps the ASR original; only the
-/// translator input (and its cache key) uses the normalized form.
+/// 5 times vs 他 69 times despite a female-heavy cast. We rewrite standalone
+/// 他→她 only on strong evidence: a female role predicate (e.g. 是你弟媳 /
+/// 当你的老婆) in the same line, or an unambiguous explicit 她 in the last two
+/// context lines with no intervening male role or mixed 他+她 turn. Possessives
+/// (`他老婆`, `他的妈妈`), generic plural (`他们`), and non-pronouns (`其他`)
+/// are never rewritten. Displayed subtitle text keeps the ASR original.
 pub fn normalize_ta_pronouns(original: &str, context_pairs: &[(String, String)]) -> String {
     if !original.contains('\u{4ed6}') || original.contains('\u{5979}') {
         return original.to_string();
     }
-    const FEMALE_ROLE: &[&str] = &[
-        "弟媳", "老婆", "妻子", "媳妇", "女朋友", "侄女", "女儿", "姐姐", "妹妹", "姑妈", "姑姑", "阿姨", "妈妈",
-    ];
-    const MALE_ROLE: &[&str] = &[
-        "老公", "丈夫", "女婿", "哥哥", "弟弟", "儿子", "爸爸", "父亲", "先生", "男人",
-    ];
-    if MALE_ROLE.iter().any(|w| original.contains(w)) {
+    if MALE_ROLE_WORDS.iter().any(|w| original.contains(w)) {
         return original.to_string();
     }
-    let first_ta = original.find('\u{4ed6}').unwrap_or(0);
-    let after = &original[first_ta..];
-    let female_role_after = FEMALE_ROLE.iter().any(|w| after.contains(w));
-    let explicit_she_recent = context_pairs
-        .iter()
-        .rev()
-        .take(2)
-        .any(|(orig_c, _)| orig_c.contains('\u{5979}'));
-    if female_role_after || explicit_she_recent {
-        return original.replace("他们", "她们").replace('\u{4ed6}', "\u{5979}");
+    let female_pred = has_female_predicate(original);
+    let mut explicit_she_recent = false;
+    for (orig_c, _) in context_pairs.iter().rev().take(2) {
+        if MALE_ROLE_WORDS.iter().any(|w| orig_c.contains(w)) {
+            break;
+        }
+        let has_she = orig_c.contains('\u{5979}');
+        let has_he = orig_c.contains('\u{4ed6}');
+        if has_she && has_he {
+            // Mixed-gender turn makes the referent ambiguous.
+            break;
+        }
+        if has_she {
+            explicit_she_recent = true;
+            break;
+        }
+    }
+    if female_pred || explicit_she_recent {
+        return rewrite_standalone_ta(original);
     }
     original.to_string()
 }
@@ -860,8 +953,8 @@ pub struct TranslationJob {
     pub duration_sec: f64,
 }
 
-const PRIMARY_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-const PRIMARY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+const PRIMARY_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+const PRIMARY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 const FALLBACK_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 const MAX_CONFIG_RESTARTS: usize = 4;
 
@@ -877,27 +970,52 @@ async fn wait_watch_change(rx: &mut tokio::sync::watch::Receiver<u64>, from: u64
 }
 
 /// Race one route attempt against config changes, live resets, and a hard
-/// attempt deadline. Dropping the future cancels the HTTP request.
+/// attempt deadline. Dropping the future cancels the HTTP request. Compares
+/// channel-to-channel so an atomic bump in flight before `send_modify` cannot
+/// spuriously abort a fresh round.
 async fn race_route_attempt<F>(
-    state: &crate::DaemonState,
+    mut cfg_rx: tokio::sync::watch::Receiver<u64>,
+    mut reset_rx: tokio::sync::watch::Receiver<u64>,
     fut: F,
     timeout: std::time::Duration,
-    cfg_gen: u64,
-    reset_gen: u64,
 ) -> Result<(String, u64, bool), String>
 where
     F: std::future::Future<Output = Result<(String, u64, bool), String>>,
 {
-    let mut cfg_rx = state.config_gen_watch.subscribe();
-    let mut reset_rx = state.live_reset_watch.subscribe();
+    let cfg_from = *cfg_rx.borrow();
+    let reset_from = *reset_rx.borrow();
     tokio::select! {
         biased;
-        _ = wait_watch_change(&mut cfg_rx, cfg_gen) => Err(crate::providers_api::CONFIG_CHANGED_ERR.into()),
-        _ = wait_watch_change(&mut reset_rx, reset_gen) => Err("cancelled by live reset".into()),
+        _ = wait_watch_change(&mut cfg_rx, cfg_from) => Err(crate::providers_api::CONFIG_CHANGED_ERR.into()),
+        _ = wait_watch_change(&mut reset_rx, reset_from) => Err("cancelled by live reset".into()),
         r = tokio::time::timeout(timeout, fut) => match r {
             Ok(v) => v,
             Err(_) => Err(format!("Route attempt timed out after {} ms", timeout.as_millis())),
         },
+    }
+}
+
+struct QueueDepthGuard<'a>(&'a std::sync::atomic::AtomicU64);
+impl<'a> QueueDepthGuard<'a> {
+    fn enter(counter: &'a std::sync::atomic::AtomicU64) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(counter)
+    }
+}
+impl Drop for QueueDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+struct PendingGuard {
+    state: std::sync::Arc<crate::DaemonState>,
+    utterance_id: u64,
+    token: u64,
+}
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        remove_pending_if_current(&self.state, self.utterance_id, self.token);
     }
 }
 
@@ -906,6 +1024,8 @@ fn remove_pending_if_current(state: &crate::DaemonState, utterance_id: u64, toke
     if pending.get(&utterance_id).map(|p| p.token) == Some(token) {
         pending.remove(&utterance_id);
     }
+    drop(pending);
+    state.release_dispatch_token(utterance_id, token);
 }
 
 /// Promote a successful fallback hop to primary after repeated primary
@@ -933,7 +1053,8 @@ fn try_promote_route(
         return false;
     }
     crate::features::save_persisted_settings(state);
-    state.bump_config_gen();
+    // Update cooldown/streak/history BEFORE bumping config_gen so woken tasks
+    // immediately observe the demoted primary in cooldown and never ping-pong.
     let (kind, secs) = classify_route_error(primary_err);
     let old_key = route_key(expected_primary);
     state.set_route_cooldown(&old_key, kind, secs.max(600), Some(primary_err.to_string()));
@@ -942,13 +1063,14 @@ fn try_promote_route(
     state
         .promotions_count
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    *state.last_promotion.lock() = Some(crate::PromotionRecord {
+    state.record_promotion(crate::PromotionRecord {
         from_provider_id: expected_primary.provider_id.clone(),
         from_model: expected_primary.model.clone(),
         to_provider_id: promoted.provider_id.clone(),
         to_model: promoted.model.clone(),
         ts: crate::unix_now(),
     });
+    state.bump_config_gen();
     state.emit_provider_event(
         "route.promoted",
         serde_json::json!({
@@ -980,6 +1102,8 @@ pub fn spawn_translation_dispatch(
     context_pairs: std::sync::Arc<parking_lot::Mutex<OrderedContextBuffer>>,
 ) -> tokio::task::JoinHandle<()> {
     let token = state.next_dispatch_token(job.utterance_id);
+    let owner = std::sync::Arc::new(());
+    let weak_owner = std::sync::Arc::downgrade(&owner);
     state.live_pending.lock().insert(
         job.utterance_id,
         crate::PendingTranslation {
@@ -992,26 +1116,32 @@ pub fn spawn_translation_dispatch(
             token,
             config_gen: state.config_gen(),
             enqueued_at: crate::unix_now(),
+            owner: weak_owner,
             sem: sem.clone(),
             context: context_pairs.clone(),
         },
     );
     tokio::spawn(async move {
+        let _owner = owner;
+        let _pending_guard = PendingGuard {
+            state: state.clone(),
+            utterance_id: job.utterance_id,
+            token,
+        };
         run_translation_dispatch(state, job, sem, context_pairs, token).await;
     })
 }
 
-/// Re-dispatch pending lines whose config generation is stale (or that have
-/// been waiting abnormally long). Called after manual config changes and after
-/// auto-promotion; superseded dispatches lose their token at finalize time.
+/// Re-dispatch pending lines whose owner task disappeared (orphaned) or that
+/// have been waiting abnormally long (>30s). Live tasks (<30s) wake cleanly via
+/// `config_gen_watch` with zero duplicate task churn.
 pub fn reconcile_pending_translations(state: std::sync::Arc<crate::DaemonState>) {
-    let cfg_gen = state.config_gen();
     let now = crate::unix_now();
     let stale: Vec<TranslationJob> = {
         let pending = state.live_pending.lock();
         pending
             .values()
-            .filter(|p| p.config_gen != cfg_gen || now - p.enqueued_at > 30.0)
+            .filter(|p| p.owner.strong_count() == 0 || now - p.enqueued_at > 30.0)
             .map(|p| TranslationJob {
                 utterance_id: p.utterance_id,
                 speaker: p.speaker.clone(),
@@ -1052,39 +1182,40 @@ async fn run_translation_dispatch(
     let reset_at_start = state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
     // Acquire a translator slot. A config switch while queued wakes us so the
     // attempt reads fresh settings instead of the enqueue-time snapshot.
-    let _permit = loop {
-        if !state.is_current_dispatch(job.utterance_id, token)
-            || state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != reset_at_start
-        {
-            remove_pending_if_current(&state, job.utterance_id, token);
-            return;
-        }
-        let mut cfg_rx = state.config_gen_watch.subscribe();
-        // Compare channel-to-channel: the watch value is the wait's own source
-        // of truth, so a stale channel can never spin this loop.
-        let from_gen = *cfg_rx.borrow();
-        tokio::select! {
-            biased;
-            _ = wait_watch_change(&mut cfg_rx, from_gen) => continue,
-            p = sem.clone().acquire_owned() => match p {
-                Ok(p) => break p,
-                Err(_) => { remove_pending_if_current(&state, job.utterance_id, token); return; }
-            },
+    let _permit = {
+        let _qguard = QueueDepthGuard::enter(&state.live_queue_depth);
+        loop {
+            if !state.is_current_dispatch(job.utterance_id, token)
+                || state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != reset_at_start
+            {
+                return;
+            }
+            let mut cfg_rx = state.config_gen_watch.subscribe();
+            // Compare channel-to-channel: the watch value is the wait's own source
+            // of truth, so a stale channel can never spin this loop.
+            let from_gen = *cfg_rx.borrow();
+            tokio::select! {
+                biased;
+                _ = wait_watch_change(&mut cfg_rx, from_gen) => continue,
+                p = sem.clone().acquire_owned() => match p {
+                    Ok(p) => break p,
+                    Err(_) => return,
+                },
+            }
         }
     };
 
     'round: for _round in 0..MAX_CONFIG_RESTARTS {
         if !state.is_current_dispatch(job.utterance_id, token) {
-            remove_pending_if_current(&state, job.utterance_id, token);
             return;
         }
         if state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != reset_at_start {
-            remove_pending_if_current(&state, job.utterance_id, token);
             return;
         }
+        let cfg_rx = state.config_gen_watch.subscribe();
+        let reset_rx = state.live_reset_watch.subscribe();
         let cfg = state.pipeline_cfg.lock().clone();
         let cfg_gen = state.config_gen();
-        let reset_gen = state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
         let ctx_snapshot = context_pairs.lock().snapshot_before(job.utterance_id);
         let target = cfg.target_language.clone();
         let primary = primary_route_of(&cfg);
@@ -1100,6 +1231,9 @@ async fn run_translation_dispatch(
 
         if phealth.cooldown_until > crate::unix_now() {
             primary_skipped = true;
+            state
+                .cooldown_skips
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             primary_err = Some(format!(
                 "Primary route cooling down ({})",
                 if phealth.cooldown_kind.is_empty() { "cooldown" } else { &phealth.cooldown_kind }
@@ -1122,8 +1256,9 @@ async fn run_translation_dispatch(
                 &target,
                 &ctx_snapshot,
                 &job.vocabulary,
+                Some(token),
             );
-            match race_route_attempt(&state, fut, budget, cfg_gen, reset_gen).await {
+            match race_route_attempt(cfg_rx.clone(), reset_rx.clone(), fut, budget).await {
                 Ok((tr, _ms, _cached)) if !tr.is_empty() => {
                     state.record_route_success(&pkey);
                     translated = Some(tr);
@@ -1135,8 +1270,10 @@ async fn run_translation_dispatch(
                 Err(e) if e == crate::providers_api::CONFIG_CHANGED_ERR => {
                     continue 'round;
                 }
+                Err(e) if e == crate::providers_api::SUPERSEDED_ERR => {
+                    return;
+                }
                 Err(e) if e == "cancelled by live reset" => {
-                    remove_pending_if_current(&state, job.utterance_id, token);
                     return;
                 }
                 Err(e) => {
@@ -1154,15 +1291,18 @@ async fn run_translation_dispatch(
             let chain = normalize_fallback_chain(&cfg);
             if !primary_skipped {
                 if let Some(first) = chain.first() {
+                    let streak_label = if threshold == 0 {
+                        format!("streak {streak}, auto-promote off")
+                    } else {
+                        format!("streak {streak}/{threshold}")
+                    };
                     state.log_event(
                         "warn",
                         "translate",
                         format!(
-                            "Primary '{}/{}' failed (streak {}/{}); falling back to '{}/{}'",
+                            "Primary '{}/{}' failed ({streak_label}); falling back to '{}/{}'",
                             cfg.translation_provider_id,
                             cfg.translation_model,
-                            streak,
-                            if threshold == 0 { 0 } else { threshold },
                             first.provider_id,
                             first.model
                         ),
@@ -1177,6 +1317,9 @@ async fn run_translation_dispatch(
                 }
                 let hkey = route_key(hop);
                 if state.route_in_cooldown(&hkey) {
+                    state
+                        .cooldown_skips
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
                 let fb_id = engine_providers::canonical_provider_alias(&hop.provider_id);
@@ -1198,6 +1341,9 @@ async fn run_translation_dispatch(
                 if !has_cred {
                     continue;
                 }
+                state
+                    .failover_hops
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 state.emit_provider_event(
                     "route.failover",
                     serde_json::json!({
@@ -1221,8 +1367,9 @@ async fn run_translation_dispatch(
                     &target,
                     &ctx_snapshot,
                     &job.vocabulary,
+                    Some(token),
                 );
-                match race_route_attempt(&state, fut, FALLBACK_ATTEMPT_TIMEOUT, cfg_gen, reset_gen).await {
+                match race_route_attempt(cfg_rx.clone(), reset_rx.clone(), fut, FALLBACK_ATTEMPT_TIMEOUT).await {
                     Ok((tr, _ms, _cached)) if !tr.is_empty() => {
                         state.record_route_success(&hkey);
                         translated = Some(tr);
@@ -1236,8 +1383,10 @@ async fn run_translation_dispatch(
                     Err(e) if e == crate::providers_api::CONFIG_CHANGED_ERR => {
                         continue 'round;
                     }
+                    Err(e) if e == crate::providers_api::SUPERSEDED_ERR => {
+                        return;
+                    }
                     Err(e) if e == "cancelled by live reset" => {
-                        remove_pending_if_current(&state, job.utterance_id, token);
                         return;
                     }
                     Err(e) => {
@@ -1248,15 +1397,32 @@ async fn run_translation_dispatch(
             }
             if translated.is_some() && should_promote(streak, threshold) {
                 if let Some(hop) = used_hop.clone() {
-                    let _ = try_promote_route(&state, &primary, &hop, cfg_gen, &err_text);
+                    if try_promote_route(&state, &primary, &hop, cfg_gen, &err_text) {
+                        reconcile_pending_translations(state.clone());
+                    }
                 }
             }
             if translated.is_none() && should_promote(streak, threshold) && !primary_skipped {
-                // Latched at threshold with nothing serving: park the primary
-                // in a long cooldown; the first later fallback success (on a
-                // skipped line) will promote then.
-                let (kind, secs) = classify_route_error(&err_text);
-                state.set_route_cooldown(&pkey, kind, secs, Some(err_text.clone()));
+                if !chain.is_empty() {
+                    // Latched at threshold with nothing serving: park the primary
+                    // in cooldown so later lines try the fallback directly; the
+                    // first fallback success promotes then.
+                    let (kind, secs) = classify_route_error(&err_text);
+                    state.set_route_cooldown(&pkey, kind, secs, Some(err_text.clone()));
+                } else {
+                    // No fallback exists to take over: keep retrying the primary
+                    // instead of black-holing every line in cooldown.
+                    state.log_event(
+                        "warn",
+                        "translate",
+                        format!(
+                            "Primary '{}/{}' reached failure streak {streak}, but no fallback model is configured; continuing to retry",
+                            cfg.translation_provider_id, cfg.translation_model
+                        ),
+                        Some(err_text.clone()),
+                        Some("Add a fallback model in Settings → Fallback Models to enable automatic failover and promotion.".into()),
+                    );
+                }
             }
         }
 
@@ -2065,10 +2231,45 @@ mod glossary_tests {
             "他是我弟弟，你别跟他计较。"
         );
         // Already-explicit 她 lines are untouched.
-        assert_eq!(
-            normalize_ta_pronouns("她能分辨出上千种药材。", &[]),
-            "她能分辨出上千种药材。"
+        assert!(
+            normalize_ta_pronouns("她能分辨出上千种药材。", &[]) == "她能分辨出上千种药材。"
         );
+    }
+
+    #[test]
+    fn normalize_ta_preserves_possessives_mixed_and_non_chinese() {
+        // Possessive/relational phrases must NEVER be flipped ("his wife" != "her wife").
+        for line in [
+            "他老婆来了。",
+            "他的老婆很温柔。",
+            "他妈妈生病了。",
+            "他的女儿上学了。",
+            "他姐姐来了。",
+            "他女朋友很好。",
+            "他是妈妈的骄傲。",
+            "他认识那个阿姨。",
+            "他们去学校了。",
+            "其他人都走了。",
+        ] {
+            assert_eq!(normalize_ta_pronouns(line, &[]), line, "must preserve: {line}");
+        }
+        // Equative female role predicates still flip cleanly.
+        assert_eq!(normalize_ta_pronouns("他是我老婆。", &[]), "她是我老婆。");
+        assert_eq!(normalize_ta_pronouns("他性格好，当你的老婆正合适。", &[]), "她性格好，当你的老婆正合适。");
+        // Mixed 他+她 turn or male role in recent context blocks flipping.
+        let mixed_ctx = vec![("她和他说了再见。".into(), "x".into())];
+        assert_eq!(normalize_ta_pronouns("他走了。", &mixed_ctx), "他走了。");
+        let male_intervened = vec![
+            ("她来了。".into(), "x".into()),
+            ("她老公在找她。".into(), "x".into()),
+        ];
+        assert_eq!(normalize_ta_pronouns("他走了。", &male_intervened), "他走了。");
+        // Source language guard skips non-Chinese locales (e.g. Japanese kanji 他).
+        assert!(is_chinese_source(""));
+        assert!(is_chinese_source("auto"));
+        assert!(is_chinese_source("zh-CN"));
+        assert!(!is_chinese_source("ja"));
+        assert!(!is_chinese_source("en"));
     }
 
     #[test]
@@ -2204,6 +2405,9 @@ mod glossary_tests {
         );
         assert_eq!(fallback_hits.load(AtomicOrdering::Relaxed), 5);
         assert_eq!(state.promotions_count.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(state.promotion_history.lock().len(), 1);
+        assert!(state.failover_hops.load(AtomicOrdering::Relaxed) >= 4);
+        assert!(state.live_dispatch_seq.lock().is_empty(), "dispatch tokens must be pruned after finalize");
         let entries = state.active_session_entries();
         assert_eq!(entries.len(), 5, "exactly one DB row per line");
 
@@ -2318,9 +2522,565 @@ mod glossary_tests {
             "exactly one DB row after a mid-flight switch"
         );
         assert_eq!(state.route_health_get(&route_key_of("lmstudio", "qwen2.5-7b-instruct", None)).fail_streak, 0, "config aborts must not count as model failures");
+        assert!(state.live_dispatch_seq.lock().is_empty());
 
         s_srv.abort();
         f_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn api_pipeline_set_clears_last_fallback_and_preserves_unrelated_cooldown() {
+        let dir = std::env::temp_dir().join(format!("seavoice_pipe_set_{}", std::process::id()));
+        let state = crate::DaemonState::new(Some(dir.join("pipe.db")), false).unwrap();
+        let app = crate::build_router(state.clone());
+        let token = state.auth_token.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::new();
+
+        let post = |cfg: PipelineConfig| {
+            let client = client.clone();
+            let token = token.clone();
+            let url = format!("http://{addr}/api/pipeline/config");
+            async move {
+                let resp = client
+                    .post(url)
+                    .header("x-seavoice-token", token)
+                    .json(&cfg)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                resp.json::<serde_json::Value>().await.unwrap()
+            }
+        };
+
+        let mut cfg = PipelineConfig::default();
+        cfg.translation_provider_id = "lmstudio".into();
+        cfg.translation_model = "qwen2.5-7b-instruct".into();
+        cfg.fallback_chain = vec![route("ollama", "qwen2.5:7b"), route("groq", "llama-3.1-8b-instant")];
+        cfg.fallback_provider_id = Some("ollama".into());
+        cfg.fallback_model = Some("qwen2.5:7b".into());
+        post(cfg.clone()).await;
+
+        // Delete hop #1 -> legacy fields must advance to hop #2.
+        cfg.fallback_chain = vec![route("groq", "llama-3.1-8b-instant")];
+        cfg.fallback_provider_id = Some("groq".into());
+        cfg.fallback_model = Some("llama-3.1-8b-instant".into());
+        let r1 = post(cfg.clone()).await;
+        assert_eq!(r1["config"]["fallback_provider_id"], "groq");
+
+        // Delete last hop -> must NOT resurrect ollama or groq.
+        cfg.fallback_chain = vec![];
+        cfg.fallback_provider_id = None;
+        cfg.fallback_model = None;
+        let r2 = post(cfg.clone()).await;
+        assert_eq!(r2["config"]["fallback_chain"].as_array().unwrap().len(), 0);
+        assert!(r2["config"]["fallback_provider_id"].is_null());
+
+        // Set a 6h quota cooldown on primary, then edit unrelated settings.
+        let pkey = route_key_of("lmstudio", "qwen2.5-7b-instruct", None);
+        state.set_route_cooldown(&pkey, "quota-exceeded", 6 * 3600, Some("429 quota".into()));
+        let gen_before = state.config_gen();
+        cfg.vocabulary = "SeaVoice".into();
+        cfg.promote_after_failures = 3;
+        post(cfg.clone()).await;
+        assert_eq!(state.config_gen(), gen_before, "unrelated edit must not bump config_gen");
+        assert!(state.route_in_cooldown(&pkey), "unrelated edit must not wipe quota cooldown");
+
+        // Actual primary switch MUST bump config_gen and reset health.
+        cfg.translation_provider_id = "ollama".into();
+        cfg.translation_model = "qwen2.5:7b".into();
+        let okey = route_key_of("ollama", "qwen2.5:7b", None);
+        state.set_route_cooldown(&okey, "error", 60, Some("old err".into()));
+        post(cfg).await;
+        assert_eq!(state.config_gen(), gen_before + 1);
+        assert!(!state.route_in_cooldown(&okey));
+
+        let diag: serde_json::Value = client
+            .get(format!("http://{addr}/api/pipeline/diagnostics"))
+            .header("x-seavoice-token", token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(diag["ok"], true);
+        assert!(diag["queue_depth"].is_number());
+        assert!(diag["cooldown_skips"].is_number());
+        assert!(diag["failover_hops"].is_number());
+        assert!(diag["promotion_history"].is_array());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fail_streak_resets_on_success_and_prevents_promotion() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        async fn flaky_primary(
+            axum::extract::State(c): axum::extract::State<std::sync::Arc<AtomicUsize>>,
+        ) -> impl axum::response::IntoResponse {
+            let n = c.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+            if n == 3 {
+                (
+                    axum::http::StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"primary ok\"}}]}\n\ndata: [DONE]\n\n",
+                )
+                    .into_response()
+            } else {
+                (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    axum::Json(serde_json::json!({"error": {"message": "429"}})),
+                )
+                    .into_response()
+            }
+        }
+        async fn fb_ok() -> impl axum::response::IntoResponse {
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: {\"choices\":[{\"delta\":{\"content\":\"fb ok\"}}]}\n\ndata: [DONE]\n\n",
+            )
+        }
+
+        let p_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let p_srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_srv_listener.local_addr().unwrap();
+        let p_srv = tokio::spawn(async move {
+            let _ = axum::serve(
+                p_srv_listener,
+                axum::Router::new().fallback(axum::routing::post(flaky_primary)).with_state(p_hits),
+            )
+            .await;
+        });
+        let f_srv_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let f_addr = f_srv_listener.local_addr().unwrap();
+        let f_srv = tokio::spawn(async move {
+            let _ = axum::serve(f_srv_listener, axum::Router::new().fallback(axum::routing::post(fb_ok))).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("seavoice_streak_reset_{}", std::process::id()));
+        let state = crate::DaemonState::new(Some(dir.join("streak.db")), false).unwrap();
+        let _ = state.vault.set_provider(&engine_native_win::ProviderCredential {
+            provider_id: "lmstudio".into(),
+            api_key: "test".into(),
+            base_url: Some(format!("http://{p_addr}/v1")),
+            default_model: Some("qwen2.5-7b-instruct".into()),
+        });
+        let _ = state.vault.set_provider(&engine_native_win::ProviderCredential {
+            provider_id: "ollama".into(),
+            api_key: "test".into(),
+            base_url: Some(format!("http://{f_addr}/v1")),
+            default_model: Some("qwen2.5:7b".into()),
+        });
+        {
+            let mut cfg = PipelineConfig::default();
+            cfg.translation_provider_id = "lmstudio".into();
+            cfg.translation_model = "qwen2.5-7b-instruct".into();
+            cfg.target_language = "en".into();
+            cfg.fallback_chain = vec![route("ollama", "qwen2.5:7b")];
+            cfg.promote_after_failures = 4;
+            *state.pipeline_cfg.lock() = cfg;
+        }
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+        let ctx = std::sync::Arc::new(parking_lot::Mutex::new(OrderedContextBuffer::new(12)));
+        for i in 1..=5u64 {
+            let job = TranslationJob {
+                utterance_id: i,
+                speaker: "them".into(),
+                channel_you: false,
+                original: format!("测试句子{}", "呀".repeat(i as usize)),
+                source_lang: "zh".into(),
+                vocabulary: String::new(),
+                duration_sec: 1.5,
+            };
+            spawn_translation_dispatch(state.clone(), job, sem.clone(), ctx.clone())
+                .await
+                .unwrap();
+        }
+        assert_eq!(state.pipeline_cfg.lock().translation_provider_id, "lmstudio", "2 fail -> 1 ok -> 2 fail must not promote");
+        assert_eq!(state.promotions_count.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(
+            state.route_health_get(&route_key_of("lmstudio", "qwen2.5-7b-instruct", None)).fail_streak,
+            2
+        );
+
+        p_srv.abort();
+        f_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn concurrent_failures_promote_exactly_once_and_order_is_safe() {
+        async fn p_fail() -> impl axum::response::IntoResponse {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                axum::Json(serde_json::json!({"error": {"message": "free-models-per-day"}})),
+            )
+        }
+        async fn f_ok() -> impl axum::response::IntoResponse {
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: {\"choices\":[{\"delta\":{\"content\":\"winner\"}}]}\n\ndata: [DONE]\n\n",
+            )
+        }
+        let p_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_l.local_addr().unwrap();
+        let p_srv = tokio::spawn(async move {
+            let _ = axum::serve(p_l, axum::Router::new().fallback(axum::routing::post(p_fail))).await;
+        });
+        let f_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let f_addr = f_l.local_addr().unwrap();
+        let f_srv = tokio::spawn(async move {
+            let _ = axum::serve(f_l, axum::Router::new().fallback(axum::routing::post(f_ok))).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("seavoice_conc_promote_{}", std::process::id()));
+        let state = crate::DaemonState::new(Some(dir.join("conc.db")), false).unwrap();
+        let _ = state.vault.set_provider(&engine_native_win::ProviderCredential {
+            provider_id: "lmstudio".into(),
+            api_key: "test".into(),
+            base_url: Some(format!("http://{p_addr}/v1")),
+            default_model: Some("qwen2.5-7b-instruct".into()),
+        });
+        let _ = state.vault.set_provider(&engine_native_win::ProviderCredential {
+            provider_id: "ollama".into(),
+            api_key: "test".into(),
+            base_url: Some(format!("http://{f_addr}/v1")),
+            default_model: Some("qwen2.5:7b".into()),
+        });
+        {
+            let mut cfg = PipelineConfig::default();
+            cfg.translation_provider_id = "lmstudio".into();
+            cfg.translation_model = "qwen2.5-7b-instruct".into();
+            cfg.target_language = "en".into();
+            cfg.fallback_chain = vec![route("ollama", "qwen2.5:7b")];
+            cfg.promote_after_failures = 2;
+            *state.pipeline_cfg.lock() = cfg;
+        }
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+        let ctx = std::sync::Arc::new(parking_lot::Mutex::new(OrderedContextBuffer::new(12)));
+        let mut handles = Vec::new();
+        for i in 1..=3u64 {
+            let job = TranslationJob {
+                utterance_id: i,
+                speaker: "them".into(),
+                channel_you: false,
+                original: format!("并发测试{}", "啦".repeat(i as usize)),
+                source_lang: "zh".into(),
+                vocabulary: String::new(),
+                duration_sec: 1.0,
+            };
+            handles.push(spawn_translation_dispatch(state.clone(), job, sem.clone(), ctx.clone()));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(state.promotions_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(state.promotion_history.lock().len(), 1);
+        assert_eq!(state.pipeline_cfg.lock().translation_provider_id, "ollama");
+        assert_eq!(state.active_session_entries().len(), 3);
+        assert!(state.live_dispatch_seq.lock().is_empty());
+
+        // Ordering check: cooldown & history must already be set when config_gen_watch fires.
+        let mut rx = state.config_gen_watch.subscribe();
+        let cur_gen = state.config_gen();
+        let promoted_ok = try_promote_route(
+            &state,
+            &route("ollama", "qwen2.5:7b"),
+            &route("lmstudio", "qwen2.5-7b-instruct"),
+            cur_gen,
+            "simulated quota exceeded",
+        );
+        assert!(promoted_ok);
+        rx.changed().await.unwrap();
+        assert!(state.route_in_cooldown(&route_key_of("ollama", "qwen2.5:7b", None)));
+        assert_eq!(state.promotion_history.lock().len(), 2);
+
+        p_srv.abort();
+        f_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn manual_switch_wins_over_auto_promotion() {
+        let dir = std::env::temp_dir().join(format!("seavoice_manual_wins_{}", std::process::id()));
+        let state = crate::DaemonState::new(Some(dir.join("manual.db")), false).unwrap();
+        {
+            let mut cfg = PipelineConfig::default();
+            cfg.translation_provider_id = "lmstudio".into();
+            cfg.translation_model = "qwen2.5-7b-instruct".into();
+            cfg.fallback_chain = vec![route("ollama", "qwen2.5:7b")];
+            *state.pipeline_cfg.lock() = cfg;
+        }
+        let gen_at_dispatch = state.config_gen();
+        // User switches manually to groq/llama while the old dispatch was in flight.
+        {
+            let mut cfg = state.pipeline_cfg.lock();
+            cfg.translation_provider_id = "groq".into();
+            cfg.translation_model = "llama-3.1-8b-instant".into();
+        }
+        state.bump_config_gen();
+        assert!(!try_promote_route(
+            &state,
+            &route("lmstudio", "qwen2.5-7b-instruct"),
+            &route("ollama", "qwen2.5:7b"),
+            gen_at_dispatch,
+            "late error",
+        ));
+        assert_eq!(state.pipeline_cfg.lock().translation_provider_id, "groq");
+        assert_eq!(state.promotions_count.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn queued_dispatch_with_full_semaphore_switches_to_new_provider() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        async fn old_handler(
+            axum::extract::State(c): axum::extract::State<std::sync::Arc<AtomicUsize>>,
+        ) -> impl axum::response::IntoResponse {
+            c.fetch_add(1, AtomicOrdering::Relaxed);
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: {\"choices\":[{\"delta\":{\"content\":\"old\"}}]}\n\ndata: [DONE]\n\n",
+            )
+        }
+        async fn new_handler(
+            axum::extract::State(c): axum::extract::State<std::sync::Arc<AtomicUsize>>,
+        ) -> impl axum::response::IntoResponse {
+            c.fetch_add(1, AtomicOrdering::Relaxed);
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: {\"choices\":[{\"delta\":{\"content\":\"new-route\"}}]}\n\ndata: [DONE]\n\n",
+            )
+        }
+
+        let old_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let o_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let o_addr = o_l.local_addr().unwrap();
+        let o_srv = tokio::spawn(async move {
+            let _ = axum::serve(o_l, axum::Router::new().fallback(axum::routing::post(old_handler)).with_state(old_hits.clone())).await;
+        });
+        let new_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let n_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let n_addr = n_l.local_addr().unwrap();
+        let n_srv = tokio::spawn(async move {
+            let _ = axum::serve(n_l, axum::Router::new().fallback(axum::routing::post(new_handler)).with_state(new_hits.clone())).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("seavoice_queued_switch_{}", std::process::id()));
+        let state = crate::DaemonState::new(Some(dir.join("queued.db")), false).unwrap();
+        let _ = state.vault.set_provider(&engine_native_win::ProviderCredential {
+            provider_id: "lmstudio".into(),
+            api_key: "test".into(),
+            base_url: Some(format!("http://{o_addr}/v1")),
+            default_model: Some("qwen2.5-7b-instruct".into()),
+        });
+        let _ = state.vault.set_provider(&engine_native_win::ProviderCredential {
+            provider_id: "ollama".into(),
+            api_key: "test".into(),
+            base_url: Some(format!("http://{n_addr}/v1")),
+            default_model: Some("qwen2.5:7b".into()),
+        });
+        {
+            let mut cfg = PipelineConfig::default();
+            cfg.translation_provider_id = "lmstudio".into();
+            cfg.translation_model = "qwen2.5-7b-instruct".into();
+            cfg.target_language = "en".into();
+            *state.pipeline_cfg.lock() = cfg;
+        }
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+        let ctx = std::sync::Arc::new(parking_lot::Mutex::new(OrderedContextBuffer::new(12)));
+        // Saturate all 3 permits so the 4th line stays queued.
+        let held = sem.clone().acquire_many_owned(3).await.unwrap();
+        let job = TranslationJob {
+            utterance_id: 77,
+            speaker: "them".into(),
+            channel_you: false,
+            original: "排队切换测试".into(),
+            source_lang: "zh".into(),
+            vocabulary: String::new(),
+            duration_sec: 1.5,
+        };
+        let handle = spawn_translation_dispatch(state.clone(), job, sem, ctx);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(state.live_queue_depth.load(AtomicOrdering::Relaxed), 1);
+
+        {
+            let mut cfg = state.pipeline_cfg.lock();
+            cfg.translation_provider_id = "ollama".into();
+            cfg.translation_model = "qwen2.5:7b".into();
+        }
+        state.bump_config_gen();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        drop(held);
+        handle.await.unwrap();
+
+        let recent = state.recent.lock();
+        let line = recent.iter().find(|l| l.id == 77).unwrap();
+        assert_eq!(line.translation, "new-route");
+        assert_eq!(state.live_queue_depth.load(AtomicOrdering::Relaxed), 0);
+
+        o_srv.abort();
+        n_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn reconcile_respawns_only_orphaned_pending_entries() {
+        async fn ok_srv() -> impl axum::response::IntoResponse {
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"}}]}\n\ndata: [DONE]\n\n",
+            )
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, axum::Router::new().fallback(axum::routing::post(ok_srv))).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("seavoice_reconcile_{}", std::process::id()));
+        let state = crate::DaemonState::new(Some(dir.join("rec.db")), false).unwrap();
+        let _ = state.vault.set_provider(&engine_native_win::ProviderCredential {
+            provider_id: "ollama".into(),
+            api_key: "test".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            default_model: Some("qwen2.5:7b".into()),
+        });
+        {
+            let mut cfg = PipelineConfig::default();
+            cfg.translation_provider_id = "ollama".into();
+            cfg.translation_model = "qwen2.5:7b".into();
+            cfg.target_language = "en".into();
+            *state.pipeline_cfg.lock() = cfg;
+        }
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+        let ctx = std::sync::Arc::new(parking_lot::Mutex::new(OrderedContextBuffer::new(12)));
+
+        let live_owner = std::sync::Arc::new(());
+        let live_tok = state.next_dispatch_token(1);
+        let orphan_tok = state.next_dispatch_token(2);
+        let dropped_owner = std::sync::Weak::new();
+        {
+            let mut p = state.live_pending.lock();
+            p.insert(
+                1,
+                crate::PendingTranslation {
+                    utterance_id: 1,
+                    speaker: "them".into(),
+                    channel_you: false,
+                    original: "活着的".into(),
+                    source_lang: "zh".into(),
+                    duration_sec: 1.0,
+                    token: live_tok,
+                    config_gen: 0,
+                    enqueued_at: crate::unix_now(),
+                    owner: std::sync::Arc::downgrade(&live_owner),
+                    sem: sem.clone(),
+                    context: ctx.clone(),
+                },
+            );
+            p.insert(
+                2,
+                crate::PendingTranslation {
+                    utterance_id: 2,
+                    speaker: "them".into(),
+                    channel_you: false,
+                    original: "孤儿行".into(),
+                    source_lang: "zh".into(),
+                    duration_sec: 1.0,
+                    token: orphan_tok,
+                    config_gen: 0,
+                    enqueued_at: crate::unix_now(),
+                    owner: dropped_owner,
+                    sem,
+                    context: ctx,
+                },
+            );
+        }
+        reconcile_pending_translations(state.clone());
+        // Live entry must keep its original token (no duplicate spawn).
+        assert_eq!(state.live_pending.lock().get(&1).unwrap().token, live_tok);
+        // Orphaned entry must be re-dispatched and finalized exactly once.
+        let mut recovered = false;
+        for _ in 0..40 {
+            if state.recent.lock().iter().any(|l| l.id == 2 && !l.partial && l.translation == "recovered") {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(recovered, "orphaned pending entry must be reconciled");
+        assert_eq!(state.active_session_entries().iter().filter(|e| e.original == "孤儿行").count(), 1);
+        drop(live_owner);
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn empty_fallback_chain_does_not_cooldown_primary_on_threshold() {
+        async fn p_fail() -> impl axum::response::IntoResponse {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({"error": {"message": "transient boom"}})),
+            )
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, axum::Router::new().fallback(axum::routing::post(p_fail))).await;
+        });
+        let dir = std::env::temp_dir().join(format!("seavoice_empty_chain_{}", std::process::id()));
+        let state = crate::DaemonState::new(Some(dir.join("empty.db")), false).unwrap();
+        let _ = state.vault.set_provider(&engine_native_win::ProviderCredential {
+            provider_id: "lmstudio".into(),
+            api_key: "test".into(),
+            base_url: Some(format!("http://{addr}/v1")),
+            default_model: Some("qwen2.5-7b-instruct".into()),
+        });
+        {
+            let mut cfg = PipelineConfig::default();
+            cfg.translation_provider_id = "lmstudio".into();
+            cfg.translation_model = "qwen2.5-7b-instruct".into();
+            cfg.target_language = "en".into();
+            cfg.fallback_chain = vec![];
+            cfg.fallback_provider_id = None;
+            cfg.fallback_model = None;
+            cfg.promote_after_failures = 4;
+            *state.pipeline_cfg.lock() = cfg;
+        }
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+        let ctx = std::sync::Arc::new(parking_lot::Mutex::new(OrderedContextBuffer::new(12)));
+        for i in 1..=4u64 {
+            let job = TranslationJob {
+                utterance_id: i,
+                speaker: "them".into(),
+                channel_you: false,
+                original: format!("空链测试{i}"),
+                source_lang: "zh".into(),
+                vocabulary: String::new(),
+                duration_sec: 1.0,
+            };
+            spawn_translation_dispatch(state.clone(), job, sem.clone(), ctx.clone())
+                .await
+                .unwrap();
+        }
+        let pkey = route_key_of("lmstudio", "qwen2.5-7b-instruct", None);
+        let h = state.route_health_get(&pkey);
+        assert_eq!(h.fail_streak, 4);
+        assert_eq!(h.cooldown_until, 0.0, "empty fallback chain must not black-hole primary in cooldown");
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

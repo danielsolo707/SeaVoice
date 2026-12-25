@@ -1402,12 +1402,14 @@ pub(crate) async fn execute_translation_with_context(
             });
         }
     }
+    let src_lang_raw = req.source_lang.as_deref().unwrap_or("auto");
     chat_msgs.push(engine_providers::ChatMessage {
         role: "user".into(),
-        content: crate::pipeline::normalize_ta_pronouns(
-            &req.text,
-            context_pairs.unwrap_or(&[]),
-        ),
+        content: if crate::pipeline::is_chinese_source(src_lang_raw) {
+            crate::pipeline::normalize_ta_pronouns(&req.text, context_pairs.unwrap_or(&[]))
+        } else {
+            req.text.clone()
+        },
     });
 
     let eff_model = req
@@ -1603,25 +1605,51 @@ pub(crate) async fn api_pipeline_set(
     cfg.glossary_pairs = crate::pipeline::sanitize_glossary_pairs(&cfg.glossary_pairs);
     cfg.promote_after_failures = cfg.promote_after_failures.min(10);
     cfg.fallback_chain = crate::pipeline::normalize_fallback_chain(&cfg);
-    *st.pipeline_cfg.lock() = cfg.clone();
+    // Keep legacy fallback fields aligned with the normalized chain so deleting
+    // the last hop cannot resurrect an older fallback on the next save/load.
+    cfg.fallback_provider_id = cfg.fallback_chain.first().map(|h| h.provider_id.clone());
+    cfg.fallback_model = cfg.fallback_chain.first().map(|h| h.model.clone());
+    let prev_cfg = {
+        let mut guard = st.pipeline_cfg.lock();
+        let prev = guard.clone();
+        *guard = cfg.clone();
+        prev
+    };
     save_persisted_settings(&st);
-    // A manual switch wins over everything in flight: bump the generation so
-    // queued/in-flight dispatches re-dispatch under the new config, reset the
-    // new primary's fail streak, and reconcile any stranded pending lines.
-    st.bump_config_gen();
-    st.record_route_success(&crate::pipeline::route_key_of(
+    let prev_key = crate::pipeline::route_key_of(
+        &prev_cfg.translation_provider_id,
+        &prev_cfg.translation_model,
+        prev_cfg.translation_variant.as_deref(),
+    );
+    let new_key = crate::pipeline::route_key_of(
         &cfg.translation_provider_id,
         &cfg.translation_model,
         cfg.translation_variant.as_deref(),
-    ));
-    st.emit_provider_event(
-        "route.config_switched",
-        json!({
-            "provider_id": cfg.translation_provider_id,
-            "model": cfg.translation_model,
-        }),
     );
-    crate::pipeline::reconcile_pending_translations(st.clone());
+    let route_switched = prev_key != new_key || prev_cfg.translation_tier != cfg.translation_tier;
+    let need_redispatch = route_switched
+        || prev_cfg.target_language != cfg.target_language
+        || (cfg.privacy_mode && !prev_cfg.privacy_mode);
+    if route_switched {
+        // Only reset health/cooldown and announce a switch when the active
+        // translation route actually changed — unrelated edits (vocabulary,
+        // fallback ordering, threshold, etc.) must not wipe a quota cooldown
+        // or abort healthy in-flight streams.
+        st.record_route_success(&new_key);
+        st.bump_config_gen();
+        st.emit_provider_event(
+            "route.config_switched",
+            json!({
+                "provider_id": cfg.translation_provider_id,
+                "model": cfg.translation_model,
+                "variant": cfg.translation_variant,
+            }),
+        );
+        crate::pipeline::reconcile_pending_translations(st.clone());
+    } else if need_redispatch {
+        st.bump_config_gen();
+        crate::pipeline::reconcile_pending_translations(st.clone());
+    }
     Json(json!({ "ok": true, "config": cfg })).into_response()
 }
 

@@ -137,7 +137,7 @@ cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml
 .\target\debug\seavoice-desktop.exe
 ```
 
-**Release build:** `cargo build --release -p seavoice-cli -p seavoice-desktop`, then `.\scripts\package-release.ps1` produces `dist-release\SeaVoice-vX.Y.Z-win64.zip` (desktop + CLI + bundled VC++ runtime DLLs) with `SHA256SUMS.txt` checksums.
+**Release build:** Run `bun run build:ui` first (because `apps/desktop/src-tauri/build.rs` does not run `beforeBuildCommand` when calling `cargo build` directly), then `cargo build --release -p seavoice-cli -p seavoice-desktop`, and finally `.\scripts\package-release.ps1` to produce `dist-release\SeaVoice-vX.Y.Z-win64.zip` (desktop + CLI + bundled VC++ runtime DLLs) with `SHA256SUMS.txt` checksums.
 
 ### Optional Vulkan GPU Acceleration
 
