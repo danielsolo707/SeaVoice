@@ -37,6 +37,11 @@ use futures_util::stream::Stream;
 use std::convert::Infallible;
 use tokio_stream::wrappers::BroadcastStream;
 
+/// Sentinel error: the translation config changed mid-request. The live
+/// dispatcher treats this as "re-dispatch this line under the new config",
+/// never as a model failure (no fail-streak increment).
+pub(crate) const CONFIG_CHANGED_ERR: &str = "CONFIG_CHANGED";
+
 impl DaemonState {
     pub(crate) fn emit_provider_event(&self, kind: &str, payload: Value) {
         let mut obj = match payload {
@@ -1708,7 +1713,7 @@ pub(crate) async fn execute_routed_text(
     model_ref: &ModelRef,
     system: String,
     messages: Vec<ChatMessage>,
-    stream_ctx: Option<(u64, &str, &str, &str)>, // (utterance_id, speaker, original, target_lang)
+    stream_ctx: Option<(u64, &str, &str, &str, &str)>, // (utterance_id, speaker, original, target_lang, source_lang)
     variant_policy: &str,
     live: bool,
     override_api_key: Option<&str>,
@@ -2096,8 +2101,9 @@ pub(crate) async fn execute_routed_text(
         let mut usage = TokenUsage::default();
         let mut ttft_ms = 0u64;
         if want_stream && route.protocol != "converse" {
-            let (uid, speaker, original, target_lang) = stream_ctx.unwrap();
+            let (uid, speaker, original, target_lang, source_lang) = stream_ctx.unwrap();
             let start_gen = st.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
+            let start_config_gen = st.config_gen();
             let mut stream = resp.bytes_stream();
             let mut sse_buf: Vec<u8> = Vec::new();
             let mut last_emit = Instant::now();
@@ -2172,6 +2178,9 @@ pub(crate) async fn execute_routed_text(
                 if st.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != start_gen {
                     return Err("cancelled by live reset".into());
                 }
+                if st.config_gen() != start_config_gen {
+                    return Err(CONFIG_CHANGED_ERR.into());
+                }
                 let bytes = chunk;
                 sse_buf.extend_from_slice(&bytes);
                 while let Some(nl) = sse_buf.iter().position(|&b| b == b'\n') {
@@ -2214,12 +2223,16 @@ pub(crate) async fn execute_routed_text(
                             }
                             if last_emit.elapsed() >= Duration::from_millis(65) {
                                 last_emit = Instant::now();
-                                let _ = st.tx.send(LiveSubtitleLine {
+                                // Record (not just broadcast) so the 4s state poll
+                                // sees the same token stream the SSE client does
+                                // and cannot revert the line to the empty ASR
+                                // partial. Lang must be the source language, not "".
+                                st.record_and_broadcast(LiveSubtitleLine {
                                     id: uid,
                                     speaker: speaker.to_string(),
                                     original: original.to_string(),
                                     translation: cleaned,
-                                    lang: String::new(),
+                                    lang: source_lang.to_string(),
                                     partial: true,
                                 });
                             }

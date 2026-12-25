@@ -1404,7 +1404,10 @@ pub(crate) async fn execute_translation_with_context(
     }
     chat_msgs.push(engine_providers::ChatMessage {
         role: "user".into(),
-        content: req.text.clone(),
+        content: crate::pipeline::normalize_ta_pronouns(
+            &req.text,
+            context_pairs.unwrap_or(&[]),
+        ),
     });
 
     let eff_model = req
@@ -1598,8 +1601,27 @@ pub(crate) async fn api_pipeline_set(
         cfg.vocabulary = cfg.vocabulary.chars().take(1_000).collect();
     }
     cfg.glossary_pairs = crate::pipeline::sanitize_glossary_pairs(&cfg.glossary_pairs);
+    cfg.promote_after_failures = cfg.promote_after_failures.min(10);
+    cfg.fallback_chain = crate::pipeline::normalize_fallback_chain(&cfg);
     *st.pipeline_cfg.lock() = cfg.clone();
     save_persisted_settings(&st);
+    // A manual switch wins over everything in flight: bump the generation so
+    // queued/in-flight dispatches re-dispatch under the new config, reset the
+    // new primary's fail streak, and reconcile any stranded pending lines.
+    st.bump_config_gen();
+    st.record_route_success(&crate::pipeline::route_key_of(
+        &cfg.translation_provider_id,
+        &cfg.translation_model,
+        cfg.translation_variant.as_deref(),
+    ));
+    st.emit_provider_event(
+        "route.config_switched",
+        json!({
+            "provider_id": cfg.translation_provider_id,
+            "model": cfg.translation_model,
+        }),
+    );
+    crate::pipeline::reconcile_pending_translations(st.clone());
     Json(json!({ "ok": true, "config": cfg })).into_response()
 }
 

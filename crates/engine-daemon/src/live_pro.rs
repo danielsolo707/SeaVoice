@@ -253,7 +253,8 @@ pub fn build_translation_system_prompt(
     if !src_name.eq_ignore_ascii_case(tgt_name) {
         out.push_str(&format!(
             "\n- Write the entire line in {tgt_name}. Never copy {src_name} words or characters into the output (transliterate names instead).\n\
-             - A line may be a fragment cut mid-sentence by live audio segmentation (the recognizer may still add a final period). Translate only what is there as a natural fragment; do not invent the missing part and do not repeat text from earlier lines."
+             - A line may be a fragment cut mid-sentence by live audio segmentation (the recognizer may still add a final period). Translate only what is there as a natural fragment; do not invent the missing part and do not repeat text from earlier lines.\n\
+             - Pronoun gender fidelity: spoken Chinese tā (他/她) is homophonous and ASR often writes the masculine character even for women. Infer each referent's gender from names, kinship/role words (姐姐/阿姨/妹妹/女儿/老婆 = female; 哥哥/弟弟/儿子/爸爸 = male) and the dialogue context, and match the pronouns of {tgt_name} to that gender (e.g. her, not him, for a woman). Never default to masculine pronouns for a female or unknown referent; if the gender is truly unknown, repeat the name or use a gender-neutral pronoun."
         ));
     }
     let tgt_low = tgt_name.to_ascii_lowercase();
@@ -387,6 +388,34 @@ pub fn best_effort_from_err(err: &str) -> Option<String> {
         .map(String::from)
 }
 
+/// True when the translation uses masculine pronouns and no feminine ones.
+pub fn masculine_only_pronouns(text: &str) -> bool {
+    let mut masc = false;
+    let mut fem = false;
+    for w in text.split(|c: char| !c.is_alphanumeric() && c != '\'') {
+        if w.is_empty() {
+            continue;
+        }
+        let lw = w.to_ascii_lowercase();
+        match lw.as_str() {
+            "he" | "him" | "his" => masc = true,
+            "she" | "her" | "hers" => fem = true,
+            _ => {}
+        }
+    }
+    masc && !fem
+}
+
+/// Gender guard: explicit 她 in the (normalized) source but a masculine-only
+/// English translation means the model defaulted wrong — retry once.
+pub fn gender_mismatch(normalized_original: &str, translation: &str, target_lang: &str) -> bool {
+    let tgt = target_lang.trim().to_ascii_lowercase();
+    let gendered_target = tgt == "en" || tgt.starts_with("en-") || tgt.contains("english");
+    gendered_target
+        && normalized_original.contains('\u{5979}')
+        && masculine_only_pronouns(translation)
+}
+
 pub async fn translate_with_streaming_and_context(
     st: &DaemonState,
     utterance_id: u64,
@@ -398,18 +427,55 @@ pub async fn translate_with_streaming_and_context(
     glossary: &str,
 ) -> Result<(String, u64, bool), String> {
     let cfg = st.pipeline_cfg.lock().clone();
+    translate_route_with_streaming_and_context(
+        st,
+        &cfg.translation_provider_id,
+        &cfg.translation_model,
+        cfg.translation_variant.as_deref(),
+        utterance_id,
+        speaker,
+        original,
+        source_lang,
+        target_lang,
+        context_pairs,
+        glossary,
+    )
+    .await
+}
+
+/// Same translation pipeline (cache, prompts, context, CJK-leak retry) driven
+/// against an explicit route — used for the primary and for every fallback hop
+/// so failover streams tokens exactly like the primary path.
+#[allow(clippy::too_many_arguments)]
+pub async fn translate_route_with_streaming_and_context(
+    st: &DaemonState,
+    route_provider: &str,
+    route_model: &str,
+    route_variant: Option<&str>,
+    utterance_id: u64,
+    speaker: &str,
+    original: &str,
+    source_lang: &str,
+    target_lang: &str,
+    context_pairs: &[(String, String)],
+    glossary: &str,
+) -> Result<(String, u64, bool), String> {
+    let cfg = st.pipeline_cfg.lock().clone();
     let preset = cfg.prompt_preset.clone();
-    let pid = engine_providers::canonical_provider_alias(&cfg.translation_provider_id);
+    // ASR writes 他 for tā even for women; repair on strong evidence before
+    // the model sees the line (displayed text keeps the ASR original).
+    let normalized_original = crate::pipeline::normalize_ta_pronouns(original, context_pairs);
+    let pid = engine_providers::canonical_provider_alias(route_provider);
     let cache_key = translation_cache_key(
         &pid,
-        &cfg.translation_model,
+        route_model,
         &source_lang.to_lowercase(),
         &target_lang.to_lowercase(),
         &preset,
         &cfg.custom_prompt,
         glossary,
         &cfg.glossary_pairs,
-        original,
+        &normalized_original,
     );
     if let Some(hit) = st.translation_cache.lock().get(&cache_key) {
         st.translate_cache_hits
@@ -447,25 +513,25 @@ pub async fn translate_with_streaming_and_context(
     }
     messages.push(engine_providers::ChatMessage {
         role: "user".into(),
-        content: original.to_string(),
+        content: normalized_original.clone(),
     });
 
-    let mref = engine_providers::ModelRef::new(&pid, cfg.translation_model.clone())
-        .with_variant(cfg.translation_variant.clone());
+    let mref = engine_providers::ModelRef::new(&pid, route_model.to_string())
+        .with_variant(route_variant.map(str::to_string));
     let stream_ctx = cfg
         .streaming
-        .then_some((utterance_id, speaker, original, target_lang));
+        .then_some((utterance_id, speaker, original, target_lang, source_lang));
     // Also honor legacy v1 vault credentials seamlessly during transition.
     let v1_key = st
         .vault
-        .get_provider(&cfg.translation_provider_id)
+        .get_provider(route_provider)
         .ok()
         .flatten()
         .map(|c| c.api_key)
         .filter(|s| !s.is_empty());
     let v1_base = st
         .vault
-        .get_provider(&cfg.translation_provider_id)
+        .get_provider(route_provider)
         .ok()
         .flatten()
         .and_then(|c| c.base_url);
@@ -477,7 +543,7 @@ pub async fn translate_with_streaming_and_context(
         st,
         "live_translate",
         &mref,
-        sys,
+        sys.clone(),
         messages,
         stream_ctx,
         &cfg.live_variant_policy,
@@ -486,7 +552,7 @@ pub async fn translate_with_streaming_and_context(
         v1_base.as_deref(),
     )
     .await?;
-    let mut final_clean = clean_subtitle_translation(original, &outcome.text, target_lang);
+    let mut final_clean = clean_subtitle_translation(&normalized_original, &outcome.text, target_lang);
     if final_clean.is_empty() {
         return Err("Empty translation response".into());
     }
@@ -504,7 +570,7 @@ pub async fn translate_with_streaming_and_context(
             "live_translate",
             &mref,
             sys_retry,
-            messages_retry,
+            messages_retry.clone(),
             stream_ctx,
             &cfg.live_variant_policy,
             true,
@@ -514,7 +580,7 @@ pub async fn translate_with_streaming_and_context(
         .await;
         let retry_clean = retry
             .as_ref()
-            .map(|o| clean_subtitle_translation(original, &o.text, target_lang))
+            .map(|o| clean_subtitle_translation(&normalized_original, &o.text, target_lang))
             .unwrap_or_default();
         if !retry_clean.is_empty()
             && !detect_repetition_loop(&retry_clean)
@@ -540,6 +606,39 @@ pub async fn translate_with_streaming_and_context(
                 Some(b) => format!("{WRONG_SCRIPT_ERR_PREFIX}{b}"),
                 None => format!("Translation came back in the source script instead of {tgt_name}"),
             });
+        }
+    }
+    // Gender guard: source refers to a woman (她) but the model answered with
+    // masculine-only pronouns — retry once with an explicit correction.
+    if gender_mismatch(&normalized_original, &final_clean, target_lang) {
+        let sys_gender = format!(
+            "{sys}\n\nIMPORTANT: the referent in the previous line is female (她). Rewrite the translation with correct feminine pronouns (she/her), never he/him/his for her."
+        );
+        let retry = crate::providers_api::execute_routed_text(
+            st,
+            "live_translate",
+            &mref,
+            sys_gender,
+            messages_retry,
+            stream_ctx,
+            &cfg.live_variant_policy,
+            true,
+            v1_key.as_deref(),
+            v1_base.as_deref(),
+        )
+        .await;
+        let retry_clean = retry
+            .as_ref()
+            .map(|o| clean_subtitle_translation(&normalized_original, &o.text, target_lang))
+            .unwrap_or_default();
+        if !retry_clean.is_empty()
+            && !detect_repetition_loop(&retry_clean)
+            && !gender_mismatch(&normalized_original, &retry_clean, target_lang)
+        {
+            final_clean = retry_clean;
+            if let Ok(o) = retry {
+                outcome = o;
+            }
         }
     }
     st.last_translate_ms

@@ -190,13 +190,13 @@ fn landing_html_err(msg: &str) -> String {
     )
 }
 
-fn write_http_response(socket: &mut tokio::net::TcpStream, status: &str, body: &str) {
+async fn write_http_response(socket: &mut tokio::net::TcpStream, status: &str, body: &str) {
     let resp = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let _ = socket.write_all(resp.as_bytes());
-    let _ = socket.shutdown();
+    let _ = socket.write_all(resp.as_bytes()).await;
+    let _ = socket.shutdown().await;
 }
 
 pub struct OAuthManager {
@@ -711,26 +711,26 @@ async fn loopback_callback_task(
             .unwrap_or("/");
         // Ignore unrelated requests (favicon.ico, browser probes, preflights) and KEEP WAITING.
         let Ok(url) = Url::parse(&format!("http://127.0.0.1{path}")) else {
-            write_http_response(&mut socket, "404 Not Found", "Not Found");
+            write_http_response(&mut socket, "404 Not Found", "Not Found").await;
             continue;
         };
         if url.path() != expected_path {
-            write_http_response(&mut socket, "404 Not Found", "Not Found");
+            write_http_response(&mut socket, "404 Not Found", "Not Found").await;
             continue;
         }
         let has_code = url.query_pairs().any(|(k, _)| k == "code");
         let has_error = url.query_pairs().any(|(k, _)| k == "error");
         if !has_code && !has_error {
-            write_http_response(&mut socket, "404 Not Found", "Not Found");
+            write_http_response(&mut socket, "404 Not Found", "Not Found").await;
             continue;
         }
 
         let result = complete_from_redirect_inner(&attempts, &vault, &http, &aid, url.as_str()).await;
         match result {
-            Ok(_) => write_http_response(&mut socket, "200 OK", LANDING_HTML_OK),
+            Ok(_) => write_http_response(&mut socket, "200 OK", LANDING_HTML_OK).await,
             Err(err) => {
                 fail_attempt(&attempts, &aid, &err);
-                write_http_response(&mut socket, "400 Bad Request", &landing_html_err(&err));
+                write_http_response(&mut socket, "400 Bad Request", &landing_html_err(&err)).await;
             }
         }
         return;
@@ -1333,5 +1333,29 @@ mod tests {
         assert!(constant_time_eq("abc", "abc"));
         assert!(!constant_time_eq("abc", "abd"));
         assert!(!constant_time_eq("abc", "abcd"));
+    }
+
+    #[tokio::test]
+    async fn loopback_http_response_is_actually_written() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await.unwrap();
+            write_http_response(&mut socket, "200 OK", "<h1>ok</h1>").await;
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /callback HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        client.read_to_end(&mut out).await.unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "unexpected response: {text:?}");
+        assert!(text.contains("Content-Length: 11\r\n"));
+        assert!(text.ends_with("<h1>ok</h1>"), "unexpected body: {text:?}");
+        server.await.unwrap();
     }
 }

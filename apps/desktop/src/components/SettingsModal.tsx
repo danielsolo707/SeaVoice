@@ -1,4 +1,4 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { Portal } from "solid-js/web"
 import {
   applyMode,
@@ -24,6 +24,8 @@ import {
   type MemorySnapshot,
   type OverlayPrefs,
   type PipelineConfig,
+  type PromotionRecord,
+  type RouteHealthEntry,
   type UsageSummary,
   type BudgetStatus,
   type WorkerStatus,
@@ -45,7 +47,7 @@ export function safeQrSvg(svg: string): string {
   return t
 }
 
-export type SettingsTab = "appearance" | "local" | "overlay" | "pipeline" | "system"
+export type SettingsTab = "appearance" | "local" | "overlay" | "pipeline" | "fallback" | "system"
 
 interface Props {
   open: boolean
@@ -143,6 +145,7 @@ export function SettingsModal(props: Props) {
     { tab: "overlay", title: "Click-Through Lock & Reset Position", keywords: "lock click through position reset swap order color" },
     { tab: "pipeline", title: "Prompt Preset (Anime / Daily / Esports / Tech)", keywords: "prompt preset anime movie gaming technical tone" },
     { tab: "pipeline", title: "Streaming Translation & Dialogue Context", keywords: "stream sse context turns memory latency benchmark privacy" },
+    { tab: "fallback", title: "Fallback Models & Auto-Promotion", keywords: "fallback chain promote primary failover cooldown route health" },
     { tab: "pipeline", title: "WASAPI Audio Device & Vocabulary", keywords: "audio device speaker loopback vad glossary vocabulary" },
     { tab: "system", title: "Global Movie Hotkeys (Ctrl+Alt+P/L/H/M/C)", keywords: "hotkey shortcut pause lock hide clear movie" },
     { tab: "system", title: "Memory Monitor & Restart Worker", keywords: "ram vram memory leak restart worker diagnostics logs" },
@@ -154,6 +157,28 @@ export function SettingsModal(props: Props) {
     if (!q) return []
     return SEARCH_INDEX.filter((item) => item.title.toLowerCase().includes(q) || item.keywords.includes(q))
   }
+
+  const [fbHealth, setFbHealth] = createSignal<RouteHealthEntry[]>([])
+  const [fbStreak, setFbStreak] = createSignal(0)
+  const [fbLastPromotion, setFbLastPromotion] = createSignal<PromotionRecord | null>(null)
+  const refreshFallbackHealth = async () => {
+    const d = await daemon.pipelineDiagnostics()
+    if (d) {
+      setFbHealth(d.route_health ?? [])
+      setFbStreak(d.primary_fail_streak ?? 0)
+      setFbLastPromotion(d.last_promotion ?? null)
+    }
+  }
+  const healthFor = (provider: string, model: string) =>
+    fbHealth().find(
+      (h) => h.provider_id.toLowerCase() === provider.toLowerCase() && h.model === model,
+    )
+  createEffect(() => {
+    if (tab() !== "fallback") return
+    void refreshFallbackHealth()
+    const id = setInterval(() => void refreshFallbackHealth(), 4000)
+    onCleanup(() => clearInterval(id))
+  })
 
   const refreshLogs = async () => {
     const res = await daemon.diagnosticsLogs()
@@ -285,6 +310,7 @@ export function SettingsModal(props: Props) {
     { id: "local", labelKey: "set_tab_local", slot: "blue" },
     { id: "overlay", labelKey: "set_tab_overlay", slot: "teal" },
     { id: "pipeline", labelKey: "set_tab_pipeline", slot: "amber" },
+    { id: "fallback", labelKey: "set_tab_fallback", slot: "blue" },
     { id: "system", labelKey: "set_tab_system", slot: "magenta" },
   ]
 
@@ -1023,81 +1049,25 @@ export function SettingsModal(props: Props) {
                     />
                   </div>
 
-                  <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "8px" }}>
-                    <div class="sv-row sv-space">
-                      <div>
-                        <strong>{props.t("pipe_fallback_chain")}</strong>
-                        <p class="sv-muted">{props.t("pipe_fallback_chain_desc")}</p>
-                      </div>
-                      <button
-                        type="button"
-                        class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
-                        onClick={() => setCloudPickTarget("fallback")}
-                      >
-                        + {props.t("hub_add")}
-                      </button>
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>{props.t("pipe_fallback_chain")}</strong>
+                      <span class="sv-muted">
+                        {(pipeCfg().fallback_chain ?? []).length > 0
+                          ? `${pipeCfg().fallback_chain!.length} · ${pipeCfg().fallback_chain![0].provider_id}/${pipeCfg().fallback_chain![0].model}`
+                          : props.t("pipe_fallback_empty")}
+                      </span>
                     </div>
-                    <Show
-                      when={(pipeCfg().fallback_chain ?? []).length > 0}
-                      fallback={<span class="sv-muted" style={{ "font-size": "12px" }}>{pipeCfg().fallback_provider_id ? `Legacy fallback: ${pipeCfg().fallback_provider_id}/${pipeCfg().fallback_model || ""}` : props.t("pipe_fallback_empty")}</span>}
+                    <button
+                      type="button"
+                      class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                      onClick={() => setTab("fallback")}
                     >
-                      <For each={pipeCfg().fallback_chain ?? []}>
-                        {(hop, idx) => (
-                          <div class="sv-row sv-space" style={{ gap: "6px" }}>
-                            <span class="sv-row" style={{ gap: "6px" }}>
-                              <span class="sv-mini-tag">#{idx() + 1}</span>
-                              <ProviderLogo id={hop.provider_id} size={15} />
-                              <span class="sv-mono" dir="ltr" style={{ "font-size": "12px" }}>
-                                {hop.provider_id}/{hop.model}{hop.variant ? `#${hop.variant}` : ""}
-                              </span>
-                            </span>
-                            <div class="sv-row" style={{ gap: "4px" }}>
-                              <button
-                                type="button"
-                                class="sv-link-btn"
-                                disabled={idx() === 0}
-                                onClick={() => {
-                                  const arr = [...(pipeCfg().fallback_chain ?? [])]
-                                  const tmp = arr[idx() - 1]
-                                  arr[idx() - 1] = arr[idx()]
-                                  arr[idx()] = tmp
-                                  void updatePipe({ fallback_chain: arr })
-                                }}
-                              >
-                                ↑
-                              </button>
-                              <button
-                                type="button"
-                                class="sv-link-btn"
-                                disabled={idx() === (pipeCfg().fallback_chain ?? []).length - 1}
-                                onClick={() => {
-                                  const arr = [...(pipeCfg().fallback_chain ?? [])]
-                                  const tmp = arr[idx() + 1]
-                                  arr[idx() + 1] = arr[idx()]
-                                  arr[idx()] = tmp
-                                  void updatePipe({ fallback_chain: arr })
-                                }}
-                              >
-                                ↓
-                              </button>
-                              <button
-                                type="button"
-                                class="sv-link-btn"
-                                onClick={() => {
-                                  const arr = (pipeCfg().fallback_chain ?? []).filter((_, i) => i !== idx())
-                                  void updatePipe({ fallback_chain: arr })
-                                }}
-                              >
-                                ×
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </For>
-                    </Show>
+                      {props.t("fb_view_chain")}
+                    </button>
                   </div>
 
-                  <div class="sv-list-row">
+<div class="sv-list-row">
                     <div class="sv-list-row__main">
                       <strong>{props.t("pipe_lookup_override")}</strong>
                       <span class="sv-muted">{pipeCfg().lookup_ref || props.t("pipe_uses_primary")}</span>
@@ -1579,6 +1549,156 @@ export function SettingsModal(props: Props) {
                 />
               </Show>
 
+            </Show>
+
+            {/* TAB: FALLBACK MODELS (primary + ordered chain + route health) */}
+            <Show when={tab() === "fallback"}>
+              <div class="sv-hex-section">
+                <span class="sv-hex-label">{props.t("pipe_fallback_chain")}</span>
+                <div class="sv-group-card">
+                  <p class="sv-muted" style={{ "font-size": "12.5px" }}>{props.t("fb_page_desc")}</p>
+                  <p class="sv-muted" style={{ "font-size": "12.5px" }}>
+                    {props.t("fb_promote_rule").replace("{n}", String(pipeCfg().promote_after_failures ?? 4))}
+                  </p>
+
+                  <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "6px" }}>
+                    <div class="sv-row sv-space">
+                      <span class="sv-row" style={{ gap: "6px" }}>
+                        <span class="sv-mini-tag">{props.t("fb_primary_current")}</span>
+                        <ProviderLogo id={pipeCfg().translation_provider_id} size={15} />
+                        <span class="sv-mono" dir="ltr" style={{ "font-size": "12px" }}>
+                          {pipeCfg().translation_provider_id}/{pipeCfg().translation_model}
+                          {pipeCfg().translation_variant ? `#${pipeCfg().translation_variant}` : ""}
+                        </span>
+                      </span>
+                      <span class="sv-muted" style={{ "font-size": "12px" }}>
+                        {(pipeCfg().promote_after_failures ?? 4) > 0 && fbStreak() > 0
+                          ? `${props.t("fb_fail_streak")}: ${fbStreak()}/${pipeCfg().promote_after_failures}`
+                          : props.t("fb_health_ok")}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div class="sv-list-row" style={{ "flex-direction": "column", "align-items": "stretch", gap: "8px" }}>
+                    <div class="sv-row sv-space">
+                      <strong>{props.t("pipe_fallback_chain")}</strong>
+                      <button
+                        type="button"
+                        class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={() => setCloudPickTarget("fallback")}
+                      >
+                        + {props.t("hub_add")}
+                      </button>
+                    </div>
+                    <p class="sv-muted" style={{ "font-size": "12px" }}>{props.t("fb_order_hint")}</p>
+                    <Show
+                      when={(pipeCfg().fallback_chain ?? []).length > 0}
+                      fallback={<span class="sv-muted" style={{ "font-size": "12px" }}>{props.t("pipe_fallback_empty")}</span>}
+                    >
+                      <For each={pipeCfg().fallback_chain ?? []}>
+                        {(hop, idx) => {
+                          const h = () => healthFor(hop.provider_id, hop.model)
+                          return (
+                            <div class="sv-row sv-space" style={{ gap: "6px" }}>
+                              <span class="sv-row" style={{ gap: "6px" }}>
+                                <span class="sv-mini-tag">#{idx() + 1}</span>
+                                <ProviderLogo id={hop.provider_id} size={15} />
+                                <span class="sv-mono" dir="ltr" style={{ "font-size": "12px" }}>
+                                  {hop.provider_id}/{hop.model}{hop.variant ? `#${hop.variant}` : ""}
+                                </span>
+                                <Show when={h()}>
+                                  {(hh) => (
+                                    <span class="sv-muted" style={{ "font-size": "11px" }} title={hh().last_error ?? ""}>
+                                      {hh().cooldown_until * 1000 > Date.now()
+                                        ? `${props.t("fb_cooldown")} (~${Math.ceil((hh().cooldown_until * 1000 - Date.now()) / 60000)}m)`
+                                        : props.t("fb_health_ok")}
+                                    </span>
+                                  )}
+                                </Show>
+                              </span>
+                              <div class="sv-row" style={{ gap: "4px" }}>
+                                <button
+                                  type="button"
+                                  class="sv-link-btn"
+                                  disabled={idx() === 0}
+                                  onClick={() => {
+                                    const arr = [...(pipeCfg().fallback_chain ?? [])]
+                                    const tmp = arr[idx() - 1]
+                                    arr[idx() - 1] = arr[idx()]
+                                    arr[idx()] = tmp
+                                    void updatePipe({ fallback_chain: arr })
+                                  }}
+                                >
+                                  ↑
+                                </button>
+                                <button
+                                  type="button"
+                                  class="sv-link-btn"
+                                  disabled={idx() === (pipeCfg().fallback_chain ?? []).length - 1}
+                                  onClick={() => {
+                                    const arr = [...(pipeCfg().fallback_chain ?? [])]
+                                    const tmp = arr[idx() + 1]
+                                    arr[idx() + 1] = arr[idx()]
+                                    arr[idx()] = tmp
+                                    void updatePipe({ fallback_chain: arr })
+                                  }}
+                                >
+                                  ↓
+                                </button>
+                                <button
+                                  type="button"
+                                  class="sv-link-btn"
+                                  onClick={() => {
+                                    const arr = (pipeCfg().fallback_chain ?? []).filter((_, i) => i !== idx())
+                                    void updatePipe({ fallback_chain: arr })
+                                  }}
+                                >
+                                  ×
+                                </button>
+                              </div>
+                            </div>
+                          )
+                        }}
+                      </For>
+                    </Show>
+                  </div>
+
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>{props.t("fb_threshold")}</strong>
+                      <span class="sv-muted">{props.t("fb_promote_rule").replace("{n}", String(pipeCfg().promote_after_failures ?? 4))}</span>
+                    </div>
+                    <GlassSelect
+                      id="set-promote-after"
+                      ariaLabel={props.t("fb_threshold")}
+                      size="sm"
+                      minMenuWidth={110}
+                      align="end"
+                      value={String(pipeCfg().promote_after_failures ?? 4)}
+                      options={[
+                        { value: "0", label: props.t("fb_threshold_off") },
+                        { value: "2", label: "2" },
+                        { value: "3", label: "3" },
+                        { value: "4", label: "4" },
+                        { value: "5", label: "5" },
+                        { value: "8", label: "8" },
+                      ]}
+                      onChange={(v) => void updatePipe({ promote_after_failures: Number(v) })}
+                    />
+                  </div>
+
+                  <div class="sv-list-row">
+                    <span class="sv-muted" style={{ "font-size": "12px" }}>
+                      {props.t("fb_last_promotion")}:{" "}
+                      {fbLastPromotion()
+                        ? `${fbLastPromotion()!.from_provider_id}/${fbLastPromotion()!.from_model} → ${fbLastPromotion()!.to_provider_id}/${fbLastPromotion()!.to_model}`
+                        : props.t("fb_none")}
+                    </span>
+                  </div>
+                </div>
+              </div>
+            </Show>
+
               <CloudModelPickerModal
                 open={cloudPickTarget() !== null}
                 initialType={cloudPickTarget() === "asr" ? "transcription" : "chat"}
@@ -1620,7 +1740,6 @@ export function SettingsModal(props: Props) {
                   props.onClose()
                 }}
               />
-            </Show>
 
             {/* TAB 5: SYSTEM & INTEGRATIONS (AUTOSTART, OBS/QR, ANKI, MCP) */}
             <Show when={tab() === "system"}>

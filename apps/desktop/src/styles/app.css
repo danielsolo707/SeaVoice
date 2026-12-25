@@ -3057,6 +3057,15 @@ html:has(.sv-overlay-body) {
 
 .sv-pmodal__body {
   gap: 12px;
+  /* The global 2.5px focus ring with a 3px offset needs breathing room inside
+     the scrollport; without this it gets clipped at the dialog body edges. */
+  padding: 8px;
+  margin: -8px;
+}
+
+/* Keep the focus ring clear of adjacent field labels inside dialogs. */
+.sv-pmodal__body :is(button, a, input, select, textarea, [tabindex]):focus-visible {
+  outline-offset: 1px;
 }
 
 .sv-pmodal .sv-field {

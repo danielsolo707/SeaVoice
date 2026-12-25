@@ -1256,6 +1256,11 @@ pub(crate) async fn api_local_provider_connect(
     };
     *st.last_pipeline_error.lock() = None;
     save_persisted_settings(&st);
+    // Switching the primary to this local route mid-session: in-flight and
+    // queued lines re-dispatch under it, and stranded pending lines reconcile.
+    st.bump_config_gen();
+    st.record_route_success(&crate::pipeline::route_key_of(&pid, &model, None));
+    crate::pipeline::reconcile_pending_translations(st.clone());
 
     Json(json!({
         "ok": true,

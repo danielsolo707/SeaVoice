@@ -95,6 +95,46 @@ pub struct LiveSubtitleLine {
     pub partial: bool,
 }
 
+/// Health/failover bookkeeping for one translation route (provider+model+variant).
+/// `fail_streak` counts consecutive lines the route failed to serve; at the
+/// configured threshold (default 4) a successful fallback is promoted to primary.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RouteHealth {
+    pub fail_streak: u32,
+    /// Unix seconds until which this route is skipped (0 = not cooling down).
+    pub cooldown_until: f64,
+    pub cooldown_kind: String,
+    pub last_error: Option<String>,
+    pub last_failure_ts: f64,
+    pub last_success_ts: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromotionRecord {
+    pub from_provider_id: String,
+    pub from_model: String,
+    pub to_provider_id: String,
+    pub to_model: String,
+    pub ts: f64,
+}
+
+/// A finalized utterance whose translation is queued or in flight. Kept in
+/// `DaemonState::live_pending` so a model/config switch (or auto-promotion) can
+/// re-dispatch it with the new config instead of stranding it as `Streaming...`.
+pub struct PendingTranslation {
+    pub utterance_id: u64,
+    pub speaker: String,
+    pub channel_you: bool,
+    pub original: String,
+    pub source_lang: String,
+    pub duration_sec: f64,
+    pub token: u64,
+    pub config_gen: u64,
+    pub enqueued_at: f64,
+    pub sem: Arc<tokio::sync::Semaphore>,
+    pub context: Arc<parking_lot::Mutex<pipeline::OrderedContextBuffer>>,
+}
+
 pub struct LiveCaptureHandles {
     pub loopback: Option<CaptureSession>,
     #[cfg(windows)]
@@ -361,6 +401,23 @@ pub struct DaemonState {
     pub shutting_down: AtomicBool,
     pub translation_cache: Mutex<LruTranslationCache>,
     pub live_reset_gen: AtomicU64,
+    /// Watch mirror of `live_reset_gen` so in-flight translation futures can
+    /// abort promptly (select) instead of waiting for the next SSE chunk.
+    pub live_reset_watch: tokio::sync::watch::Sender<u64>,
+    /// Bumped whenever the translation route config changes (manual switch via
+    /// settings/connect or auto-promotion). In-flight/queued dispatches racing
+    /// on this watch abort and re-dispatch under the new config.
+    pub config_gen: AtomicU64,
+    pub config_gen_watch: tokio::sync::watch::Sender<u64>,
+    /// Per-route fail streaks / cooldowns, keyed by `route_health_key`.
+    pub route_health: Mutex<HashMap<String, RouteHealth>>,
+    pub promotions_count: AtomicU64,
+    pub last_promotion: Mutex<Option<PromotionRecord>>,
+    /// Latest dispatch token per utterance_id; only the newest dispatch may
+    /// finalize (single DB row + broadcast) for that line.
+    pub live_dispatch_seq: Mutex<HashMap<u64, u64>>,
+    /// Finalized utterances awaiting/in translation, for switch reconciliation.
+    pub live_pending: Mutex<HashMap<u64, PendingTranslation>>,
     pub live_state_seq: AtomicU64,
     pub watchdog: WatchdogState,
     pub last_speech_epoch: AtomicU64,
@@ -419,10 +476,13 @@ impl DaemonState {
             .unwrap_or_else(|_| reqwest::Client::new());
 
         let persisted = load_persisted_settings(&data_dir);
-        let init_pipe = persisted
+        let mut init_pipe = persisted
             .as_ref()
             .map(|s| s.pipeline.clone())
             .unwrap_or_default();
+        // Repair legacy configs (e.g. a fallback chain containing only the
+        // primary itself) so the first live line already has a real fallback.
+        init_pipe.fallback_chain = pipeline::normalize_fallback_chain(&init_pipe);
         let init_worker = persisted
             .as_ref()
             .map(|s| s.worker.clone())
@@ -492,6 +552,14 @@ impl DaemonState {
             shutting_down: AtomicBool::new(false),
             translation_cache: Mutex::new(LruTranslationCache::new(256)),
             live_reset_gen: AtomicU64::new(0),
+            live_reset_watch: tokio::sync::watch::channel(0).0,
+            config_gen: AtomicU64::new(0),
+            config_gen_watch: tokio::sync::watch::channel(0).0,
+            route_health: Mutex::new(HashMap::new()),
+            promotions_count: AtomicU64::new(0),
+            last_promotion: Mutex::new(None),
+            live_dispatch_seq: Mutex::new(HashMap::new()),
+            live_pending: Mutex::new(HashMap::new()),
             live_state_seq: AtomicU64::new(0),
             watchdog,
             last_speech_epoch: AtomicU64::new(0),
@@ -739,6 +807,101 @@ impl DaemonState {
             }
         }
         let _ = self.tx.send(line);
+    }
+
+    pub fn config_gen(&self) -> u64 {
+        self.config_gen.load(Ordering::Relaxed)
+    }
+
+    /// Bump the config generation and wake every dispatcher racing on the watch.
+    /// Called on manual model switches and on auto-promotion.
+    pub fn bump_config_gen(&self) -> u64 {
+        let g = self.config_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        // send_modify, not send: with zero live receivers `send` errors WITHOUT
+        // updating the value, desyncing the channel from the atomic and
+        // wedging every later subscribe-based wait in a spin loop.
+        self.config_gen_watch.send_modify(|v| *v = g);
+        g
+    }
+
+    pub fn bump_live_reset_gen(&self) -> u64 {
+        let g = self.live_reset_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.live_reset_watch.send_modify(|v| *v = g);
+        g
+    }
+
+    /// Claim the next dispatch token for an utterance. Only the holder of the
+    /// latest token may finalize the line (one DB row, one final broadcast).
+    pub fn next_dispatch_token(&self, utterance_id: u64) -> u64 {
+        let mut map = self.live_dispatch_seq.lock();
+        let slot = map.entry(utterance_id).or_insert(0);
+        *slot += 1;
+        *slot
+    }
+
+    pub fn is_current_dispatch(&self, utterance_id: u64, token: u64) -> bool {
+        self.live_dispatch_seq
+            .lock()
+            .get(&utterance_id)
+            .copied()
+            .unwrap_or(0)
+            == token
+    }
+
+    pub fn route_health_get(&self, key: &str) -> RouteHealth {
+        self.route_health
+            .lock()
+            .get(key)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn record_route_success(&self, key: &str) {
+        let mut health = self.route_health.lock();
+        let h = health.entry(key.to_string()).or_default();
+        h.fail_streak = 0;
+        h.cooldown_until = 0.0;
+        h.cooldown_kind.clear();
+        h.last_success_ts = unix_now();
+    }
+
+    /// Increment the fail streak for a route failure. `cooldown_secs == 0`
+    /// records the failure without skipping the route (used for the first
+    /// `promote_after_failures - 1` temporary-failover attempts).
+    pub fn record_route_failure(&self, key: &str, error: &str, cooldown_secs: u64, kind: &str) -> u32 {
+        let mut health = self.route_health.lock();
+        let h = health.entry(key.to_string()).or_default();
+        h.fail_streak = h.fail_streak.saturating_add(1);
+        let streak = h.fail_streak;
+        h.last_error = Some(redact_secrets(error));
+        h.last_failure_ts = unix_now();
+        if cooldown_secs > 0 {
+            h.cooldown_until = unix_now() + cooldown_secs as f64;
+            h.cooldown_kind = kind.to_string();
+        }
+        streak
+    }
+
+    pub fn set_route_cooldown(&self, key: &str, kind: &str, cooldown_secs: u64, error: Option<String>) {
+        let mut health = self.route_health.lock();
+        let h = health.entry(key.to_string()).or_default();
+        h.cooldown_until = unix_now() + cooldown_secs as f64;
+        h.cooldown_kind = kind.to_string();
+        if let Some(e) = error {
+            h.last_error = Some(redact_secrets(&e));
+            h.last_failure_ts = unix_now();
+        }
+    }
+
+    pub fn reset_route_streak(&self, key: &str) {
+        if let Some(h) = self.route_health.lock().get_mut(key) {
+            h.fail_streak = 0;
+        }
+    }
+
+    pub fn route_in_cooldown(&self, key: &str) -> bool {
+        let h = self.route_health_get(key);
+        h.cooldown_until > unix_now()
     }
 
     /// Collect all finalized entries for the active DB session (never truncated at 200 lines),
@@ -1148,7 +1311,8 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
 pub fn clear_live_subtitles(st: &DaemonState) {
     st.recent.lock().clear();
     st.translation_cache.lock().clear();
-    st.live_reset_gen.fetch_add(1, Ordering::SeqCst);
+    st.live_pending.lock().clear();
+    st.bump_live_reset_gen();
     let _ = st.tx.send(LiveSubtitleLine {
         id: 0,
         speaker: "system".into(),

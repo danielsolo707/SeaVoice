@@ -29,6 +29,9 @@ fn default_variant_policy() -> String {
 fn default_budget_action() -> String {
     "warn".into()
 }
+fn default_promote_after() -> u32 {
+    4
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FallbackRoute {
@@ -36,6 +39,165 @@ pub struct FallbackRoute {
     pub model: String,
     #[serde(default)]
     pub variant: Option<String>,
+}
+
+/// Canonical identity of one translation route, used for health/cooldown keys
+/// and for equality between the primary slot and fallback-chain hops.
+pub fn route_key_of(provider_id: &str, model: &str, variant: Option<&str>) -> String {
+    format!(
+        "{}|{}|{}",
+        engine_providers::canonical_provider_alias(provider_id),
+        model.trim(),
+        variant.unwrap_or("").trim()
+    )
+}
+
+pub fn primary_route_of(cfg: &PipelineConfig) -> FallbackRoute {
+    FallbackRoute {
+        provider_id: cfg.translation_provider_id.clone(),
+        model: cfg.translation_model.clone(),
+        variant: cfg.translation_variant.clone(),
+    }
+}
+
+pub fn route_key(route: &FallbackRoute) -> String {
+    route_key_of(&route.provider_id, &route.model, route.variant.as_deref())
+}
+
+/// Repair a stored fallback chain: trim blanks, drop hops identical to the
+/// primary (a chain of only the primary itself is the classic broken config),
+/// de-duplicate, and — when nothing usable remains — synthesize one hop from
+/// the legacy `fallback_provider_id/fallback_model` fields.
+pub fn normalize_fallback_chain(cfg: &PipelineConfig) -> Vec<FallbackRoute> {
+    let primary_key = route_key_of(
+        &cfg.translation_provider_id,
+        &cfg.translation_model,
+        cfg.translation_variant.as_deref(),
+    );
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<FallbackRoute> = Vec::new();
+    for hop in &cfg.fallback_chain {
+        let provider_id = hop.provider_id.trim().to_string();
+        if provider_id.is_empty() {
+            continue;
+        }
+        let cleaned = FallbackRoute {
+            provider_id,
+            model: hop.model.trim().to_string(),
+            variant: hop.variant.clone().filter(|v| !v.trim().is_empty()),
+        };
+        let key = route_key(&cleaned);
+        if key == primary_key || !seen.insert(key) {
+            continue;
+        }
+        out.push(cleaned);
+    }
+    if out.is_empty() {
+        if let Some(fb) = cfg
+            .fallback_provider_id
+            .as_ref()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let legacy = FallbackRoute {
+                provider_id: fb,
+                model: cfg
+                    .fallback_model
+                    .clone()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                variant: None,
+            };
+            if route_key(&legacy) != primary_key {
+                out.push(legacy);
+            }
+        }
+    }
+    out
+}
+
+/// Pure promotion step: make `promoted` the primary, rebuild the chain without
+/// it, and demote the old primary to the END of the chain (it keeps a long
+/// cooldown at the call site, so it cannot ping-pong straight back).
+/// Returns false when `promoted` already is the primary.
+pub fn apply_promotion(cfg: &mut PipelineConfig, promoted: &FallbackRoute) -> bool {
+    let old_primary = primary_route_of(cfg);
+    if route_key(&old_primary) == route_key(promoted) {
+        return false;
+    }
+    let mut chain: Vec<FallbackRoute> = normalize_fallback_chain(cfg)
+        .into_iter()
+        .filter(|h| route_key(h) != route_key(promoted))
+        .collect();
+    cfg.translation_provider_id = promoted.provider_id.clone();
+    cfg.translation_model = promoted.model.clone();
+    cfg.translation_variant = promoted.variant.clone();
+    if !chain.iter().any(|h| route_key(h) == route_key(&old_primary)) {
+        chain.push(old_primary);
+    }
+    cfg.fallback_provider_id = chain.first().map(|h| h.provider_id.clone());
+    cfg.fallback_model = chain.first().map(|h| h.model.clone());
+    cfg.fallback_chain = chain;
+    true
+}
+
+pub fn should_promote(fail_streak: u32, threshold: u32) -> bool {
+    threshold > 0 && fail_streak >= threshold
+}
+
+/// Map a route error string to (cooldown kind, cooldown seconds) for skipping
+/// a dead route in later lines. Daily-quota 429s get hours; auth gets an hour;
+/// ordinary failures get a minute of quiet.
+pub fn classify_route_error(err: &str) -> (&'static str, u64) {
+    let l = err.to_ascii_lowercase();
+    if l.contains("free-models-per-day") || l.contains("quota") || l.contains("per-day") {
+        ("quota-exceeded", 6 * 3600)
+    } else if l.contains("429") || l.contains("rate limit") || l.contains("rate_limit") {
+        ("rate-limit", 120)
+    } else if l.contains("401") || l.contains("403") || l.contains("unauthor") || l.contains("invalid api key") {
+        ("auth", 3600)
+    } else if l.contains("timed out") || l.contains("timeout") {
+        ("timeout", 60)
+    } else {
+        ("error", 60)
+    }
+}
+
+/// Conservative ASR pronoun repair before translation. Spoken tā is ambiguous
+/// and ASR overwhelmingly writes 他 (he) — in one 555-line history 她 appeared
+/// 5 times vs 他 69 times despite a female-heavy cast, and lines about a
+/// sister-in-law/wife came out as "call him your sister-in-law". We rewrite
+/// 他→她 only on strong evidence: a female role word (弟媳/老婆/妻子/侄女…)
+/// appears in the same line at/after the pronoun, or an explicit 她 screened
+/// the immediately preceding context lines — and never when a male role word
+/// is present. Displayed subtitle text keeps the ASR original; only the
+/// translator input (and its cache key) uses the normalized form.
+pub fn normalize_ta_pronouns(original: &str, context_pairs: &[(String, String)]) -> String {
+    if !original.contains('\u{4ed6}') || original.contains('\u{5979}') {
+        return original.to_string();
+    }
+    const FEMALE_ROLE: &[&str] = &[
+        "弟媳", "老婆", "妻子", "媳妇", "女朋友", "侄女", "女儿", "姐姐", "妹妹", "姑妈", "姑姑", "阿姨", "妈妈",
+    ];
+    const MALE_ROLE: &[&str] = &[
+        "老公", "丈夫", "女婿", "哥哥", "弟弟", "儿子", "爸爸", "父亲", "先生", "男人",
+    ];
+    if MALE_ROLE.iter().any(|w| original.contains(w)) {
+        return original.to_string();
+    }
+    let first_ta = original.find('\u{4ed6}').unwrap_or(0);
+    let after = &original[first_ta..];
+    let female_role_after = FEMALE_ROLE.iter().any(|w| after.contains(w));
+    let explicit_she_recent = context_pairs
+        .iter()
+        .rev()
+        .take(2)
+        .any(|(orig_c, _)| orig_c.contains('\u{5979}'));
+    if female_role_after || explicit_she_recent {
+        return original.replace("他们", "她们").replace('\u{4ed6}', "\u{5979}");
+    }
+    original.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -126,6 +288,10 @@ pub struct PipelineConfig {
     pub privacy_mode: bool,
     #[serde(default)]
     pub fallback_chain: Vec<FallbackRoute>,
+    /// Consecutive primary failures before a successful fallback is promoted
+    /// to primary (0 = never auto-promote; failures stay temporary failovers).
+    #[serde(default = "default_promote_after")]
+    pub promote_after_failures: u32,
     #[serde(default = "default_variant_policy")]
     pub live_variant_policy: String, // "fastest" | "balanced" | "quality" | "explicit"
     #[serde(default)]
@@ -169,6 +335,7 @@ impl Default for PipelineConfig {
             streaming: true,
             privacy_mode: false,
             fallback_chain: Vec::new(),
+            promote_after_failures: 4,
             live_variant_policy: "fastest".into(),
             translation_variant: None,
             lookup_ref: None,
@@ -661,9 +828,509 @@ impl OrderedContextBuffer {
         self.entries.values().cloned().collect()
     }
 
+    /// Context strictly before `utterance_id` (a re-dispatched older line must
+    /// not absorb later lines as its dialogue history).
+    pub fn snapshot_before(&self, utterance_id: u64) -> Vec<(String, String)> {
+        self.entries
+            .range(..utterance_id)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+}
+
+// ── Live translation dispatcher ──────────────────────────────────────────────
+// One dispatch per finalized utterance. A dispatch token guarantees exactly-once
+// finalization (one DB row) even when a config switch or a reconciler re-spawns
+// the same line. Config changes abort the in-flight attempt via a watch race
+// and re-dispatch under the new config; route failures feed the fail-streak /
+// temporary-failover / auto-promotion state machine in `DaemonState`.
+
+#[derive(Debug, Clone)]
+pub struct TranslationJob {
+    pub utterance_id: u64,
+    pub speaker: String,
+    pub channel_you: bool,
+    pub original: String,
+    pub source_lang: String,
+    pub vocabulary: String,
+    pub duration_sec: f64,
+}
+
+const PRIMARY_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const PRIMARY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+const FALLBACK_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+const MAX_CONFIG_RESTARTS: usize = 4;
+
+async fn wait_watch_change(rx: &mut tokio::sync::watch::Receiver<u64>, from: u64) {
+    loop {
+        if *rx.borrow() != from {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Race one route attempt against config changes, live resets, and a hard
+/// attempt deadline. Dropping the future cancels the HTTP request.
+async fn race_route_attempt<F>(
+    state: &crate::DaemonState,
+    fut: F,
+    timeout: std::time::Duration,
+    cfg_gen: u64,
+    reset_gen: u64,
+) -> Result<(String, u64, bool), String>
+where
+    F: std::future::Future<Output = Result<(String, u64, bool), String>>,
+{
+    let mut cfg_rx = state.config_gen_watch.subscribe();
+    let mut reset_rx = state.live_reset_watch.subscribe();
+    tokio::select! {
+        biased;
+        _ = wait_watch_change(&mut cfg_rx, cfg_gen) => Err(crate::providers_api::CONFIG_CHANGED_ERR.into()),
+        _ = wait_watch_change(&mut reset_rx, reset_gen) => Err("cancelled by live reset".into()),
+        r = tokio::time::timeout(timeout, fut) => match r {
+            Ok(v) => v,
+            Err(_) => Err(format!("Route attempt timed out after {} ms", timeout.as_millis())),
+        },
+    }
+}
+
+fn remove_pending_if_current(state: &crate::DaemonState, utterance_id: u64, token: u64) {
+    let mut pending = state.live_pending.lock();
+    if pending.get(&utterance_id).map(|p| p.token) == Some(token) {
+        pending.remove(&utterance_id);
+    }
+}
+
+/// Promote a successful fallback hop to primary after repeated primary
+/// failures. Guards (all under the config lock): the generation must still be
+/// the dispatch-time one and the current primary must still be the route that
+/// failed — a manual user switch always wins over auto-promotion.
+fn try_promote_route(
+    state: &crate::DaemonState,
+    expected_primary: &FallbackRoute,
+    promoted: &FallbackRoute,
+    gen_at_dispatch: u64,
+    primary_err: &str,
+) -> bool {
+    let changed = {
+        let mut cfg = state.pipeline_cfg.lock();
+        if state.config_gen() != gen_at_dispatch {
+            return false;
+        }
+        if route_key(&primary_route_of(&cfg)) != route_key(expected_primary) {
+            return false;
+        }
+        apply_promotion(&mut cfg, promoted)
+    };
+    if !changed {
+        return false;
+    }
+    crate::features::save_persisted_settings(state);
+    state.bump_config_gen();
+    let (kind, secs) = classify_route_error(primary_err);
+    let old_key = route_key(expected_primary);
+    state.set_route_cooldown(&old_key, kind, secs.max(600), Some(primary_err.to_string()));
+    state.reset_route_streak(&old_key);
+    state.record_route_success(&route_key(promoted));
+    state
+        .promotions_count
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *state.last_promotion.lock() = Some(crate::PromotionRecord {
+        from_provider_id: expected_primary.provider_id.clone(),
+        from_model: expected_primary.model.clone(),
+        to_provider_id: promoted.provider_id.clone(),
+        to_model: promoted.model.clone(),
+        ts: crate::unix_now(),
+    });
+    state.emit_provider_event(
+        "route.promoted",
+        serde_json::json!({
+            "from_provider": expected_primary.provider_id,
+            "from_model": expected_primary.model,
+            "to_provider": promoted.provider_id,
+            "to_model": promoted.model,
+        }),
+    );
+    state.log_event(
+        "warn",
+        "translate",
+        format!(
+            "Primary '{}/{}' failed repeatedly; promoted fallback '{}/{}' to primary",
+            expected_primary.provider_id, expected_primary.model, promoted.provider_id, promoted.model
+        ),
+        Some(primary_err.to_string()),
+        Some("The demoted route sits at the end of the fallback chain in cooldown. Switch models manually to restore it sooner.".into()),
+    );
+    true
+}
+
+/// Spawn (or re-spawn) the translation dispatch for one finalized utterance.
+/// Registers a pending entry so config switches can reconcile leftovers.
+pub fn spawn_translation_dispatch(
+    state: std::sync::Arc<crate::DaemonState>,
+    job: TranslationJob,
+    sem: std::sync::Arc<tokio::sync::Semaphore>,
+    context_pairs: std::sync::Arc<parking_lot::Mutex<OrderedContextBuffer>>,
+) -> tokio::task::JoinHandle<()> {
+    let token = state.next_dispatch_token(job.utterance_id);
+    state.live_pending.lock().insert(
+        job.utterance_id,
+        crate::PendingTranslation {
+            utterance_id: job.utterance_id,
+            speaker: job.speaker.clone(),
+            channel_you: job.channel_you,
+            original: job.original.clone(),
+            source_lang: job.source_lang.clone(),
+            duration_sec: job.duration_sec,
+            token,
+            config_gen: state.config_gen(),
+            enqueued_at: crate::unix_now(),
+            sem: sem.clone(),
+            context: context_pairs.clone(),
+        },
+    );
+    tokio::spawn(async move {
+        run_translation_dispatch(state, job, sem, context_pairs, token).await;
+    })
+}
+
+/// Re-dispatch pending lines whose config generation is stale (or that have
+/// been waiting abnormally long). Called after manual config changes and after
+/// auto-promotion; superseded dispatches lose their token at finalize time.
+pub fn reconcile_pending_translations(state: std::sync::Arc<crate::DaemonState>) {
+    let cfg_gen = state.config_gen();
+    let now = crate::unix_now();
+    let stale: Vec<TranslationJob> = {
+        let pending = state.live_pending.lock();
+        pending
+            .values()
+            .filter(|p| p.config_gen != cfg_gen || now - p.enqueued_at > 30.0)
+            .map(|p| TranslationJob {
+                utterance_id: p.utterance_id,
+                speaker: p.speaker.clone(),
+                channel_you: p.channel_you,
+                original: p.original.clone(),
+                source_lang: p.source_lang.clone(),
+                vocabulary: String::new(),
+                duration_sec: p.duration_sec,
+            })
+            .collect()
+    };
+    for job in stale {
+        let (sem, ctx) = {
+            let pending = state.live_pending.lock();
+            match pending.get(&job.utterance_id) {
+                Some(p) => (p.sem.clone(), p.context.clone()),
+                None => continue,
+            }
+        };
+        // Rebuild vocabulary from the live config when the pending entry was
+        // spawned by the segment path with a captured glossary override: the
+        // job above starts empty, so fill it from current settings.
+        let mut job = job;
+        if job.vocabulary.is_empty() {
+            job.vocabulary = state.pipeline_cfg.lock().vocabulary.clone();
+        }
+        let _ = spawn_translation_dispatch(state.clone(), job, sem, ctx);
+    }
+}
+
+async fn run_translation_dispatch(
+    state: std::sync::Arc<crate::DaemonState>,
+    job: TranslationJob,
+    sem: std::sync::Arc<tokio::sync::Semaphore>,
+    context_pairs: std::sync::Arc<parking_lot::Mutex<OrderedContextBuffer>>,
+    token: u64,
+) {
+    let reset_at_start = state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
+    // Acquire a translator slot. A config switch while queued wakes us so the
+    // attempt reads fresh settings instead of the enqueue-time snapshot.
+    let _permit = loop {
+        if !state.is_current_dispatch(job.utterance_id, token)
+            || state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != reset_at_start
+        {
+            remove_pending_if_current(&state, job.utterance_id, token);
+            return;
+        }
+        let mut cfg_rx = state.config_gen_watch.subscribe();
+        // Compare channel-to-channel: the watch value is the wait's own source
+        // of truth, so a stale channel can never spin this loop.
+        let from_gen = *cfg_rx.borrow();
+        tokio::select! {
+            biased;
+            _ = wait_watch_change(&mut cfg_rx, from_gen) => continue,
+            p = sem.clone().acquire_owned() => match p {
+                Ok(p) => break p,
+                Err(_) => { remove_pending_if_current(&state, job.utterance_id, token); return; }
+            },
+        }
+    };
+
+    'round: for _round in 0..MAX_CONFIG_RESTARTS {
+        if !state.is_current_dispatch(job.utterance_id, token) {
+            remove_pending_if_current(&state, job.utterance_id, token);
+            return;
+        }
+        if state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != reset_at_start {
+            remove_pending_if_current(&state, job.utterance_id, token);
+            return;
+        }
+        let cfg = state.pipeline_cfg.lock().clone();
+        let cfg_gen = state.config_gen();
+        let reset_gen = state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed);
+        let ctx_snapshot = context_pairs.lock().snapshot_before(job.utterance_id);
+        let target = cfg.target_language.clone();
+        let primary = primary_route_of(&cfg);
+        let pkey = route_key(&primary);
+        let threshold = cfg.promote_after_failures;
+        let phealth = state.route_health_get(&pkey);
+
+        let mut translated: Option<String> = None;
+        let mut translation_ok = false;
+        let mut primary_err: Option<String> = None;
+        let mut primary_skipped = false;
+        let mut used_hop: Option<FallbackRoute> = None;
+
+        if phealth.cooldown_until > crate::unix_now() {
+            primary_skipped = true;
+            primary_err = Some(format!(
+                "Primary route cooling down ({})",
+                if phealth.cooldown_kind.is_empty() { "cooldown" } else { &phealth.cooldown_kind }
+            ));
+        } else {
+            let budget = if phealth.fail_streak > 0 {
+                PRIMARY_PROBE_TIMEOUT
+            } else {
+                PRIMARY_ATTEMPT_TIMEOUT
+            };
+            let fut = crate::live_pro::translate_route_with_streaming_and_context(
+                &state,
+                &primary.provider_id,
+                &primary.model,
+                primary.variant.as_deref(),
+                job.utterance_id,
+                &job.speaker,
+                &job.original,
+                &job.source_lang,
+                &target,
+                &ctx_snapshot,
+                &job.vocabulary,
+            );
+            match race_route_attempt(&state, fut, budget, cfg_gen, reset_gen).await {
+                Ok((tr, _ms, _cached)) if !tr.is_empty() => {
+                    state.record_route_success(&pkey);
+                    translated = Some(tr);
+                    translation_ok = true;
+                }
+                Ok(_) => {
+                    primary_err = Some("Empty translation response".into());
+                }
+                Err(e) if e == crate::providers_api::CONFIG_CHANGED_ERR => {
+                    continue 'round;
+                }
+                Err(e) if e == "cancelled by live reset" => {
+                    remove_pending_if_current(&state, job.utterance_id, token);
+                    return;
+                }
+                Err(e) => {
+                    primary_err = Some(e);
+                }
+            }
+        }
+
+        let mut streak = phealth.fail_streak;
+        if translated.is_none() {
+            let err_text = primary_err.clone().unwrap_or_else(|| "primary failed".into());
+            if !primary_skipped {
+                streak = state.record_route_failure(&pkey, &err_text, 0, "");
+            }
+            let chain = normalize_fallback_chain(&cfg);
+            if !primary_skipped {
+                if let Some(first) = chain.first() {
+                    state.log_event(
+                        "warn",
+                        "translate",
+                        format!(
+                            "Primary '{}/{}' failed (streak {}/{}); falling back to '{}/{}'",
+                            cfg.translation_provider_id,
+                            cfg.translation_model,
+                            streak,
+                            if threshold == 0 { 0 } else { threshold },
+                            first.provider_id,
+                            first.model
+                        ),
+                        Some(err_text.clone()),
+                        None,
+                    );
+                }
+            }
+            for hop in &chain {
+                if route_key(hop) == pkey {
+                    continue;
+                }
+                let hkey = route_key(hop);
+                if state.route_in_cooldown(&hkey) {
+                    continue;
+                }
+                let fb_id = engine_providers::canonical_provider_alias(&hop.provider_id);
+                let is_local = matches!(fb_id.as_str(), "lmstudio" | "ollama" | "local-gguf");
+                if cfg.privacy_mode && !is_local {
+                    continue;
+                }
+                let env_keys = state
+                    .catalog
+                    .get_provider(&fb_id)
+                    .map(|p| p.env)
+                    .unwrap_or_default();
+                let has_cred = is_local
+                    || state.vault.get_provider(&fb_id).ok().flatten().is_some()
+                    || state
+                        .vault_v2
+                        .get_active_credential(&fb_id, &env_keys, !cfg.privacy_mode)
+                        .is_some();
+                if !has_cred {
+                    continue;
+                }
+                state.emit_provider_event(
+                    "route.failover",
+                    serde_json::json!({
+                        "from": cfg.translation_provider_id,
+                        "to": fb_id,
+                        "model": hop.model,
+                        "temporary": !should_promote(streak, threshold),
+                        "fail_streak": streak,
+                        "threshold": threshold,
+                    }),
+                );
+                let fut = crate::live_pro::translate_route_with_streaming_and_context(
+                    &state,
+                    &hop.provider_id,
+                    &hop.model,
+                    hop.variant.as_deref(),
+                    job.utterance_id,
+                    &job.speaker,
+                    &job.original,
+                    &job.source_lang,
+                    &target,
+                    &ctx_snapshot,
+                    &job.vocabulary,
+                );
+                match race_route_attempt(&state, fut, FALLBACK_ATTEMPT_TIMEOUT, cfg_gen, reset_gen).await {
+                    Ok((tr, _ms, _cached)) if !tr.is_empty() => {
+                        state.record_route_success(&hkey);
+                        translated = Some(tr);
+                        translation_ok = true;
+                        used_hop = Some(hop.clone());
+                        break;
+                    }
+                    Ok(_) => {
+                        state.set_route_cooldown(&hkey, "error", 60, Some("Empty translation response".into()));
+                    }
+                    Err(e) if e == crate::providers_api::CONFIG_CHANGED_ERR => {
+                        continue 'round;
+                    }
+                    Err(e) if e == "cancelled by live reset" => {
+                        remove_pending_if_current(&state, job.utterance_id, token);
+                        return;
+                    }
+                    Err(e) => {
+                        let (kind, secs) = classify_route_error(&e);
+                        state.set_route_cooldown(&hkey, kind, secs, Some(e));
+                    }
+                }
+            }
+            if translated.is_some() && should_promote(streak, threshold) {
+                if let Some(hop) = used_hop.clone() {
+                    let _ = try_promote_route(&state, &primary, &hop, cfg_gen, &err_text);
+                }
+            }
+            if translated.is_none() && should_promote(streak, threshold) && !primary_skipped {
+                // Latched at threshold with nothing serving: park the primary
+                // in a long cooldown; the first later fallback success (on a
+                // skipped line) will promote then.
+                let (kind, secs) = classify_route_error(&err_text);
+                state.set_route_cooldown(&pkey, kind, secs, Some(err_text.clone()));
+            }
+        }
+
+        // Finalize exactly once (token + reset guards). A failed line closes
+        // with an empty translation (Retranslate stays available) instead of
+        // copying the source text into the translation slot.
+        let err_text = primary_err.clone().unwrap_or_default();
+        let final_text = if let Some(tr) = translated {
+            tr
+        } else if let Some(best) = crate::live_pro::best_effort_from_err(&err_text) {
+            best
+        } else {
+            let msg = format!(
+                "Translation ({}/{}) failed: {}",
+                cfg.translation_provider_id,
+                cfg.translation_model,
+                if err_text.is_empty() { "no route available" } else { &err_text }
+            );
+            *state.last_pipeline_error.lock() = Some(msg.clone());
+            state.log_event(
+                "error",
+                "translate",
+                msg,
+                None,
+                Some("Check your API key, rate limits, fallback chain, or local server status.".into()),
+            );
+            String::new()
+        };
+
+        if !state.is_current_dispatch(job.utterance_id, token) {
+            remove_pending_if_current(&state, job.utterance_id, token);
+            return;
+        }
+        if state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) != reset_at_start {
+            remove_pending_if_current(&state, job.utterance_id, token);
+            return;
+        }
+        if translation_ok && !final_text.is_empty() {
+            context_pairs
+                .lock()
+                .insert(job.utterance_id, job.original.clone(), final_text.clone());
+        }
+        let line = crate::LiveSubtitleLine {
+            id: job.utterance_id,
+            speaker: job.speaker.clone(),
+            original: job.original.clone(),
+            translation: final_text.clone(),
+            lang: job.source_lang.clone(),
+            partial: false,
+        };
+        state.record_and_broadcast_timed(line, job.duration_sec);
+        remove_pending_if_current(&state, job.utterance_id, token);
+        if cfg.dictate_paste_on_you && job.channel_you && translation_ok && !final_text.is_empty() {
+            let _ = paste_text_at_cursor(&final_text);
+        }
+        return;
+    }
+
+    // Config kept changing across every restart round: close the line instead
+    // of leaving it streaming forever.
+    if state.is_current_dispatch(job.utterance_id, token)
+        && state.live_reset_gen.load(std::sync::atomic::Ordering::Relaxed) == reset_at_start
+    {
+        let line = crate::LiveSubtitleLine {
+            id: job.utterance_id,
+            speaker: job.speaker.clone(),
+            original: job.original.clone(),
+            translation: String::new(),
+            lang: job.source_lang.clone(),
+            partial: false,
+        };
+        state.record_and_broadcast_timed(line, job.duration_sec);
+    }
+    remove_pending_if_current(&state, job.utterance_id, token);
 }
 
 /// Process one captured audio segment through Per-App Audio Gate -> Echo Guard -> Hallucination Filter ->
@@ -1192,8 +1859,10 @@ pub async fn process_captured_segment(
         return;
     }
 
-    // Emit finalized original immediately so subtitle appears instantaneously while translation streams in parallel!
-    let _ = state.tx.send(crate::LiveSubtitleLine {
+    // Emit + record the finalized original immediately so the subtitle appears
+    // instantly while translation streams in parallel, and the 4s state poll
+    // sees this exact line instead of reverting to the last ASR partial.
+    state.record_and_broadcast(crate::LiveSubtitleLine {
         id: seg.utterance_id,
         speaker: speaker.into(),
         original: finalized_text.clone(),
@@ -1202,199 +1871,23 @@ pub async fn process_captured_segment(
         partial: true,
     });
 
-    // Non-blocking Parallel Async Translation Dispatcher (max 3 in-flight, NEVER blocks ASR!)
-    let utterance_id = seg.utterance_id;
-    let channel = seg.channel;
-    let seg_dur_sec = seg.duration_sec as f64;
-    let start_gen = state
-        .live_reset_gen
-        .load(std::sync::atomic::Ordering::Relaxed);
-    let speaker_owned = speaker.to_string();
-    let ctx_snapshot = context_pairs.lock().snapshot();
-
-    tokio::spawn(async move {
-        let _permit = match translate_sem.acquire_owned().await {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        if state
-            .live_reset_gen
-            .load(std::sync::atomic::Ordering::Relaxed)
-            != start_gen
-        {
-            return;
-        }
-        let mut translation_ok = false;
-        let translated = match crate::live_pro::translate_with_streaming_and_context(
-            &state,
-            utterance_id,
-            &speaker_owned,
-            &finalized_text,
-            &eff_source,
-            &eff_target,
-            &ctx_snapshot,
-            &eff_vocab,
-        )
-        .await
-        {
-            Ok((tr, _ms, _cached)) if !tr.is_empty() => {
-                translation_ok = true;
-                tr
-            }
-            Err(primary_err) => {
-                if state
-                    .live_reset_gen
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    != start_gen
-                {
-                    return;
-                }
-                // Multi-hop Automatic Fallback Chain (respects Privacy Mode hard lock!)
-                let mut chain: Vec<FallbackRoute> = cfg
-                    .fallback_chain
-                    .iter()
-                    .filter(|r| !r.provider_id.trim().is_empty())
-                    .cloned()
-                    .collect();
-                if chain.is_empty() {
-                    if let Some(fb_id) = cfg
-                        .fallback_provider_id
-                        .clone()
-                        .filter(|id| !id.trim().is_empty() && id != &cfg.translation_provider_id)
-                    {
-                        chain.push(FallbackRoute {
-                            provider_id: fb_id,
-                            model: cfg.fallback_model.clone().unwrap_or_default(),
-                            variant: None,
-                        });
-                    }
-                }
-                let mut picked = None;
-                for hop in &chain {
-                    let fb_id = engine_providers::canonical_provider_alias(&hop.provider_id);
-                    if fb_id
-                        == engine_providers::canonical_provider_alias(&cfg.translation_provider_id)
-                    {
-                        continue;
-                    }
-                    let is_local = matches!(fb_id.as_str(), "lmstudio" | "ollama" | "local-gguf");
-                    if cfg.privacy_mode && !is_local {
-                        continue;
-                    }
-                    let env_keys = state
-                        .catalog
-                        .get_provider(&fb_id)
-                        .map(|p| p.env)
-                        .unwrap_or_default();
-                    let has_cred = is_local
-                        || state.vault.get_provider(&fb_id).ok().flatten().is_some()
-                        || state
-                            .vault_v2
-                            .get_active_credential(&fb_id, &env_keys, !cfg.privacy_mode)
-                            .is_some();
-                    if !has_cred {
-                        continue;
-                    }
-                    state.log_event(
-                        "warn",
-                        "translate",
-                        format!(
-                            "Primary '{}' failed; falling back to '{}'",
-                            cfg.translation_provider_id, fb_id
-                        ),
-                        Some(primary_err.clone()),
-                        None,
-                    );
-                    state.emit_provider_event(
-                        "route.failover",
-                        serde_json::json!({ "from": cfg.translation_provider_id, "to": fb_id, "model": hop.model }),
-                    );
-                    let fb_req = crate::TranslateApiReq {
-                        provider_id: fb_id.clone(),
-                        model: (!hop.model.trim().is_empty()).then(|| hop.model.clone()),
-                        base_url: None,
-                        api_key: None,
-                        text: finalized_text.clone(),
-                        source_lang: Some(eff_source.clone()),
-                        target_lang: eff_target.clone(),
-                        glossary: Some(eff_vocab.clone()),
-                        publish: Some(false),
-                    };
-                    if let Ok(tr) = crate::execute_translation_with_context(
-                        &state,
-                        &fb_req,
-                        Some(&ctx_snapshot),
-                        None,
-                    )
-                    .await
-                    {
-                        if !tr.is_empty()
-                            && !engine_core::detect_repetition_loop(&tr)
-                            && !engine_core::translation_leaks_cjk(&eff_target, &tr)
-                        {
-                            picked = Some(tr);
-                            break;
-                        }
-                    }
-                }
-                if let Some(tr) = picked {
-                    translation_ok = true;
-                    tr
-                } else if let Some(best) = crate::live_pro::best_effort_from_err(&primary_err) {
-                    // Primary produced a usable-but-impure line (e.g. one leaked
-                    // source word) and no fallback could do better: show it
-                    // rather than the untranslated original, but keep it out of
-                    // the dialogue context so it cannot steer later lines.
-                    best
-                } else {
-                    let msg = format!(
-                        "Translation ({}) failed: {primary_err}",
-                        cfg.translation_provider_id
-                    );
-                    *state.last_pipeline_error.lock() = Some(msg.clone());
-                    state.log_event(
-                        "error",
-                        "translate",
-                        msg,
-                        None,
-                        Some("Check your API key, rate limits, fallback chain, or local server status.".into()),
-                    );
-                    finalized_text.clone()
-                }
-            }
-            Ok(_) => finalized_text.clone(),
-        };
-
-        if state
-            .live_reset_gen
-            .load(std::sync::atomic::Ordering::Relaxed)
-            != start_gen
-        {
-            return;
-        }
-        // Keep chronological dialogue context from both Them and You (when translation succeeded)
-        // so replies in two-way calls/meetings resolve pronouns and topic references accurately.
-        if translation_ok && !translated.is_empty() {
-            context_pairs
-                .lock()
-                .insert(utterance_id, finalized_text.clone(), translated.clone());
-        }
-
-        let line = crate::LiveSubtitleLine {
-            id: utterance_id,
-            speaker: speaker_owned,
+    // Non-blocking parallel translation dispatch (max 3 in-flight, never blocks
+    // ASR). The dispatcher owns config-switch restarts, streaming failover with
+    // promotion, and exactly-once finalization.
+    let _ = spawn_translation_dispatch(
+        state.clone(),
+        TranslationJob {
+            utterance_id: seg.utterance_id,
+            speaker: speaker.to_string(),
+            channel_you: matches!(seg.channel, SpeakerChannel::You),
             original: finalized_text,
-            translation: translated.clone(),
-            lang: eff_source,
-            partial: false,
-        };
-
-        state.record_and_broadcast_timed(line, seg_dur_sec);
-
-        if cfg.dictate_paste_on_you && channel == SpeakerChannel::You {
-            let _ = paste_text_at_cursor(&translated);
-        }
-    });
+            source_lang: eff_source.clone(),
+            vocabulary: eff_vocab,
+            duration_sec: seg.duration_sec as f64,
+        },
+        translate_sem.clone(),
+        context_pairs.clone(),
+    );
 }
 
 #[cfg(test)]
@@ -1453,5 +1946,381 @@ mod glossary_tests {
         buf.insert(4, "fourth".into(), "چهارم".into());
         assert_eq!(buf.snapshot().len(), 3);
         assert_eq!(buf.snapshot()[0].0, "second");
+    }
+
+    fn route(provider: &str, model: &str) -> FallbackRoute {
+        FallbackRoute {
+            provider_id: provider.into(),
+            model: model.into(),
+            variant: None,
+        }
+    }
+
+    #[test]
+    fn normalize_chain_drops_primary_hops_and_duplicates() {
+        let mut cfg = PipelineConfig::default();
+        cfg.translation_provider_id = "lmstudio".into();
+        cfg.translation_model = "qwen2.5-7b-instruct".into();
+        cfg.fallback_chain = vec![
+            route("lmstudio", "qwen2.5-7b-instruct"),
+            route("ollama", "qwen2.5:7b"),
+            route("ollama", "qwen2.5:7b"),
+            route("  ", "blank"),
+        ];
+        let chain = normalize_fallback_chain(&cfg);
+        assert_eq!(chain, vec![route("ollama", "qwen2.5:7b")]);
+    }
+
+    #[test]
+    fn normalize_chain_synthesizes_legacy_when_only_primary_was_listed() {
+        // The broken real-world config: chain contains only the primary itself,
+        // while the legacy fields name a real fallback that must take over.
+        let mut cfg = PipelineConfig::default();
+        cfg.translation_provider_id = "nvidia".into();
+        cfg.translation_model = "nvidia/nemotron-3.5-lightning-30b-a3b".into();
+        cfg.fallback_chain = vec![route("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b")];
+        cfg.fallback_provider_id = Some("openrouter".into());
+        cfg.fallback_model = Some("google/gemini-2.5-flash".into());
+        let chain = normalize_fallback_chain(&cfg);
+        assert_eq!(chain, vec![route("openrouter", "google/gemini-2.5-flash")]);
+    }
+
+    #[test]
+    fn promotion_swaps_primary_and_demotes_old_to_chain_end() {
+        let mut cfg = PipelineConfig::default();
+        cfg.translation_provider_id = "openrouter".into();
+        cfg.translation_model = "free/model".into();
+        cfg.fallback_chain = vec![route("nvidia", "nemotron"), route("groq", "llama")];
+        let promoted = route("nvidia", "nemotron");
+        assert!(apply_promotion(&mut cfg, &promoted));
+        assert_eq!(cfg.translation_provider_id, "nvidia");
+        assert_eq!(cfg.translation_model, "nemotron");
+        assert_eq!(
+            cfg.fallback_chain,
+            vec![route("groq", "llama"), route("openrouter", "free/model")]
+        );
+        assert_eq!(cfg.fallback_provider_id.as_deref(), Some("groq"));
+        // Promoting the current primary is a no-op.
+        assert!(!apply_promotion(&mut cfg, &route("nvidia", "nemotron")));
+    }
+
+    #[test]
+    fn promotion_threshold_rules() {
+        assert!(!should_promote(3, 4));
+        assert!(should_promote(4, 4));
+        assert!(should_promote(7, 4));
+        assert!(!should_promote(99, 0));
+    }
+
+    #[test]
+    fn classify_route_error_buckets() {
+        assert_eq!(classify_route_error("HTTP 429: free-models-per-day quota exceeded").0, "quota-exceeded");
+        assert_eq!(classify_route_error("HTTP 429: slow down").0, "rate-limit");
+        assert_eq!(classify_route_error("Stream timed out after 12000 ms").0, "timeout");
+        assert_eq!(classify_route_error("connection refused").0, "error");
+    }
+
+    #[test]
+    fn normalize_ta_flips_known_bad_history_lines() {
+        // Real lines from the stored history whose old translations used
+        // masculine pronouns for a woman (session 26, about Lin Mengxue).
+        let ctx_338: Vec<(String, String)> = vec![
+            ("要死啊！那个混蛋，要死啊！你又做什么妖呢？".into(), "x".into()),
+            ("林梦雪怎么还没来上课啊？怎么，就这么着急你的小老婆？".into(), "x".into()),
+        ];
+        assert_eq!(
+            normalize_ta_pronouns("哎呀，他都得到咱们家认可了，都说是你弟媳了。是啊，是。", &ctx_338),
+            "哎呀，她都得到咱们家认可了，都说是你弟媳了。是啊，是。"
+        );
+        assert_eq!(
+            normalize_ta_pronouns("就得到认可了，而且他性格好，明面上当你的老婆正合适。之后。", &ctx_338),
+            "就得到认可了，而且她性格好，明面上当你的老婆正合适。之后。"
+        );
+        // Session 26 id=342: explicit 她 in the line two turns back.
+        let ctx_342: Vec<(String, String)> = vec![
+            ("哪个姐姐怀孕了，正好可以对外人说：“这是她生的。”".into(), "x".into()),
+            ("那你们倒是关心一下他啦。".into(), "x".into()),
+        ];
+        assert_eq!(
+            normalize_ta_pronouns("他都请假三天了。人家家里有事。", &ctx_342),
+            "她都请假三天了。人家家里有事。"
+        );
+    }
+
+    #[test]
+    fn normalize_ta_leaves_legit_masculine_lines_alone() {
+        // Session 31 id=438: 他 is Chen Mo (male) — must NOT flip despite 阿姨
+        // appearing in the previous line (no explicit 她, no role word after).
+        let ctx_438: Vec<(String, String)> = vec![
+            ("我穿个衣服就来了。".into(), "x".into()),
+            ("阿姨，快叫陈默去村委会看看吧。".into(), "x".into()),
+        ];
+        assert_eq!(
+            normalize_ta_pronouns("有人告他非法拘禁和强奸。", &ctx_438),
+            "有人告他非法拘禁和强奸。"
+        );
+        // Male role word in the same line blocks flipping entirely.
+        assert_eq!(
+            normalize_ta_pronouns("他是我弟弟，你别跟他计较。", &[]),
+            "他是我弟弟，你别跟他计较。"
+        );
+        // Already-explicit 她 lines are untouched.
+        assert_eq!(
+            normalize_ta_pronouns("她能分辨出上千种药材。", &[]),
+            "她能分辨出上千种药材。"
+        );
+    }
+
+    #[test]
+    fn gender_guard_and_prompt_rule() {
+        assert!(crate::live_pro::masculine_only_pronouns("they call him your sister-in-law"));
+        assert!(!crate::live_pro::masculine_only_pronouns("they call her your sister-in-law"));
+        assert!(!crate::live_pro::masculine_only_pronouns("he told her that he would go"));
+        assert!(crate::live_pro::gender_mismatch(
+            "哎呀，她都得到咱们家认可了，都说是你弟媳了。",
+            "Oh, he's accepted and they call him your sister-in-law.",
+            "en"
+        ));
+        assert!(!crate::live_pro::gender_mismatch(
+            "哎呀，她都得到咱们家认可了，都说是你弟媳了。",
+            "Oh, she's accepted and they call her your sister-in-law.",
+            "en"
+        ));
+        // Persian target is gender-neutral: no guard, no retry cost.
+        assert!(!crate::live_pro::gender_mismatch("她来了。", "he came", "fa"));
+
+        let prompt = crate::live_pro::build_translation_system_prompt(
+            "anime", "Chinese", "English", None, None, &[],
+        );
+        assert!(prompt.contains("Pronoun gender fidelity"), "prompt must carry the gender rule: {prompt}");
+    }
+
+    /// Real-HTTP integration: primary mock always 429s, fallback mock streams
+    /// SSE. Lines 1-3 fail over temporarily; line 4 promotes the fallback to
+    /// primary (persisted in config); line 5 goes straight to the new primary
+    /// without touching the dead route again. Each line lands exactly once.
+    #[tokio::test]
+    async fn dispatch_promotes_fallback_after_four_primary_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        async fn primary_handler(
+            axum::extract::State(c): axum::extract::State<std::sync::Arc<AtomicUsize>>,
+        ) -> impl axum::response::IntoResponse {
+            c.fetch_add(1, AtomicOrdering::Relaxed);
+            (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                axum::Json(serde_json::json!({"error": {"message": "free-models-per-day quota exceeded"}})),
+            )
+        }
+        async fn fallback_handler(
+            axum::extract::State(c): axum::extract::State<std::sync::Arc<AtomicUsize>>,
+        ) -> impl axum::response::IntoResponse {
+            c.fetch_add(1, AtomicOrdering::Relaxed);
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"fallback\"}}]}\n\ndata: [DONE]\n\n";
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                body,
+            )
+        }
+
+        let primary_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let primary_app = axum::Router::new()
+            .fallback(axum::routing::post(primary_handler))
+            .with_state(primary_hits.clone());
+        let p_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p_addr = p_listener.local_addr().unwrap();
+        let p_srv = tokio::spawn(async move {
+            let _ = axum::serve(p_listener, primary_app).await;
+        });
+        let fallback_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let fallback_app = axum::Router::new()
+            .fallback(axum::routing::post(fallback_handler))
+            .with_state(fallback_hits.clone());
+        let f_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let f_addr = f_listener.local_addr().unwrap();
+        let f_srv = tokio::spawn(async move {
+            let _ = axum::serve(f_listener, fallback_app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("seavoice_dispatch_promote_{}", std::process::id()));
+        let state = crate::DaemonState::new(Some(dir.join("dispatch.db")), false).unwrap();
+        let _ = state.vault.set_provider(&engine_native_win::ProviderCredential {
+            provider_id: "lmstudio".into(),
+            api_key: "test".into(),
+            base_url: Some(format!("http://{p_addr}/v1")),
+            default_model: Some("qwen2.5-7b-instruct".into()),
+        });
+        let _ = state.vault.set_provider(&engine_native_win::ProviderCredential {
+            provider_id: "ollama".into(),
+            api_key: "test".into(),
+            base_url: Some(format!("http://{f_addr}/v1")),
+            default_model: Some("qwen2.5:7b".into()),
+        });
+        {
+            let mut cfg = PipelineConfig::default();
+            cfg.translation_provider_id = "lmstudio".into();
+            cfg.translation_model = "qwen2.5-7b-instruct".into();
+            cfg.target_language = "en".into();
+            cfg.streaming = true;
+            cfg.privacy_mode = false;
+            cfg.fallback_chain = vec![route("ollama", "qwen2.5:7b")];
+            cfg.promote_after_failures = 4;
+            *state.pipeline_cfg.lock() = cfg;
+        }
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+        let ctx = std::sync::Arc::new(parking_lot::Mutex::new(OrderedContextBuffer::new(12)));
+
+        let mut primary_hits_at_promotion = 0usize;
+        for i in 1..=5u64 {
+            let job = TranslationJob {
+                utterance_id: i,
+                speaker: "them".into(),
+                channel_you: false,
+                original: format!("你好世界{}", "啊".repeat(i as usize)),
+                source_lang: "zh".into(),
+                vocabulary: String::new(),
+                duration_sec: 2.0,
+            };
+            let handle = spawn_translation_dispatch(state.clone(), job, sem.clone(), ctx.clone());
+            handle.await.unwrap();
+            let recent = state.recent.lock();
+            let line = recent.iter().find(|l| l.id == i).expect("final line recorded");
+            assert!(!line.partial, "line {i} must be finalized, not streaming");
+            assert_eq!(line.translation, "Hello fallback", "line {i}");
+            drop(recent);
+            let cfg = state.pipeline_cfg.lock().clone();
+            if i < 4 {
+                assert_eq!(cfg.translation_provider_id, "lmstudio", "no promotion before 4th failure (line {i})");
+            }
+            if i == 4 {
+                assert_eq!(cfg.translation_provider_id, "ollama", "4th failure must promote the fallback");
+                primary_hits_at_promotion = primary_hits.load(AtomicOrdering::Relaxed);
+            }
+        }
+        assert_eq!(
+            primary_hits.load(AtomicOrdering::Relaxed),
+            primary_hits_at_promotion,
+            "promoted primary must be used directly afterwards"
+        );
+        assert_eq!(fallback_hits.load(AtomicOrdering::Relaxed), 5);
+        assert_eq!(state.promotions_count.load(AtomicOrdering::Relaxed), 1);
+        let entries = state.active_session_entries();
+        assert_eq!(entries.len(), 5, "exactly one DB row per line");
+
+        p_srv.abort();
+        f_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Mid-flight manual switch: primary mock hangs 8s before responding;
+    /// bumping config_gen (as api_pipeline_set does) must abort the attempt
+    /// and finish the same utterance_id via the new route within ~5s, once.
+    #[tokio::test]
+    async fn dispatch_config_switch_aborts_inflight_and_redispatches() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        async fn slow_handler(
+            axum::extract::State(_c): axum::extract::State<std::sync::Arc<AtomicUsize>>,
+        ) -> impl axum::response::IntoResponse {
+            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: {\"choices\":[{\"delta\":{\"content\":\"too late\"}}]}\n\n",
+            )
+        }
+        async fn fast_handler(
+            axum::extract::State(c): axum::extract::State<std::sync::Arc<AtomicUsize>>,
+        ) -> impl axum::response::IntoResponse {
+            c.fetch_add(1, AtomicOrdering::Relaxed);
+            (
+                [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: {\"choices\":[{\"delta\":{\"content\":\"switched\"}}]}\n\ndata: [DONE]\n\n",
+            )
+        }
+
+        let slow_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let slow_app = axum::Router::new()
+            .fallback(axum::routing::post(slow_handler))
+            .with_state(slow_hits);
+        let s_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s_addr = s_listener.local_addr().unwrap();
+        let s_srv = tokio::spawn(async move {
+            let _ = axum::serve(s_listener, slow_app).await;
+        });
+        let fast_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let fast_app = axum::Router::new()
+            .fallback(axum::routing::post(fast_handler))
+            .with_state(fast_hits.clone());
+        let f_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let f_addr = f_listener.local_addr().unwrap();
+        let f_srv = tokio::spawn(async move {
+            let _ = axum::serve(f_listener, fast_app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("seavoice_dispatch_switch_{}", std::process::id()));
+        let state = crate::DaemonState::new(Some(dir.join("switch.db")), false).unwrap();
+        let _ = state.vault.set_provider(&engine_native_win::ProviderCredential {
+            provider_id: "lmstudio".into(),
+            api_key: "test".into(),
+            base_url: Some(format!("http://{s_addr}/v1")),
+            default_model: Some("qwen2.5-7b-instruct".into()),
+        });
+        let _ = state.vault.set_provider(&engine_native_win::ProviderCredential {
+            provider_id: "ollama".into(),
+            api_key: "test".into(),
+            base_url: Some(format!("http://{f_addr}/v1")),
+            default_model: Some("qwen2.5:7b".into()),
+        });
+        {
+            let mut cfg = PipelineConfig::default();
+            cfg.translation_provider_id = "lmstudio".into();
+            cfg.translation_model = "qwen2.5-7b-instruct".into();
+            cfg.target_language = "en".into();
+            cfg.streaming = true;
+            cfg.fallback_chain = vec![route("ollama", "qwen2.5:7b")];
+            *state.pipeline_cfg.lock() = cfg;
+        }
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+        let ctx = std::sync::Arc::new(parking_lot::Mutex::new(OrderedContextBuffer::new(12)));
+        let job = TranslationJob {
+            utterance_id: 99,
+            speaker: "them".into(),
+            channel_you: false,
+            original: "你好世界，欢迎来到这里".into(),
+            source_lang: "zh".into(),
+            vocabulary: String::new(),
+            duration_sec: 2.0,
+        };
+        let started = std::time::Instant::now();
+        let handle = spawn_translation_dispatch(state.clone(), job, sem, ctx);
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        // Simulate the API-side manual switch (api_pipeline_set body).
+        {
+            let mut cfg = state.pipeline_cfg.lock();
+            cfg.translation_provider_id = "ollama".into();
+            cfg.translation_model = "qwen2.5:7b".into();
+        }
+        state.bump_config_gen();
+        tokio::time::timeout(std::time::Duration::from_secs(6), handle)
+            .await
+            .expect("dispatch must finish well before the slow primary answers")
+            .unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+        let recent = state.recent.lock();
+        let line = recent.iter().find(|l| l.id == 99).expect("line finalized");
+        assert!(!line.partial);
+        assert_eq!(line.translation, "switched");
+        drop(recent);
+        let entries = state.active_session_entries();
+        assert_eq!(
+            entries.iter().filter(|e| e.original == "你好世界，欢迎来到这里").count(),
+            1,
+            "exactly one DB row after a mid-flight switch"
+        );
+        assert_eq!(state.route_health_get(&route_key_of("lmstudio", "qwen2.5-7b-instruct", None)).fail_streak, 0, "config aborts must not count as model failures");
+
+        s_srv.abort();
+        f_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

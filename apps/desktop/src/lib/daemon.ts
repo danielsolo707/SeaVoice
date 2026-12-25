@@ -162,6 +162,27 @@ export interface FallbackRoute {
   variant?: string | null
 }
 
+export interface RouteHealthEntry {
+  key: string
+  provider_id: string
+  model: string
+  variant?: string
+  fail_streak: number
+  cooldown_until: number
+  cooldown_kind?: string
+  last_error?: string | null
+  last_failure_ts?: number
+  last_success_ts?: number
+}
+
+export interface PromotionRecord {
+  from_provider_id: string
+  from_model: string
+  to_provider_id: string
+  to_model: string
+  ts: number
+}
+
 export interface PipelineConfig {
   asr_tier: string
   asr_provider_id: string
@@ -184,6 +205,7 @@ export interface PipelineConfig {
   privacy_mode?: boolean
   energy_threshold?: number
   fallback_chain?: FallbackRoute[]
+  promote_after_failures?: number
   live_variant_policy?: "fastest" | "balanced" | "quality" | "explicit" | string
   translation_variant?: string | null
   lookup_ref?: string | null
@@ -1021,6 +1043,13 @@ export const daemon = {
       stall_count?: number
       recovery_count?: number
       unclean_exit_detected?: boolean
+      config_gen?: number
+      promote_after_failures?: number
+      primary_fail_streak?: number
+      promotions_count?: number
+      last_promotion?: PromotionRecord | null
+      live_pending_count?: number
+      route_health?: RouteHealthEntry[]
     }>("/api/pipeline/diagnostics"),
   localProviders: (opts?: { lmstudio_url?: string; ollama_url?: string; custom_url?: string; force?: boolean }) => {
     const qs = new URLSearchParams()

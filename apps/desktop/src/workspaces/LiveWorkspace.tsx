@@ -248,6 +248,15 @@ export function LiveWorkspace(props: Props) {
             changed = true
             return { ...srv, updated_at: now }
           }
+          // Never let a stale server snapshot downgrade a line that already
+          // streamed tokens or was closed locally by the silence timer: the
+          // older server partial has an empty translation by definition.
+          if (srv.partial && srv.translation === "" && cur.translation !== "") {
+            return cur
+          }
+          if (!cur.partial && srv.partial && srv.translation === "") {
+            return cur
+          }
           if (
             cur.original !== srv.original ||
             cur.translation !== srv.translation ||
@@ -403,7 +412,21 @@ export function LiveWorkspace(props: Props) {
         const field = (key: string): unknown =>
           payload[key] !== undefined ? payload[key] : nested?.[key]
 
-        if (kind === "route.failover" || kind === "failover") {
+        if (kind === "route.promoted" || kind === "promoted") {
+          setFailoverPill(
+            `Promoted to primary: ${String(field("to_provider") ?? "fallback")}/${String(field("to_model") ?? "")}`,
+          )
+          if (failoverTimer) clearTimeout(failoverTimer)
+          failoverTimer = setTimeout(() => setFailoverPill(null), 10000)
+          // Header engine label + metrics must reflect the swapped config now.
+          void daemon.pipelineGet().then((cfgRes) => {
+            if (!disposed && cfgRes) {
+              setPipeCfg(cfgRes)
+              props.onPipelineChanged?.(cfgRes)
+            }
+          })
+          void refreshDiagnostics()
+        } else if (kind === "route.failover" || kind === "failover") {
           if (field("rotating_account") === true && field("to") === undefined) {
             const pid = field("provider_id")
             const reason = field("reason")
@@ -412,11 +435,23 @@ export function LiveWorkspace(props: Props) {
                 ? `Account failover (${String(pid)}${reason ? `: ${String(reason)}` : ""})`
                 : "Account failover",
             )
+          } else if (field("temporary") === true) {
+            setFailoverPill(
+              `Temporary fallback (${String(field("fail_streak") ?? "?")}/${String(field("threshold") ?? "?")}) → ${String(field("to") ?? "fallback")}`,
+            )
           } else {
             setFailoverPill(`Failover → ${String(field("to") ?? "fallback")}`)
           }
           if (failoverTimer) clearTimeout(failoverTimer)
           failoverTimer = setTimeout(() => setFailoverPill(null), 6000)
+        } else if (kind === "route.config_switched") {
+          void daemon.pipelineGet().then((cfgRes) => {
+            if (!disposed && cfgRes) {
+              setPipeCfg(cfgRes)
+              props.onPipelineChanged?.(cfgRes)
+            }
+          })
+          void refreshDiagnostics()
         } else if (kind === "budget.warning" || kind === "budget.exceeded") {
           const exceeded = kind === "budget.exceeded" || field("exceeded") === true
           setFailoverPill(exceeded ? "Budget cap reached" : "Budget warning (80%+ spent)")
@@ -1022,6 +1057,15 @@ export function LiveWorkspace(props: Props) {
                 </span>
               )}
             </Show>
+            <button
+              type="button"
+              class={`${glassClass("gray", { button: true, ripple: true })} sv-badge sv-badge--btn`}
+              onClick={() => props.onOpenSettings?.("fallback")}
+              title={props.t("fb_page_desc")}
+            >
+              {props.t("fb_view_chain")}
+              {(effectivePipe().fallback_chain?.length ?? 0) > 0 ? ` (${effectivePipe().fallback_chain!.length})` : ""}
+            </button>
             <Show when={hasLiveMetrics()}>
               <span class="sv-metrics-pill sv-mono" title="Live translation latency & cache telemetry">
                 <Show when={liveMetrics().asrMs > 0}>

@@ -67,6 +67,7 @@ export function ProviderConnectDialog(props: Props) {
   const [accounts, setAccounts] = createSignal<AccountSummary[]>([])
   const [envDetected, setEnvDetected] = createSignal<string[]>([])
   const [editingId, setEditingId] = createSignal<string | null>(null)
+  const [addingAccount, setAddingAccount] = createSignal(false)
   const [confirmRemoveId, setConfirmRemoveId] = createSignal<string | null>(null)
   const [label, setLabel] = createSignal(props.t("pc_default_label"))
   const [apiKey, setApiKey] = createSignal("")
@@ -180,7 +181,13 @@ export function ProviderConnectDialog(props: Props) {
   }
 
   const modelsUnlocked = createMemo(
-    () => props.provider?.is_local === true || accounts().length > 0 || testReport()?.ok === true,
+    () => props.provider?.is_local === true || accounts().length > 0 || envDetected().length > 0,
+  )
+  // Before connecting, show only the sign-in methods (API key / OAuth).
+  // Once connected, those collapse away and only Accounts + Models stay visible,
+  // unless the user is explicitly adding or editing an account.
+  const showConnectTabs = createMemo(
+    () => accounts().length === 0 || addingAccount() || editingId() !== null,
   )
   const activeAccountId = createMemo(() => accounts().find((a) => a.active)?.id ?? accounts()[0]?.id ?? null)
   const editingAccount = createMemo(() => accounts().find((a) => a.id === editingId()) ?? null)
@@ -270,6 +277,7 @@ export function ProviderConnectDialog(props: Props) {
   }
 
   const prepareEditAccount = (_p: CatalogProviderItem, acc: AccountSummary) => {
+    setAddingAccount(false)
     setEditingId(acc.id)
     setLabel(acc.label)
     setApiKey("") // Blank input preserves existing saved key in VaultV2!
@@ -295,6 +303,8 @@ export function ProviderConnectDialog(props: Props) {
         setStep(props.initialStep)
       } else if ((det.accounts ?? []).length > 0) {
         setStep("accounts")
+        setEditingId(null)
+        setAddingAccount(false)
       } else {
         setStep("auth")
       }
@@ -321,6 +331,8 @@ export function ProviderConnectDialog(props: Props) {
     setTestReport(null)
     setFormError(null)
     setConfirmRemoveId(null)
+    setEditingId(null)
+    setAddingAccount(false)
     setModelQuery("")
     setModelTypeFilter("all")
     abortOauth()
@@ -606,6 +618,12 @@ export function ProviderConnectDialog(props: Props) {
     })
   })
 
+  const exitAccountForm = () => {
+    setEditingId(null)
+    setAddingAccount(false)
+    setFormError(null)
+  }
+
   const handleClose = () => {
     abortOauth()
     props.onClose()
@@ -688,21 +706,26 @@ export function ProviderConnectDialog(props: Props) {
                     role="tab"
                     aria-selected={step() === "accounts"}
                     class={`sv-pmodal__tab ${step() === "accounts" ? "is-active" : ""}`}
-                    onClick={() => setStep("accounts")}
+                    onClick={() => {
+                      exitAccountForm()
+                      setStep("accounts")
+                    }}
                   >
                     {props.t("pc_tab_accounts")} ({accounts().length})
                   </button>
                 </Show>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={step() === "auth"}
-                  class={`sv-pmodal__tab ${step() === "auth" ? "is-active" : ""}`}
-                  onClick={() => setStep("auth")}
-                >
-                  {editingId() ? props.t("pc_tab_edit_credentials") : props.t("pc_tab_api_key")}
-                </button>
-                <Show when={oauthPresets().length > 0}>
+                <Show when={showConnectTabs()}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={step() === "auth"}
+                    class={`sv-pmodal__tab ${step() === "auth" ? "is-active" : ""}`}
+                    onClick={() => setStep("auth")}
+                  >
+                    {editingId() ? props.t("pc_tab_edit_credentials") : props.t("pc_tab_api_key")}
+                  </button>
+                </Show>
+                <Show when={showConnectTabs() && oauthPresets().length > 0}>
                   <button
                     type="button"
                     role="tab"
@@ -713,21 +736,21 @@ export function ProviderConnectDialog(props: Props) {
                     {props.t("pc_tab_oauth")}
                   </button>
                 </Show>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={step() === "models"}
-                  disabled={!modelsUnlocked()}
-                  title={!modelsUnlocked() ? props.t("pc_models_locked") : undefined}
-                  class={`sv-pmodal__tab ${step() === "models" ? "is-active" : ""} ${!modelsUnlocked() ? "is-locked" : ""}`}
-                  onClick={() => modelsUnlocked() && setStep("models")}
-                >
-                  <Show when={!modelsUnlocked()}>
-                    <LockIcon />
-                  </Show>
-                  {props.t("pc_tab_models")}
-                  <Show when={modelsUnlocked()}>({modelsTotal()})</Show>
-                </button>
+                <Show when={modelsUnlocked()}>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={step() === "models"}
+                    class={`sv-pmodal__tab ${step() === "models" ? "is-active" : ""}`}
+                    onClick={() => {
+                      exitAccountForm()
+                      setStep("models")
+                    }}
+                  >
+                    {props.t("pc_tab_models")}
+                    <Show when={modelsUnlocked()}>({modelsTotal()})</Show>
+                  </button>
+                </Show>
               </div>
 
               {/* Body */}
@@ -824,6 +847,7 @@ export function ProviderConnectDialog(props: Props) {
                       class="sv-btn sv-btn--primary sv-btn--sm"
                       onClick={() => {
                         prepareNewAccount(prov())
+                        setAddingAccount(true)
                         setStep("auth")
                       }}
                     >

@@ -380,6 +380,38 @@ pub(crate) async fn api_pipeline_diagnostics(
         "stall_count": st.watchdog.stall_count.load(Ordering::Relaxed),
         "recovery_count": st.watchdog.recovery_count.load(Ordering::Relaxed),
         "unclean_exit_detected": st.watchdog.unclean_exit_detected.load(Ordering::Relaxed),
+        "config_gen": st.config_gen(),
+        "promote_after_failures": cfg.promote_after_failures,
+        "primary_fail_streak": st
+            .route_health_get(&crate::pipeline::route_key_of(
+                &cfg.translation_provider_id,
+                &cfg.translation_model,
+                cfg.translation_variant.as_deref(),
+            ))
+            .fail_streak,
+        "promotions_count": st.promotions_count.load(Ordering::Relaxed),
+        "last_promotion": st.last_promotion.lock().clone(),
+        "live_pending_count": st.live_pending.lock().len(),
+        "route_health": st
+            .route_health
+            .lock()
+            .iter()
+            .map(|(key, h)| {
+                let mut parts = key.splitn(3, '|');
+                json!({
+                    "key": key,
+                    "provider_id": parts.next().unwrap_or(""),
+                    "model": parts.next().unwrap_or(""),
+                    "variant": parts.next().unwrap_or(""),
+                    "fail_streak": h.fail_streak,
+                    "cooldown_until": h.cooldown_until,
+                    "cooldown_kind": h.cooldown_kind,
+                    "last_error": h.last_error,
+                    "last_failure_ts": h.last_failure_ts,
+                    "last_success_ts": h.last_success_ts,
+                })
+            })
+            .collect::<Vec<_>>(),
     }))
     .into_response()
 }
