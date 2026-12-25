@@ -49,6 +49,7 @@ export function SpeechModelPickerModal(props: Props) {
   const [view, setView] = createSignal<"compare" | "all">(props.initialView ?? "compare")
   const [lang, setLang] = createSignal(props.initialLang || "auto")
   const [busyId, setBusyId] = createSignal<string | null>(null)
+  const [confirmOp, setConfirmOp] = createSignal<string | null>(null)
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null)
   const [dlProgress, setDlProgress] = createSignal<Record<string, DownloadProgress>>({})
 
@@ -56,6 +57,11 @@ export function SpeechModelPickerModal(props: Props) {
   const refresh = async (targetLang = lang()) => {
     const seq = ++refreshSeq
     setLoadingList(true)
+    setErrorMsg(null)
+    if (targetLang !== lang()) {
+      setModels([])
+      setTopChoiceMeta([])
+    }
     const [res, foundRes] = await Promise.all([
       daemon.modelsVerify(targetLang),
       daemon.modelsFound(),
@@ -202,9 +208,11 @@ export function SpeechModelPickerModal(props: Props) {
     setBusyId(`unload:${m.id}`)
     try {
       const res = await daemon.asrUnload(m.id)
-      if (res.ok) {
+      if (res.ok && res.data?.ok !== false) {
         props.onToast(`Unloaded ${m.name} — memory freed`)
         props.onChanged()
+      } else {
+        setErrorMsg(res.data?.error ?? `Failed to unload ${m.name}`)
       }
     } finally {
       setBusyId(null)
@@ -243,7 +251,11 @@ export function SpeechModelPickerModal(props: Props) {
   }
 
   const handleCancelDownload = async (m: VerifiedAsrModel) => {
-    await daemon.modelCancel(m.id)
+    const res = await daemon.modelCancel(m.id)
+    if (!res?.ok) {
+      setErrorMsg(`Failed to cancel ${m.name} download`)
+      return
+    }
     setDlProgress((prev) => {
       const next = { ...prev }
       delete next[m.id]
@@ -385,14 +397,38 @@ export function SpeechModelPickerModal(props: Props) {
             {busyId() === `load:${m.id}` ? props.t("loc_loading") : props.t("loc_use")}
           </button>
           <Show when={showDelete && m.source !== "hex_shared"}>
-            <button
-              type="button"
-              disabled={busy}
-              class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-              onClick={() => void handleDeleteModel(m)}
+            <Show
+              when={confirmOp() === `delete:${m.id}`}
+              fallback={
+                <button
+                  type="button"
+                  disabled={busy}
+                  class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                  onClick={() => setConfirmOp(`delete:${m.id}`)}
+                >
+                  {props.t("sp_delete")}
+                </button>
+              }
             >
-              {busyId() === `delete:${m.id}` ? "..." : props.t("sp_delete")}
-            </button>
+              <button
+                type="button"
+                disabled={busy}
+                class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => {
+                  setConfirmOp(null)
+                  void handleDeleteModel(m)
+                }}
+              >
+                {busyId() === `delete:${m.id}` ? "..." : "Confirm Delete"}
+              </button>
+              <button
+                type="button"
+                class="sv-link-btn"
+                onClick={() => setConfirmOp(null)}
+              >
+                {props.t("hub_cancel")}
+              </button>
+            </Show>
           </Show>
         </div>
       )
@@ -410,14 +446,38 @@ export function SpeechModelPickerModal(props: Props) {
             {props.t("sp_retry_dl")}
           </button>
           <Show when={m.status === "incomplete"}>
-            <button
-              type="button"
-              disabled={busy}
-              class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
-              onClick={() => void handleCleanBroken(m)}
+            <Show
+              when={confirmOp() === `clean:${m.id}`}
+              fallback={
+                <button
+                  type="button"
+                  disabled={busy}
+                  class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
+                  onClick={() => setConfirmOp(`clean:${m.id}`)}
+                >
+                  {props.t("sp_clean")}
+                </button>
+              }
             >
-              {props.t("sp_clean")}
-            </button>
+              <button
+                type="button"
+                disabled={busy}
+                class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => {
+                  setConfirmOp(null)
+                  void handleCleanBroken(m)
+                }}
+              >
+                Confirm Clean
+              </button>
+              <button
+                type="button"
+                class="sv-link-btn"
+                onClick={() => setConfirmOp(null)}
+              >
+                {props.t("hub_cancel")}
+              </button>
+            </Show>
           </Show>
         </div>
       )
@@ -426,14 +486,38 @@ export function SpeechModelPickerModal(props: Props) {
     if (m.status === "incomplete") {
       return (
         <div class="sv-compare-btn-pair">
-          <button
-            type="button"
-            disabled={busy}
-            class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
-            onClick={() => void handleCleanBroken(m)}
+          <Show
+            when={confirmOp() === `clean:${m.id}`}
+            fallback={
+              <button
+                type="button"
+                disabled={busy}
+                class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => setConfirmOp(`clean:${m.id}`)}
+              >
+                {busyId() === `clean:${m.id}` ? "..." : props.t("sp_clean")}
+              </button>
+            }
           >
-            {busyId() === `clean:${m.id}` ? "..." : props.t("sp_clean")}
-          </button>
+            <button
+              type="button"
+              disabled={busy}
+              class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={() => {
+                setConfirmOp(null)
+                void handleCleanBroken(m)
+              }}
+            >
+              Confirm Clean
+            </button>
+            <button
+              type="button"
+              class="sv-link-btn"
+              onClick={() => setConfirmOp(null)}
+            >
+              {props.t("hub_cancel")}
+            </button>
+          </Show>
           <button
             type="button"
             disabled={busy}
@@ -531,7 +615,7 @@ export function SpeechModelPickerModal(props: Props) {
 
           <Show when={errorMsg()}>
             {(err) => (
-              <div class={`${glassClass("coral", { still: true })} sv-inline-error`}>
+              <div role="alert" class={`${glassClass("coral", { still: true })} sv-inline-error`}>
                 <div class="sv-inline-error__body">
                   <strong>{props.t("sp_notice_title")}</strong>
                   <p class="sv-muted" style={{ margin: "3px 0 0", "word-break": "break-word" }}>

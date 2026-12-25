@@ -292,8 +292,37 @@ fn decode_cost(v: Option<&Value>, today: &str) -> ModelCost {
     let Some(obj) = v.and_then(Value::as_object) else {
         return cost;
     };
+    let mut saw_priced_field = false;
+    let has_non_zero_other = |key: &str| -> bool {
+        obj.get(key)
+            .and_then(Value::as_object)
+            .is_some_and(|o| {
+                o.get("price").and_then(Value::as_f64).unwrap_or(0.0) > 0.0
+                    || o.get("input")
+                        .and_then(Value::as_object)
+                        .and_then(|i| i.get("price"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                        > 0.0
+                    || o.get("output")
+                        .and_then(Value::as_object)
+                        .and_then(|i| i.get("price"))
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0)
+                        > 0.0
+            })
+    };
+    if has_non_zero_other("image")
+        || has_non_zero_other("video")
+        || has_non_zero_other("web_search")
+    {
+        cost.has_other_modality_cost = true;
+    }
     if let Some(text) = obj.get("text").and_then(Value::as_object) {
         if let Some(inp) = text.get("input").and_then(Value::as_object) {
+            if inp.get("price").and_then(Value::as_f64).is_some() {
+                saw_priced_field = true;
+            }
             cost.input = inp.get("price").and_then(Value::as_f64).unwrap_or(0.0);
             cost.input_unit = inp.get("unit").and_then(Value::as_str).map(String::from);
             if let Some(cache) = inp.get("cache").and_then(Value::as_object) {
@@ -337,6 +366,9 @@ fn decode_cost(v: Option<&Value>, today: &str) -> ModelCost {
             }
         }
         if let Some(outp) = text.get("output").and_then(Value::as_object) {
+            if outp.get("price").and_then(Value::as_f64).is_some() {
+                saw_priced_field = true;
+            }
             cost.output = outp.get("price").and_then(Value::as_f64).unwrap_or(0.0);
             cost.output_unit = outp.get("unit").and_then(Value::as_str).map(String::from);
             cost.reasoning = outp.get("reasoning").and_then(Value::as_f64);
@@ -371,10 +403,16 @@ fn decode_cost(v: Option<&Value>, today: &str) -> ModelCost {
     }
     if let Some(aud) = obj.get("audio").and_then(Value::as_object) {
         if let Some(ai) = aud.get("input").and_then(Value::as_object) {
+            if ai.get("price").and_then(Value::as_f64).is_some() {
+                saw_priced_field = true;
+            }
             cost.audio_input = ai.get("price").and_then(Value::as_f64);
             cost.audio_input_unit = ai.get("unit").and_then(Value::as_str).map(String::from);
         }
         if let Some(ao) = aud.get("output").and_then(Value::as_object) {
+            if ao.get("price").and_then(Value::as_f64).is_some() {
+                saw_priced_field = true;
+            }
             cost.audio_output = ao.get("price").and_then(Value::as_f64);
             cost.audio_output_unit = ao.get("unit").and_then(Value::as_str).map(String::from);
         }
@@ -418,6 +456,7 @@ fn decode_cost(v: Option<&Value>, today: &str) -> ModelCost {
             }
         }
     }
+    cost.has_explicit_cost = saw_priced_field;
     cost.tiers.sort_by_key(|t| t.min_context);
     cost
 }

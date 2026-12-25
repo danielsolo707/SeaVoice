@@ -7,7 +7,20 @@ export function formatContext(tokens: number): string {
   return String(tokens)
 }
 
+export function isModelExplicitlyFree(m: CatalogModelItem): boolean {
+  if (m.model_type !== "chat" && m.model_type !== "transcription") return false
+  if (m.cost.has_explicit_cost === false) return false
+  if (m.cost.has_other_modality_cost) return false
+  if (m.model_type === "transcription" && m.cost.audio_input != null) {
+    return m.cost.audio_input <= 0
+  }
+  return (m.cost.input ?? 0) <= 0 && (m.cost.output ?? 0) <= 0 && (m.cost.audio_input ?? 0) <= 0
+}
+
 export function formatCostPair(m: CatalogModelItem): string {
+  if (m.cost.has_explicit_cost === false || m.cost.has_other_modality_cost) {
+    return "—"
+  }
   if (m.model_type === "transcription" && m.cost.audio_input != null) {
     if (m.cost.audio_input <= 0) return "Free"
     const unit = m.cost.audio_input_unit === "minute" ? "/min" : "/1M tok"
@@ -15,7 +28,9 @@ export function formatCostPair(m: CatalogModelItem): string {
   }
   const inp = m.cost.input ?? 0
   const out = m.cost.output ?? 0
-  if (inp <= 0 && out <= 0) return "Free"
+  if (inp <= 0 && out <= 0) {
+    return m.model_type === "chat" || m.model_type === "transcription" ? "Free" : "—"
+  }
   const fmt = (n: number) => (n < 0.1 ? n.toFixed(3) : n < 10 ? n.toFixed(2) : n.toFixed(1))
   return `$${fmt(inp)} / $${fmt(out)}`
 }

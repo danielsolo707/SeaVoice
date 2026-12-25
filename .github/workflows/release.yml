@@ -30,7 +30,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       signed: ${{ steps.sign_state.outputs.signed }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Resolve and verify release version across manifests
         id: meta
@@ -61,13 +61,13 @@ jobs:
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Verified release version: $cargoVer (tag: $tag)"
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           prefix-key: v1-rust-portable
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: latest
 
@@ -122,10 +122,15 @@ jobs:
           "$($sdk.FullName)\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           glslc.exe --version
 
-      - name: Install workspace dependencies & build desktop UI
+      - name: Install workspace dependencies, run checks & build desktop UI
         run: |
           bun install --frozen-lockfile
+          bun test packages/
+          bunx tsc --noEmit
           bun run build:ui
+
+      - name: Run Rust unit test suite
+        run: cargo test --workspace --exclude seavoice-desktop
 
       - name: Build release binaries (Vulkan + portable x86-64 GGML baseline)
         run: cargo build --release -p seavoice-cli -p seavoice-desktop --features vulkan
@@ -165,7 +170,7 @@ jobs:
 
       - name: Upload unsigned own binaries artifact
         id: upload_unsigned
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: seavoice-unsigned-binaries
           path: |
@@ -176,10 +181,11 @@ jobs:
 
       # Activates automatically on v* tags once repository variable SIGNPATH_ENABLED=true
       # and secrets SIGNPATH_API_TOKEN / SIGNPATH_ORGANIZATION_ID are configured.
+      # Non-tag workflow_dispatch runs never request signing per CODE_SIGNING_POLICY.md.
       - name: Submit own binaries to SignPath Foundation
         id: signpath
-        if: (vars.SIGNPATH_ENABLED == 'true' && startsWith(github.ref, 'refs/tags/v')) || inputs.enable_signpath == true
-        uses: signpath/github-action-submit-signing-request@v3
+        if: vars.SIGNPATH_ENABLED == 'true' && startsWith(github.ref, 'refs/tags/v')
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ secrets.SIGNPATH_ORGANIZATION_ID }}
@@ -190,7 +196,7 @@ jobs:
           wait-for-completion: true
           output-artifact-directory: signed-binaries
 
-      - name: Resolve signed binaries directory
+      - name: Resolve and verify signed binaries directory
         id: sign_state
         shell: pwsh
         run: |
@@ -204,9 +210,17 @@ jobs:
             New-Item -ItemType Directory -Force -Path "signed-flat" | Out-Null
             Copy-Item $desk.FullName "signed-flat\SeaVoice.exe" -Force
             Copy-Item $cli.FullName "signed-flat\seavoice-cli.exe" -Force
-            Get-AuthenticodeSignature "signed-flat\SeaVoice.exe", "signed-flat\seavoice-cli.exe" | Format-Table Path, Status
+            $sigs = Get-AuthenticodeSignature "signed-flat\SeaVoice.exe", "signed-flat\seavoice-cli.exe"
+            $sigs | Format-Table Path, Status, StatusMessage
+            foreach ($sig in $sigs) {
+              if ($sig.Status -ne [System.Management.Automation.SignatureStatus]::Valid) {
+                throw "Authenticode signature verification failed for $($sig.Path): status=$($sig.Status) ($($sig.StatusMessage))"
+              }
+            }
             "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             "dir=signed-flat" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } elseif ("${{ steps.signpath.outcome }}" -eq "failure") {
+            throw "SignPath signing step failed; refusing to publish unsigned tag build when signing was requested."
           } else {
             "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
             "dir=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -238,7 +252,7 @@ jobs:
           & "dist-release\SeaVoice-v$ver-win64\seavoice-cli.exe" --version
 
       - name: Upload release assets artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: seavoice-release-assets
           path: |
@@ -255,7 +269,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: seavoice-release-assets
           path: release-assets
@@ -272,9 +286,9 @@ jobs:
           SUMS="release-assets/SHA256SUMS.txt"
           ZIP_SHA=$(grep "  SeaVoice-v${VERSION}-win64.zip$" "$SUMS" | awk '{print $1}')
           if [ "$SIGNED" = "true" ]; then
-            SIGN_NOTE="Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Only SeaVoice's own executables (\`SeaVoice.exe\`, \`seavoice-cli.exe\`) are signed; bundled third-party runtimes retain their pinned checksums. See [CODE_SIGNING_POLICY.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CODE_SIGNING_POLICY.md)."
+            SIGN_NOTE="Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/). Only SeaVoice's own executables (\`SeaVoice.exe\`, \`seavoice-cli.exe\`) are signed; bundled third-party runtimes retain their pinned checksums. See [CODE_SIGNING_POLICY.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/CODE_SIGNING_POLICY.md)."
           else
-            SIGN_NOTE="> **Note on code signing:** This portable build is currently **unsigned** (pending SignPath Foundation approval / configuration). Windows SmartScreen may show an \"Unknown publisher\" warning. Verify integrity with \`SHA256SUMS.txt\` — see [CODE_SIGNING_POLICY.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/CODE_SIGNING_POLICY.md)."
+            SIGN_NOTE="> **Note on code signing:** This portable build is currently **unsigned** (pending SignPath Foundation approval / configuration). Windows SmartScreen may show an \"Unknown publisher\" warning. Verify integrity with \`SHA256SUMS.txt\` — see [CODE_SIGNING_POLICY.md](https://github.com/${GITHUB_REPOSITORY}/blob/main/CODE_SIGNING_POLICY.md)."
           fi
           NOTES=$(mktemp)
           cat > "$NOTES" <<EOF

@@ -458,6 +458,39 @@ pub fn translation_cache_key_with_speaker(
     speaker_hints_key: &str,
     original: &str,
 ) -> String {
+    translation_cache_key_full(
+        provider_id,
+        model,
+        source_lang,
+        target_lang,
+        preset,
+        custom_prompt,
+        vocabulary,
+        glossary_pairs,
+        speaker_tag,
+        speaker_hints_key,
+        "",
+        "",
+        original,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn translation_cache_key_full(
+    provider_id: &str,
+    model: &str,
+    source_lang: &str,
+    target_lang: &str,
+    preset: &str,
+    custom_prompt: &str,
+    vocabulary: &str,
+    glossary_pairs: &[crate::pipeline::GlossaryPair],
+    speaker_tag: &str,
+    speaker_hints_key: &str,
+    route_variant: &str,
+    context_key: &str,
+    original: &str,
+) -> String {
     use sha2::{Digest, Sha256};
     let glossary_json =
         serde_json::to_string(&crate::pipeline::sanitize_glossary_pairs(glossary_pairs))
@@ -474,12 +507,30 @@ pub fn translation_cache_key_with_speaker(
         glossary_json.as_str(),
         speaker_tag.trim(),
         speaker_hints_key.trim(),
+        route_variant.trim(),
+        context_key.trim(),
     ] {
         hasher.update(field.as_bytes());
         hasher.update([0u8]);
     }
     let digest = hex::encode(&hasher.finalize()[..10]);
     format!("{digest}|{}", original.trim())
+}
+
+fn context_cache_digest(context_pairs: &[(String, String)], max_ctx: usize) -> String {
+    use sha2::{Digest, Sha256};
+    if max_ctx == 0 || context_pairs.is_empty() {
+        return String::new();
+    }
+    let start = context_pairs.len().saturating_sub(max_ctx);
+    let mut hasher = Sha256::new();
+    for (o, t) in &context_pairs[start..] {
+        hasher.update(o.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(t.as_bytes());
+        hasher.update([1u8]);
+    }
+    hex::encode(&hasher.finalize()[..8])
 }
 
 // ── 3. Real SSE Streaming Translation (routed through `engine-providers`) ──
@@ -610,8 +661,10 @@ pub async fn translate_route_with_streaming_and_context(
         .map(|(id, g)| format!("{id}:{g}"))
         .collect::<Vec<_>>()
         .join(",");
+    let max_ctx = cfg.context_turns.min(12) as usize;
+    let ctx_key = context_cache_digest(context_pairs, max_ctx);
     let pid = engine_providers::canonical_provider_alias(route_provider);
-    let cache_key = translation_cache_key_with_speaker(
+    let cache_key = translation_cache_key_full(
         &pid,
         route_model,
         &source_lang.to_lowercase(),
@@ -622,6 +675,8 @@ pub async fn translate_route_with_streaming_and_context(
         &cfg.glossary_pairs,
         &speaker_tag,
         &hints_key,
+        route_variant.unwrap_or(""),
+        &ctx_key,
         &normalized_original,
     );
     if let Some(hit) = st.translation_cache.lock().get(&cache_key) {
@@ -771,6 +826,7 @@ pub async fn translate_route_with_streaming_and_context(
     }
     // Gender guard: source refers to a woman (她) but the model answered with
     // masculine-only pronouns — retry once with an explicit correction.
+    let mut still_gender_mismatched = false;
     if gender_mismatch(&normalized_original, &final_clean, target_lang) {
         let sys_gender = format!(
             "{sys}\n\nIMPORTANT: the referent in the current line is female (她). Rewrite the translation with correct feminine pronouns (she/her), never he/him/his for her."
@@ -800,15 +856,19 @@ pub async fn translate_route_with_streaming_and_context(
             if let Ok(o) = retry {
                 outcome = o;
             }
+        } else {
+            still_gender_mismatched = true;
         }
     }
     st.last_translate_ms
         .store(outcome.latency_ms, std::sync::atomic::Ordering::Relaxed);
     st.last_translate_ttft_ms
         .store(outcome.ttft_ms, std::sync::atomic::Ordering::Relaxed);
-    st.translation_cache
-        .lock()
-        .put(cache_key, final_clean.clone());
+    if !still_gender_mismatched {
+        st.translation_cache
+            .lock()
+            .put(cache_key, final_clean.clone());
+    }
     Ok((final_clean, outcome.latency_ms, false))
 }
 
@@ -875,6 +935,23 @@ pub async fn run_translation_benchmark(st: &DaemonState, target_lang: &str) -> V
 
 /// Export full session entries with real timestamps (never capped at 200 lines).
 pub fn export_entries_format(entries: &[engine_storage::TranscriptEntry], format: &str) -> String {
+    export_entries_format_opts(entries, format, false)
+}
+
+fn entry_speaker_prefix(e: &engine_storage::TranscriptEntry) -> Option<String> {
+    if e.speaker == "you" {
+        return Some("[You] ".into());
+    }
+    e.speaker_id
+        .or_else(|| engine_storage::parse_speaker_id(&e.speaker))
+        .map(|id| format!("[Speaker {id}] "))
+}
+
+pub fn export_entries_format_opts(
+    entries: &[engine_storage::TranscriptEntry],
+    format: &str,
+    include_speakers: bool,
+) -> String {
     let Some(first) = entries.first() else {
         return if format.eq_ignore_ascii_case("vtt") {
             "WEBVTT\n\n".into()
@@ -892,8 +969,8 @@ pub fn export_entries_format(entries: &[engine_storage::TranscriptEntry], format
         format!("{h:02}:{m:02}:{s:02}{sep}{rem:03}")
     };
     match format.to_ascii_lowercase().as_str() {
-        "srt" => engine_storage::render_srt(entries),
-        "ass" => engine_storage::render_ass("SeaVoice Live Session", entries),
+        "srt" => engine_storage::render_srt_opts(entries, include_speakers),
+        "ass" => engine_storage::render_ass_opts("SeaVoice Live Session", entries, include_speakers),
         "vtt" => {
             let mut out = String::from("WEBVTT\n\n");
             for (i, e) in entries.iter().enumerate() {
@@ -905,10 +982,16 @@ pub fn export_entries_format(entries: &[engine_storage::TranscriptEntry], format
                         end = next_start - 0.05;
                     }
                 }
+                let prefix = if include_speakers {
+                    entry_speaker_prefix(e).unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 out.push_str(&format!(
-                    "{} --> {}\n{}\n{}\n\n",
+                    "{} --> {}\n{}{}\n{}\n\n",
                     fmt_ts(start, '.'),
                     fmt_ts(end, '.'),
+                    prefix,
                     e.original,
                     e.translation
                 ));
@@ -923,8 +1006,14 @@ pub fn export_entries_format(entries: &[engine_storage::TranscriptEntry], format
         _ => entries
             .iter()
             .map(|e| {
+                let prefix = if include_speakers {
+                    entry_speaker_prefix(e).unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 format!(
-                    "[{}] {}\n{}",
+                    "{}[{}] {}\n{}",
+                    prefix,
                     e.lang.to_uppercase(),
                     e.original,
                     e.translation
@@ -1260,5 +1349,78 @@ mod speaker_prompt_tests {
         assert!(block.contains("\"Speaker 2\""));
         assert!(block.contains("she/her"));
         assert!(!block.contains("Speaker 1"));
+    }
+
+    #[test]
+    fn cache_key_includes_route_variant_and_context() {
+        let ctx_a = vec![("她来了".to_string(), "She arrived.".to_string())];
+        let ctx_b = vec![("他来了".to_string(), "He arrived.".to_string())];
+        let ka = translation_cache_key_full(
+            "openai",
+            "gpt-5-mini",
+            "zh",
+            "en",
+            "anime",
+            "",
+            "",
+            &[],
+            "",
+            "",
+            "minimal",
+            &context_cache_digest(&ctx_a, 3),
+            "他走了",
+        );
+        let kb = translation_cache_key_full(
+            "openai",
+            "gpt-5-mini",
+            "zh",
+            "en",
+            "anime",
+            "",
+            "",
+            &[],
+            "",
+            "",
+            "minimal",
+            &context_cache_digest(&ctx_b, 3),
+            "他走了",
+        );
+        let kc = translation_cache_key_full(
+            "openai",
+            "gpt-5-mini",
+            "zh",
+            "en",
+            "anime",
+            "",
+            "",
+            &[],
+            "",
+            "",
+            "high",
+            &context_cache_digest(&ctx_a, 3),
+            "他走了",
+        );
+        assert_ne!(ka, kb);
+        assert_ne!(ka, kc);
+    }
+
+    #[test]
+    fn export_formats_include_speaker_labels_when_requested() {
+        let entries = vec![engine_storage::TranscriptEntry {
+            id: 1,
+            session_id: 1,
+            ts: 100.0,
+            dur: 2.0,
+            speaker: "spk:2".into(),
+            speaker_id: Some(2),
+            lang: "en".into(),
+            original: "Hello".into(),
+            translation: "سلام".into(),
+        }];
+        assert!(export_entries_format_opts(&entries, "srt", true).contains("[Speaker 2]"));
+        assert!(export_entries_format_opts(&entries, "ass", true).contains("[Speaker 2]"));
+        assert!(export_entries_format_opts(&entries, "vtt", true).contains("[Speaker 2]"));
+        assert!(export_entries_format_opts(&entries, "txt", true).contains("[Speaker 2]"));
+        assert!(!export_entries_format_opts(&entries, "vtt", false).contains("[Speaker 2]"));
     }
 }

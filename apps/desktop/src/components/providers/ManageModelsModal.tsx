@@ -8,6 +8,7 @@ import {
   type ModelPrefRow,
 } from "../../lib/daemon.js"
 import { lockBodyScroll } from "../../lib/scrollLock.js"
+import { registerModalLayer } from "../../lib/focusTrap.js"
 import { ProviderLogo } from "./ProviderLogo.js"
 import { modalityLabel } from "./format.js"
 
@@ -29,15 +30,19 @@ export function ManageModelsModal(props: Props) {
   const [query, setQuery] = createSignal("")
   const [expanded, setExpanded] = createSignal<Record<string, boolean>>({})
   const [providerModels, setProviderModels] = createSignal<Record<string, CatalogModelItem[]>>({})
+  const [providerTotals, setProviderTotals] = createSignal<Record<string, number>>({})
   const [loadingMap, setLoadingMap] = createSignal<Record<string, boolean>>({})
+  const [errorMap, setErrorMap] = createSignal<Record<string, string>>({})
   const [prefsMap, setPrefsMap] = createSignal<Record<string, ModelPrefRow>>({})
   const [paintState, setPaintState] = createSignal<{ hidden: boolean } | null>(null)
   const [pendingBatch, setPendingBatch] = createSignal<ModelPrefRow[]>([])
+  const [visibleProviderLimit, setVisibleProviderLimit] = createSignal(80)
 
   const modelKey = (pid: string, mid: string) => `${pid}/${mid}`
 
   let prefsLoadSeq = 0
   let activeDrain: Promise<void> | null = null
+  let cardRef: HTMLDivElement | undefined
 
   const loadPrefs = async () => {
     const seq = ++prefsLoadSeq
@@ -59,6 +64,10 @@ export function ManageModelsModal(props: Props) {
     untrack(() => {
       setQuery("")
       setPaintState(null)
+      setVisibleProviderLimit(80)
+      setProviderModels({})
+      setProviderTotals({})
+      setErrorMap({})
       void flushPendingBatch()
       void loadPrefs()
       // Pre-expand connected providers so users see their active models immediately.
@@ -74,11 +83,22 @@ export function ManageModelsModal(props: Props) {
   const ensureModelsLoaded = async (pid: string) => {
     if (providerModels()[pid] || loadingMap()[pid]) return
     setLoadingMap((prev) => ({ ...prev, [pid]: true }))
+    setErrorMap((prev) => {
+      const next = { ...prev }
+      delete next[pid]
+      return next
+    })
     try {
-      const res = await daemon.catalogProviderModels(pid, { include_deprecated: true, limit: 300 })
+      const res = await daemon.catalogProviderModels(pid, { include_deprecated: true, limit: 1000 })
       if (res?.ok) {
-        setProviderModels((prev) => ({ ...prev, [pid]: res.models ?? [] }))
+        const models = res.models ?? []
+        setProviderModels((prev) => ({ ...prev, [pid]: models }))
+        setProviderTotals((prev) => ({ ...prev, [pid]: res.total ?? models.length }))
+      } else {
+        setErrorMap((prev) => ({ ...prev, [pid]: "Failed to load models." }))
       }
+    } catch {
+      setErrorMap((prev) => ({ ...prev, [pid]: "Daemon unreachable while loading models." }))
     } finally {
       setLoadingMap((prev) => ({ ...prev, [pid]: false }))
     }
@@ -167,7 +187,11 @@ export function ManageModelsModal(props: Props) {
   const setAllForProvider = async (pid: string, hidden: boolean) => {
     await ensureModelsLoaded(pid)
     const list = providerModels()[pid] ?? []
-    if (list.length === 0) return
+    if (list.length === 0) {
+      props.onToast(`No models loaded for ${pid}.`)
+      return
+    }
+    const totalForProv = providerTotals()[pid] ?? list.length
     const rows: ModelPrefRow[] = list.map((m) => {
       const key = modelKey(pid, m.id)
       const cur = prefsMap()[key]
@@ -187,7 +211,8 @@ export function ManageModelsModal(props: Props) {
     })
     const res = await daemon.modelPrefsBulk(rows)
     if (res?.ok && res?.data?.ok) {
-      props.onToast(`${hidden ? "Hid" : "Enabled"} ${rows.length} models for ${pid}`)
+      const suffix = totalForProv > rows.length ? ` of ${totalForProv} (first ${rows.length} loaded)` : ""
+      props.onToast(`${hidden ? "Hid" : "Enabled"} ${rows.length}${suffix} models for ${pid}`)
     } else {
       props.onToast("Failed to save model visibility changes.")
       void loadPrefs()
@@ -209,13 +234,7 @@ export function ManageModelsModal(props: Props) {
   createEffect(() => {
     if (!props.open) return
     onCleanup(lockBodyScroll())
-    const onWinKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault()
-        e.stopImmediatePropagation()
-        closeModal()
-      }
-    }
+    onCleanup(registerModalLayer(() => cardRef, () => closeModal()))
     const onWinPointerUp = () => {
       void flushPaint()
     }
@@ -223,11 +242,9 @@ export function ManageModelsModal(props: Props) {
       setPaintState(null)
       void flushPendingBatch()
     }
-    window.addEventListener("keydown", onWinKey, true)
     window.addEventListener("pointerup", onWinPointerUp, true)
     window.addEventListener("pointercancel", onWinPointerCancel, true)
     onCleanup(() => {
-      window.removeEventListener("keydown", onWinKey, true)
       window.removeEventListener("pointerup", onWinPointerUp, true)
       window.removeEventListener("pointercancel", onWinPointerCancel, true)
       prefsLoadSeq++
@@ -248,7 +265,7 @@ export function ManageModelsModal(props: Props) {
             if (e.target === e.currentTarget) closeModal()
           }}
         >
-          <div class={`${glassClass("white", { still: true })} sv-manage-modal`}>
+          <div ref={cardRef} class={`${glassClass("white", { still: true })} sv-manage-modal`}>
             <header class="sv-pmodal__head">
               <div>
                 <h2 class="sv-pmodal__title">{props.t("manage_title")}</h2>
@@ -266,13 +283,14 @@ export function ManageModelsModal(props: Props) {
             <input
               type="search"
               class="sv-input"
+              aria-label={props.t("manage_search_ph")}
               placeholder={props.t("manage_search_ph")}
               value={query()}
               onInput={(e) => setQuery(e.currentTarget.value)}
             />
 
             <div class="sv-manage__list">
-              <For each={filteredProviders().slice(0, 80)}>
+              <For each={filteredProviders().slice(0, visibleProviderLimit())}>
                 {(p) => {
                   const isExp = () => Boolean(expanded()[p.id])
                   const models = () => {
@@ -283,19 +301,24 @@ export function ManageModelsModal(props: Props) {
                   }
                   return (
                     <div class="sv-manage__group">
-                      <div class="sv-manage__group-head" onClick={() => toggleExpand(p.id)}>
-                        <div class="sv-row" style={{ gap: "8px", flex: "1", "min-width": "0" }}>
+                      <div class="sv-manage__group-head">
+                        <button
+                          type="button"
+                          class="sv-manage__group-toggle"
+                          aria-expanded={isExp()}
+                          onClick={() => toggleExpand(p.id)}
+                        >
                           <span class={`sv-manage__caret ${isExp() ? "is-open" : ""}`}>▸</span>
                           <ProviderLogo id={p.id} name={p.name} size={18} />
                           <strong>{p.name}</strong>
                           <Show when={p.connected}>
-                            <span class="sv-mini-tag is-green">●</span>
+                            <span class="sv-mini-tag is-green" aria-label={props.t("local_connected")}>●</span>
                           </Show>
                           <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
                             {p.model_count}
                           </span>
-                        </div>
-                        <div class="sv-row" style={{ gap: "6px" }} onClick={(e) => e.stopPropagation()}>
+                        </button>
+                        <div class="sv-row" style={{ gap: "6px" }}>
                           <button
                             type="button"
                             class="sv-link-btn"
@@ -315,9 +338,19 @@ export function ManageModelsModal(props: Props) {
 
                       <Show when={isExp()}>
                         <div class="sv-manage__rows">
+                          <Show when={errorMap()[p.id]}>
+                            <div class="sv-alert-inline" role="alert" style={{ margin: "6px 10px" }}>
+                              {errorMap()[p.id]}
+                            </div>
+                          </Show>
                           <Show when={loadingMap()[p.id]}>
                             <div class="sv-muted" style={{ padding: "10px 14px", "font-size": "12px" }}>
                               {props.t("cpick_loading")}
+                            </div>
+                          </Show>
+                          <Show when={(providerTotals()[p.id] ?? 0) > (providerModels()[p.id]?.length ?? 0)}>
+                            <div class="sv-muted" style={{ padding: "6px 14px", "font-size": "11px" }}>
+                              Showing first {providerModels()[p.id]?.length ?? 0} of {providerTotals()[p.id]} models.
                             </div>
                           </Show>
                           <For each={models()}>
@@ -375,6 +408,20 @@ export function ManageModelsModal(props: Props) {
                   )
                 }}
               </For>
+              <Show when={filteredProviders().length > visibleProviderLimit()}>
+                <div class="sv-cpick__more">
+                  <span class="sv-muted" style={{ "margin-inline-end": "8px" }}>
+                    Showing {visibleProviderLimit()} of {filteredProviders().length} providers
+                  </span>
+                  <button
+                    type="button"
+                    class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                    onClick={() => setVisibleProviderLimit((n) => n + 80)}
+                  >
+                    {props.t("hub_load_more")}
+                  </button>
+                </div>
+              </Show>
             </div>
           </div>
         </div>

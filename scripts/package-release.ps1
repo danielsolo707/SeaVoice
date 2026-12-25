@@ -3,7 +3,7 @@
   Package SeaVoice optimized Windows x64 portable release bundle (desktop + CLI).
 #>
 param(
-  [string]$Version = "0.3.0",
+  [string]$Version = "0.3.1",
   [ValidateSet("vulkan", "cpu")]
   [string]$Backend = "vulkan",
   [string]$RuntimeDir = "",
@@ -161,11 +161,74 @@ if (-not [string]::IsNullOrWhiteSpace($SignedBinariesDir)) {
   Copy-Item $CliExe $OutCli
 }
 
-# Bundle pre-verified local runtimes (llama-server + Silero VAD v6.2 + future diarize) next to SeaVoice.exe.
+# Verify backend matches PE import / delay-import table so CPU builds can never ship as Vulkan.
+function Get-PeVulkanLinkMode {
+  param([string]$ExePath)
+  $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+  if (-not $dumpbin) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+    if (Test-Path $vswhere) {
+      $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+      if ($vsPath) {
+        $dumpbin = Get-ChildItem -Path (Join-Path $vsPath "VC\Tools\MSVC") -Recurse -Filter "dumpbin.exe" -ErrorAction SilentlyContinue |
+          Where-Object { $_.FullName -match 'Hostx64\\x64\\' } |
+          Select-Object -First 1 -ExpandProperty FullName
+      }
+    }
+  }
+  if (-not $dumpbin) {
+    throw "dumpbin.exe not found; cannot verify PE backend linkage for $ExePath"
+  }
+  $out = (& $dumpbin /dependents $ExePath) -join "`n"
+  $staticMatch = $false
+  $delayMatch = $false
+  $section = "none"
+  foreach ($line in ($out -split "`r?`n")) {
+    if ($line -match "delay load dependencies") { $section = "delay"; continue }
+    if ($line -match "has the following dependencies") { $section = "static"; continue }
+    if ($line -match "^\s*Summary\s*$") { $section = "none"; continue }
+    if ($line -match "(?i)\bvulkan-1\.dll\b") {
+      if ($section -eq "delay") { $delayMatch = $true }
+      elseif ($section -eq "static") { $staticMatch = $true }
+    }
+  }
+  if ($staticMatch) { return "static" }
+  if ($delayMatch) { return "delay" }
+  return "none"
+}
+
+foreach ($bin in @($OutDesktop, $OutCli)) {
+  $vkMode = Get-PeVulkanLinkMode -ExePath $bin
+  Write-Host "PE Vulkan link check for $(Split-Path -Leaf $bin): $vkMode"
+  if ($Backend -eq "vulkan") {
+    if ($vkMode -eq "none") {
+      throw "Backend mismatch: packaging with -Backend vulkan, but $bin has no vulkan-1.dll dependency (was it built without --features vulkan?)."
+    }
+    if ($vkMode -eq "static") {
+      throw "Startup safety gate failed: $bin statically imports vulkan-1.dll instead of delay-loading it (/DELAYLOAD:vulkan-1.dll)."
+    }
+  } elseif ($vkMode -ne "none") {
+    throw "Backend mismatch: packaging with -Backend cpu, but $bin references vulkan-1.dll ($vkMode)."
+  }
+}
+
+# Bundle pre-verified local runtimes (llama-server + Silero VAD v6.2 + diarize) next to SeaVoice.exe.
 $OutRuntime = Join-Path $BundleDir "runtime"
 New-Item -ItemType Directory -Force -Path $OutRuntime | Out-Null
 Copy-Item -Path (Join-Path $RuntimeDir "*") -Destination $OutRuntime -Recurse -Force
-Write-Host "Bundled runtimes from $RuntimeDir -> $OutRuntime"
+$LicSrc = Join-Path $Root "docs\third-party-licenses"
+$LicOut = Join-Path $OutRuntime "licenses"
+if (-not (Test-Path $LicSrc)) {
+  throw "Missing third-party runtime licenses directory: $LicSrc"
+}
+New-Item -ItemType Directory -Force -Path $LicOut | Out-Null
+Copy-Item -Path (Join-Path $LicSrc "*") -Destination $LicOut -Recurse -Force
+foreach ($reqLic in @("llama.cpp-MIT.txt", "onnxruntime-MIT.txt", "wespeaker-Apache-2.0.txt", "silero-vad-MIT.txt")) {
+  if (-not (Test-Path (Join-Path $LicOut $reqLic))) {
+    throw "Missing required bundled runtime license file: $LicOut\$reqLic"
+  }
+}
+Write-Host "Bundled runtimes and licenses from $RuntimeDir -> $OutRuntime"
 
 function Get-CrtDllSourceDirs {
   $roots = New-Object System.Collections.Generic.List[string]

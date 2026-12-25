@@ -31,6 +31,7 @@ import {
   type WorkerStatus,
 } from "../lib/daemon.js"
 import { lockBodyScroll } from "../lib/scrollLock.js"
+import { registerModalLayer } from "../lib/focusTrap.js"
 import { LocalProvidersPanel } from "./LocalProvidersPanel.js"
 import { RuntimeHardwareSection } from "./RuntimeHardwareSection.js"
 import { SessionHistorySection } from "./SessionHistorySection.js"
@@ -82,6 +83,7 @@ export function SettingsModal(props: Props) {
   const [tab, setTab] = createSignal<SettingsTab>(props.initialTab ?? "appearance")
   const [searchQuery, setSearchQuery] = createSignal("")
   let searchInputRef: HTMLInputElement | undefined
+  let modalCardRef: HTMLDivElement | undefined
   const [overlayPrefs, setOverlayPrefs] = createSignal<OverlayPrefs>({ ...DEFAULT_OVERLAY_PREFS })
   const [benchBusy, setBenchBusy] = createSignal(false)
   const [benchReport, setBenchReport] = createSignal<BenchmarkReport | null>(null)
@@ -261,12 +263,18 @@ export function SettingsModal(props: Props) {
     void loadAll()
     // Lock background page scroll cleanly while Settings modal is open
     onCleanup(lockBodyScroll())
+    onCleanup(
+      registerModalLayer(
+        () => modalCardRef,
+        () => {
+          if (searchQuery()) setSearchQuery("")
+          else props.onClose()
+        },
+      ),
+    )
 
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (searchQuery()) setSearchQuery("")
-        else props.onClose()
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault()
         searchInputRef?.focus()
         searchInputRef?.select()
@@ -321,10 +329,10 @@ export function SettingsModal(props: Props) {
   const copyText = async (val: string, label: string) => {
     try {
       await navigator.clipboard.writeText(val)
+      props.onToast(`${label} copied`)
     } catch {
-      /* ignore */
+      props.onToast(`Clipboard permission denied — could not copy ${label}`)
     }
-    props.onToast(`${label} copied`)
   }
 
   const tabs: ReadonlyArray<{ id: SettingsTab; labelKey: string; slot: "mint" | "blue" | "teal" | "amber" | "magenta" }> = [
@@ -348,7 +356,7 @@ export function SettingsModal(props: Props) {
         if (e.target === e.currentTarget) props.onClose()
       }}
     >
-      <div class={`${glassClass("white", { still: true })} sv-settings-modal`}>
+      <div ref={modalCardRef} class={`${glassClass("white", { still: true })} sv-settings-modal`}>
         {/* Header */}
         <header class="sv-settings-head">
           <div>
@@ -393,6 +401,13 @@ export function SettingsModal(props: Props) {
               <kbd class="sv-kbd">Ctrl+K</kbd>
             </div>
 
+            <Show when={searchQuery().trim().length > 0 && matchingSearchItems().length === 0}>
+              <div class="sv-search-results">
+                <div class="sv-muted" style={{ padding: "8px 10px", "font-size": "12px" }}>
+                  No matching settings found.
+                </div>
+              </div>
+            </Show>
             <Show when={matchingSearchItems().length > 0}>
               <div class="sv-search-results">
                 <For each={matchingSearchItems()}>
@@ -548,7 +563,12 @@ export function SettingsModal(props: Props) {
             <Show when={tab() === "local"}>
               <div class="sv-settings-section">
                 <div class="sv-row sv-space">
-                  <h3 class="sv-settings-section__title">{props.t("set_compute_tier")}</h3>
+                  <div>
+                    <h3 class="sv-settings-section__title">{props.t("set_compute_tier")}</h3>
+                    <p class="sv-muted" style={{ "font-size": "12px", margin: "2px 0 0" }}>
+                      Choose Local AI or Cloud APIs (hardware GPU/CPU is configured under Runtime below).
+                    </p>
+                  </div>
                   <button
                     type="button"
                     class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
@@ -619,8 +639,12 @@ export function SettingsModal(props: Props) {
                   type="button"
                   class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
                   onClick={async () => {
-                    await toggleTauriOverlay()
-                    props.onToast("Movie Glass Overlay toggled")
+                    try {
+                      const ok = await toggleTauriOverlay()
+                      props.onToast(ok ? "Movie Glass Overlay toggled" : "Failed to toggle overlay window")
+                    } catch {
+                      props.onToast("Failed to toggle overlay window")
+                    }
                   }}
                 >
                   {props.t("btn_movie_overlay")}
@@ -1182,66 +1206,78 @@ export function SettingsModal(props: Props) {
                     </div>
                   </div>
 
-                  <Show when={usageSum()}>
-                    {(u) => (
-                      <div class="sv-list-row" style={{ "flex-wrap": "wrap", gap: "8px" }}>
-                        <div class="sv-list-row__main">
-                          <div class="sv-row" style={{ gap: "6px" }}>
-                            <strong>{props.t("hub_today_cost")}: {formatUsd(u().cost_usd)}</strong>
-                            <Show when={budgetInfo()?.warning}><span class="sv-mini-tag is-amber">80%+</span></Show>
-                            <Show when={budgetInfo()?.exceeded}><span class="sv-mini-tag is-coral">CAPPED</span></Show>
-                          </div>
-                          <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11px" }}>
-                            {u().requests} req · {(u().input_tokens + u().output_tokens).toLocaleString()} tok · avg {Math.round(u().avg_latency_ms)}ms
+                  <div class="sv-list-row" style={{ "flex-wrap": "wrap", gap: "8px" }}>
+                    <div class="sv-list-row__main">
+                      <Show
+                        when={usageSum()}
+                        fallback={
+                          <span class="sv-muted" style={{ "font-size": "12px" }}>
+                            {props.t("hub_today_cost")}: —
                           </span>
-                        </div>
-                        <div class="sv-row" style={{ gap: "6px" }}>
-                          <button
-                            type="button"
-                            class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                            onClick={async () => {
-                              const cfg = await daemon.providersExport()
-                              if (!cfg) return
-                              const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" })
-                              const url = URL.createObjectURL(blob)
-                              const a = document.createElement("a")
-                              a.href = url
-                              a.download = `seavoice-providers-${new Date().toISOString().slice(0, 10)}.json`
-                              a.click()
-                              URL.revokeObjectURL(url)
-                              props.onToast("Exported sanitized config (zero secrets)")
-                            }}
-                          >
-                            {props.t("hub_export_cfg")}
-                          </button>
-                          <button
-                            type="button"
-                            class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                            onClick={() => pipeImportRef?.click()}
-                          >
-                            {props.t("hub_import_cfg")}
-                          </button>
-                          <input
-                            ref={pipeImportRef}
-                            type="file"
-                            accept="application/json"
-                            style={{ display: "none" }}
-                            onChange={async (e) => {
-                              const f = e.currentTarget.files?.[0]
-                              if (!f) return
-                              try {
-                                const r = await daemon.providersImport(JSON.parse(await f.text()) as Record<string, unknown>)
-                                props.onToast(r.ok ? `Imported ${r.data?.imported_custom_providers ?? 0} custom providers` : `Import failed: ${r.data?.error ?? ""}`)
-                              } catch {
-                                props.onToast("Invalid JSON file")
-                              }
-                              e.currentTarget.value = ""
-                            }}
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </Show>
+                        }
+                      >
+                        {(u) => (
+                          <>
+                            <div class="sv-row" style={{ gap: "6px" }}>
+                              <strong>{props.t("hub_today_cost")}: {formatUsd(u().cost_usd)}</strong>
+                              <Show when={budgetInfo()?.warning}><span class="sv-mini-tag is-amber">80%+</span></Show>
+                              <Show when={budgetInfo()?.exceeded}><span class="sv-mini-tag is-coral">CAPPED</span></Show>
+                            </div>
+                            <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11px" }}>
+                              {u().requests} req · {(u().input_tokens + u().output_tokens).toLocaleString()} tok · avg {Math.round(u().avg_latency_ms)}ms
+                            </span>
+                          </>
+                        )}
+                      </Show>
+                    </div>
+                    <div class="sv-row" style={{ gap: "6px" }}>
+                      <button
+                        type="button"
+                        class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={async () => {
+                          const cfg = await daemon.providersExport()
+                          if (!cfg) {
+                            props.onToast("Daemon offline — export failed")
+                            return
+                          }
+                          const blob = new Blob([JSON.stringify(cfg, null, 2)], { type: "application/json" })
+                          const url = URL.createObjectURL(blob)
+                          const a = document.createElement("a")
+                          a.href = url
+                          a.download = `seavoice-providers-${new Date().toISOString().slice(0, 10)}.json`
+                          a.click()
+                          URL.revokeObjectURL(url)
+                          props.onToast("Exported sanitized config (zero secrets)")
+                        }}
+                      >
+                        {props.t("hub_export_cfg")}
+                      </button>
+                      <button
+                        type="button"
+                        class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                        onClick={() => pipeImportRef?.click()}
+                      >
+                        {props.t("hub_import_cfg")}
+                      </button>
+                      <input
+                        ref={pipeImportRef}
+                        type="file"
+                        accept="application/json"
+                        style={{ display: "none" }}
+                        onChange={async (e) => {
+                          const f = e.currentTarget.files?.[0]
+                          if (!f) return
+                          try {
+                            const r = await daemon.providersImport(JSON.parse(await f.text()) as Record<string, unknown>)
+                            props.onToast(r.ok ? `Imported ${r.data?.imported_custom_providers ?? 0} custom providers` : `Import failed: ${r.data?.error ?? ""}`)
+                          } catch {
+                            props.onToast("Invalid JSON file")
+                          }
+                          e.currentTarget.value = ""
+                        }}
+                      />
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -1655,6 +1691,11 @@ export function SettingsModal(props: Props) {
                                 <span class="sv-mono" dir="ltr" style={{ "font-size": "12px" }}>
                                   {hop.provider_id}/{hop.model}{hop.variant ? `#${hop.variant}` : ""}
                                 </span>
+                                <Show when={!connectedIds().has(hop.provider_id)}>
+                                  <span class="sv-mini-tag is-coral" title="This provider is not currently connected">
+                                    Disconnected
+                                  </span>
+                                </Show>
                                 <Show when={h()}>
                                   {(hh) => (
                                     <span class="sv-muted" style={{ "font-size": "11px" }} title={hh().last_error ?? ""}>
@@ -1774,6 +1815,7 @@ export function SettingsModal(props: Props) {
                 open={cloudPickTarget() !== null}
                 initialType={cloudPickTarget() === "asr" ? "transcription" : "chat"}
                 connectedProviderIds={connectedIds()}
+                forceConnectedOnly={cloudPickTarget() === "fallback"}
                 selectedKey={
                   cloudPickTarget() === "asr"
                     ? `${pipeCfg().asr_provider_id}/${pipeCfg().asr_model}`

@@ -40,13 +40,31 @@ export function App() {
   const saved = restoreSavedTheme()
   const initTheme: ThemeId = qRoom === "sea" || qRoom === "dune" || qRoom === "mineral" ? qRoom : saved.theme
   const initMode: ModeId = qMode === "day" || qMode === "dusk" ? qMode : saved.mode
-  const initLang: LangCode = qLang === "en" || qLang === "fa" || qLang === "zh" ? qLang : "en"
+  const savedLang = typeof localStorage !== "undefined" ? localStorage.getItem("seavoice_ui_lang") : null
+  const initLang: LangCode =
+    qLang === "en" || qLang === "fa" || qLang === "zh"
+      ? qLang
+      : savedLang === "en" || savedLang === "fa" || savedLang === "zh"
+        ? savedLang
+        : "en"
   const initWs: WorkspaceId = qWs === "hub" ? "hub" : "live"
   const initTier: ComputeTier = qTier === "cloud-api" ? "cloud-api" : "local"
 
   const [theme, setTheme] = createSignal<ThemeId>(initTheme)
   const [mode, setMode] = createSignal<ModeId>(initMode)
-  const [lang, setLang] = createSignal<LangCode>(initLang)
+  const [lang, setLangSignal] = createSignal<LangCode>(initLang)
+  const setLang = (next: LangCode) => {
+    setLangSignal(next)
+    try {
+      localStorage.setItem("seavoice_ui_lang", next)
+    } catch {
+      /* ignore storage errors */
+    }
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = next
+      document.documentElement.dir = isRtl(next) ? "rtl" : "ltr"
+    }
+  }
   const [soundOn, setSoundOn] = createSignal(foley.isEnabled())
   const [workspace, setWorkspace] = createSignal<WorkspaceId>(initWs)
   const [activeTier, setActiveTier] = createSignal<ComputeTier>(initTier)
@@ -471,6 +489,11 @@ export function App() {
           }}
           onSkip={() => setWizardVisible(false)}
           onOpenLocalSettings={() => {
+            try {
+              localStorage.setItem("seavoice_first_run_done", "1")
+            } catch {
+              /* ignore */
+            }
             setWizardVisible(false)
             openSettings("local")
           }}
@@ -498,7 +521,24 @@ export function App() {
           }}
           onConfirm={() => {
             setExitBusy(true)
-            void quitAppCompletely()
+            const resetTimer = window.setTimeout(() => {
+              setExitBusy(false)
+              showToast("Quit timed out — you can close the window manually or retry.")
+            }, 8000)
+            void quitAppCompletely().then(
+              (ok) => {
+                if (!ok) {
+                  window.clearTimeout(resetTimer)
+                  setExitBusy(false)
+                  showToast("Unable to exit automatically in this preview window.")
+                }
+              },
+              () => {
+                window.clearTimeout(resetTimer)
+                setExitBusy(false)
+                showToast("Quit failed — please retry.")
+              },
+            )
           }}
         />
       </Show>

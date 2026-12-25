@@ -29,6 +29,8 @@ export function RuntimeHardwareSection(props: Props) {
     fallback_reason?: string | null
     llama_server_found: boolean
   } | null>(null)
+  const [loading, setLoading] = createSignal(true)
+  const [loadError, setLoadError] = createSignal<string | null>(null)
   const [busy, setBusy] = createSignal<"verify" | "reload" | "mode" | null>(null)
   const [verifyNote, setVerifyNote] = createSignal<{ ok: boolean; text: string } | null>(null)
   const [diarInfo, setDiarInfo] = createSignal<{
@@ -39,18 +41,35 @@ export function RuntimeHardwareSection(props: Props) {
   } | null>(null)
 
   const refresh = async () => {
-    const [pr, h, mem, ws, llm] = await Promise.all([
-      daemon.systemPrereqs(),
-      daemon.hardware(),
-      daemon.systemMemory(),
-      daemon.workerStatus(),
-      daemon.llmStatus(),
-    ])
-    if (pr?.ok) setPrereqs(pr)
-    if (h) setHw(h)
-    if (mem?.ok) setMemSnap(mem)
-    if (ws) setWorkerStat(ws)
-    if (llm?.ok) setLlmStat(llm)
+    setLoading(true)
+    setLoadError(null)
+    try {
+      const [pr, h, mem, ws, llm] = await Promise.all([
+        daemon.systemPrereqs(),
+        daemon.hardware(),
+        daemon.systemMemory(),
+        daemon.workerStatus(),
+        daemon.llmStatus(),
+      ])
+      if (!pr?.ok && !h && !mem?.ok && !ws && !llm?.ok) {
+        setPrereqs(null)
+        setHw(null)
+        setMemSnap(null)
+        setWorkerStat(null)
+        setLlmStat(null)
+        setLoadError("Unable to reach the local daemon to inspect runtime hardware.")
+        return
+      }
+      if (pr?.ok) setPrereqs(pr)
+      if (h) setHw(h)
+      if (mem?.ok) setMemSnap(mem)
+      if (ws) setWorkerStat(ws)
+      if (llm?.ok) setLlmStat(llm)
+    } catch {
+      setLoadError("Failed to query local daemon runtime status.")
+    } finally {
+      setLoading(false)
+    }
   }
 
   onMount(() => {
@@ -65,19 +84,25 @@ export function RuntimeHardwareSection(props: Props) {
 
   const changeMode = async (mode: "auto" | "gpu" | "cpu") => {
     if (activeMode() === mode || busy()) return
+    const prev = props.pipeCfg
     setBusy("mode")
     setVerifyNote(null)
     try {
-      const next: PipelineConfig = { ...props.pipeCfg, compute_device_mode: mode }
+      const next: PipelineConfig = { ...prev, compute_device_mode: mode }
       const saved = await daemon.pipelineSet(next)
-      if (saved.ok && saved.data?.config) {
-        props.onPipelineChanged?.(saved.data.config)
-      } else {
-        props.onPipelineChanged?.(next)
+      if (!saved.ok || saved.data?.ok === false) {
+        props.onPipelineChanged?.(prev)
+        props.onToast(saved.data?.error ?? "Failed to update compute device mode")
+        return
       }
+      props.onPipelineChanged?.(saved.data?.config ?? next)
       // Reload ASR engine so the new backend preference takes effect immediately.
       const wr = await daemon.workerRestart()
       await refresh()
+      if (!wr.ok || wr.data?.ok === false) {
+        props.onToast(wr.data?.error ?? "Mode saved, but worker restart failed")
+        return
+      }
       const activeBackend = wr.data?.health?.backend?.toUpperCase() || mode.toUpperCase()
       props.onToast(`${props.t("rt_mode_label")}: ${activeBackend}`)
     } finally {
@@ -146,9 +171,16 @@ export function RuntimeHardwareSection(props: Props) {
   const asrFallback = () => workerStat()?.health?.fallback_reason || null
 
   const saveDiarizePatch = async (patch: Partial<PipelineConfig>) => {
-    const next: PipelineConfig = { ...props.pipeCfg, ...patch }
+    const prev = props.pipeCfg
+    const next: PipelineConfig = { ...prev, ...patch }
+    props.onPipelineChanged?.(next)
     const saved = await daemon.pipelineSet(next)
-    props.onPipelineChanged?.(saved.ok && saved.data?.config ? saved.data.config : next)
+    if (!saved.ok || saved.data?.ok === false) {
+      props.onPipelineChanged?.(prev)
+      props.onToast(saved.data?.error ?? "Failed to save speaker separation setting")
+      return
+    }
+    props.onPipelineChanged?.(saved.data?.config ?? next)
   }
 
   const diarizeEnabled = () => props.pipeCfg.diarization_enabled !== false
@@ -170,21 +202,47 @@ export function RuntimeHardwareSection(props: Props) {
     <div class="sv-hex-section">
       <div class="sv-hex-section__head">
         <span class="sv-hex-label">{props.t("rt_sec_title")}</span>
-        <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
-          {prereqs()?.gpu_acceleration_ready || asrIsGpu()
-            ? props.t("pre_mode_vulkan")
-            : props.t("pre_mode_cpu")}
-        </span>
+        <Show when={!loading() && !loadError() && prereqs()}>
+          <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
+            {prereqs()?.gpu_acceleration_ready || asrIsGpu()
+              ? props.t("pre_mode_vulkan")
+              : props.t("pre_mode_cpu")}
+          </span>
+        </Show>
       </div>
 
+      <Show when={loadError()}>
+        <div class="sv-alert-inline" role="alert" style={{ "margin-bottom": "8px" }}>
+          {loadError()}
+          <button
+            type="button"
+            class="sv-link-btn"
+            style={{ "margin-inline-start": "8px" }}
+            onClick={() => void refresh()}
+          >
+            Retry
+          </button>
+        </div>
+      </Show>
+
+      <Show when={loading() && !prereqs() && !loadError()}>
+        <div class="sv-group-card">
+          <div class="sv-list-row">
+            <span class="sv-muted">{props.t("cpick_loading")}</span>
+          </div>
+        </div>
+      </Show>
+
+      <Show when={(!loading() || prereqs()) && !loadError()}>
       <div class="sv-group-card">
         {/* Compute Device Selector (Auto GPU -> CPU / Force GPU / Force CPU) */}
         <div class="sv-list-row" style={{ "flex-wrap": "wrap", gap: "10px" }}>
           <div class="sv-list-row__main">
             <strong>{props.t("rt_mode_label")}</strong>
             <span class="sv-muted" style={{ "font-size": "12px" }}>
-              {prereqs()?.gpu_name || hw()?.gpu_name || "Detecting hardware..."}
+              {prereqs()?.gpu_name || hw()?.gpu_name || "Unknown hardware"}
               {vramTotalGb() > 0 ? ` · ${vramTotalGb().toFixed(1)} GB VRAM` : ""}
+              {" · Hardware backend for local engines (separate from Local vs Cloud tier above)."}
             </span>
           </div>
           <div class="g-seg" role="radiogroup" aria-label={props.t("rt_mode_label")}>
@@ -294,10 +352,13 @@ export function RuntimeHardwareSection(props: Props) {
             </Show>
             <button
               type="button"
-              class={`${glassClass(diarizeEnabled() ? "mint" : "gray", { button: true, ripple: true })} g-btn g-btn--sm`}
+              role="switch"
+              aria-checked={diarizeEnabled()}
+              aria-label={props.t("rt_diarize_title")}
+              class={`${glassClass(diarizeEnabled() ? "mint" : "gray", { button: true, ripple: true })} g-switch g-switch--sm ${diarizeEnabled() ? "is-on" : ""}`}
               onClick={() => void saveDiarizePatch({ diarization_enabled: !diarizeEnabled() })}
             >
-              {diarizeEnabled() ? props.t("rt_on") : props.t("rt_off")}
+              <span class="g-switch__thumb" />
             </button>
           </div>
         </div>
@@ -322,7 +383,9 @@ export function RuntimeHardwareSection(props: Props) {
               <Show when={vramTotalGb() > 0}>
                 <>VRAM {vramUsedGb().toFixed(1)} / {vramTotalGb().toFixed(1)} GB ({vramPct()}%) · </>
               </Show>
-              RAM {Math.round(memSnap()?.combined_rss_mb ?? 0)} MB
+              <Show when={memSnap()} fallback={<>RAM —</>}>
+                {(m) => <>RAM {Math.round(m().combined_rss_mb)} MB</>}
+              </Show>
             </span>
             <div class="sv-row" style={{ gap: "6px" }}>
               <button
@@ -339,7 +402,7 @@ export function RuntimeHardwareSection(props: Props) {
                 class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
                 onClick={() => void reloadEngine()}
               >
-                {busy() === "reload" ? props.t("loc_reloading") : props.t("loc_reload_engine")}
+                {busy() === "reload" ? props.t("loc_reloading") : props.t("sys_worker_restart")}
               </button>
             </div>
           </div>
@@ -353,10 +416,11 @@ export function RuntimeHardwareSection(props: Props) {
           <Show when={verifyNote()}>
             {(note) => (
               <span
+                role={note().ok ? "status" : "alert"}
                 class="sv-muted sv-mono"
                 style={{
                   "font-size": "11.5px",
-                  color: note().ok ? "var(--sg-green-ink, inherit)" : "var(--sg-amber-ink, inherit)",
+                  color: note().ok ? "var(--sg-green-i)" : "var(--sg-amber-i)",
                 }}
               >
                 {note().text}
@@ -365,6 +429,7 @@ export function RuntimeHardwareSection(props: Props) {
           </Show>
         </div>
       </div>
+      </Show>
     </div>
   )
 }

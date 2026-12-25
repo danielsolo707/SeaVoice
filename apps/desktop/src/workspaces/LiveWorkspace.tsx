@@ -5,7 +5,7 @@ import { closeStalePartials, wrapCueText, type ComputeTier } from "@seavoice/pro
 import type { SettingsTab } from "../components/SettingsModal.js"
 import { GlassSelect, type GlassSelectOption } from "../components/GlassSelect.js"
 import { formatUsd } from "../components/providers/format.js"
-import { parseSpeakerId, speakerColorSlot } from "../lib/speakers.js"
+import { formatSpeakerLabel, parseSpeakerId, speakerColorSlot } from "../lib/speakers.js"
 import {
   DEFAULT_OVERLAY_PREFS,
   daemon,
@@ -64,8 +64,20 @@ export function LiveWorkspace(props: Props) {
   const [summaryBusy, setSummaryBusy] = createSignal(false)
   const [summaryText, setSummaryText] = createSignal("")
   const [activeSessionId, setActiveSessionId] = createSignal<number | null>(null)
+  const [sessionSpeakerIds, setSessionSpeakerIds] = createSignal<number[]>([])
+  const [pendingMergeTarget, setPendingMergeTarget] = createSignal<number | null>(null)
   const [openSpeakerMenuId, setOpenSpeakerMenuId] = createSignal<number | null>(null)
   const [speakerGenders, setSpeakerGenders] = createSignal<Record<number, string>>({})
+  let targetAppDirty = false
+
+  const refreshSessionSpeakerIds = async () => {
+    const sid = activeSessionId()
+    if (sid == null) return
+    const res = await daemon.sessionSpeakers(sid)
+    if (res?.speakers) {
+      setSessionSpeakerIds(res.speakers.map((s) => s.speaker_id))
+    }
+  }
   const [lookupOpen, setLookupOpen] = createSignal(false)
   const [lookupBusy, setLookupBusy] = createSignal(false)
   const [lookupError, setLookupError] = createSignal("")
@@ -87,8 +99,8 @@ export function LiveWorkspace(props: Props) {
     translation_tier: "local",
     translation_provider_id: "lmstudio",
     translation_model: "qwen2.5-7b-instruct",
-    fallback_provider_id: "openrouter",
-    fallback_model: "google/gemini-2.5-flash",
+    fallback_provider_id: null,
+    fallback_model: null,
     target_language: "fa",
     vocabulary: "SeaVoice, Sea Glass, LM Studio, Qwen3-ASR, Parakeet, Whisper",
     glossary_pairs: [],
@@ -235,7 +247,7 @@ export function LiveWorkspace(props: Props) {
           }
         }
       }
-      if (stateRes.target_app && !paused()) {
+      if (stateRes.target_app && !paused() && !targetAppDirty) {
         setTargetApp(stateRes.target_app)
       }
       const serverLines = (stateRes.lines ?? []).filter((l) => !(l.id === 0 && l.lang === "clear"))
@@ -526,9 +538,9 @@ export function LiveWorkspace(props: Props) {
   const toggleCapture = async () => {
     if (toggleBusy()) return
     if (!daemonOnline()) {
-      setListening(!listening())
+      setListening(false)
       setPaused(false)
-      props.onToast(props.t("toast_preview_mode"))
+      props.onToast("Daemon offline — start the SeaVoice engine to listen live.")
       return
     }
     setToggleBusy(true)
@@ -638,15 +650,27 @@ export function LiveWorkspace(props: Props) {
   ]
 
   const updateLanguages = async (patch: { asr_language?: string; target_language?: string }) => {
-    const next = { ...effectivePipe(), ...patch }
+    const prev = effectivePipe()
+    const next = { ...prev, ...patch }
+    if (!daemonOnline()) {
+      props.onToast("Daemon offline — language change was not saved.")
+      return
+    }
     setPipeCfg(next)
     props.onPipelineChanged?.(next)
-    if (daemonOnline()) {
-      await daemon.pipelineSet(next)
-      const src = (next.asr_language || "auto").toUpperCase()
-      const tgt = (next.target_language || "en").toUpperCase()
-      props.onToast(tf("toast_translation_pair", { src, tgt }))
+    const r = await daemon.pipelineSet(next)
+    if (!r.ok || r.data?.ok === false) {
+      setPipeCfg(prev)
+      props.onPipelineChanged?.(prev)
+      props.onToast(r.data?.error ?? "Failed to save language change.")
+      return
     }
+    const applied = r.data?.config ?? next
+    setPipeCfg(applied)
+    props.onPipelineChanged?.(applied)
+    const src = (applied.asr_language || "auto").toUpperCase()
+    const tgt = (applied.target_language || "en").toUpperCase()
+    props.onToast(tf("toast_translation_pair", { src, tgt }))
   }
 
   const swapLanguages = () => {
@@ -695,15 +719,24 @@ export function LiveWorkspace(props: Props) {
   const saveLookupToGlossary = async () => {
     const entry = lookupEntry()
     if (!entry || !entry.meaning) return
+    if (!daemonOnline()) {
+      props.onToast("Daemon offline — glossary entry was not saved.")
+      return
+    }
     const cur = effectivePipe()
     const nextPairs = [...(cur.glossary_pairs ?? [])]
     if (!nextPairs.some((p) => p.source.toLowerCase() === entry.word.toLowerCase())) {
       nextPairs.push({ source: entry.word.slice(0, 120), target: entry.meaning.slice(0, 120) })
     }
     const nextCfg: PipelineConfig = { ...cur, glossary_pairs: nextPairs.slice(0, 100) }
-    setPipeCfg(nextCfg)
-    props.onPipelineChanged?.(nextCfg)
-    await daemon.pipelineSet(nextCfg)
+    const res = await daemon.pipelineSet(nextCfg)
+    if (!res.ok || res.data?.ok === false) {
+      props.onToast(res.data?.error ?? "Failed to save glossary entry.")
+      return
+    }
+    const applied = res.data?.config ?? nextCfg
+    setPipeCfg(applied)
+    props.onPipelineChanged?.(applied)
     props.onToast(`Saved "${entry.word}" to glossary`)
   }
 
@@ -738,10 +771,10 @@ export function LiveWorkspace(props: Props) {
   const copy = async (text: string, label: string) => {
     try {
       await navigator.clipboard.writeText(text)
+      props.onToast(tf("toast_copied", { label }))
     } catch {
-      /* ignore */
+      props.onToast("Clipboard permission denied — copy failed.")
     }
-    props.onToast(tf("toast_copied", { label }))
   }
 
   const activeDiagText = () => diagErr() || diagHint()
@@ -767,17 +800,23 @@ export function LiveWorkspace(props: Props) {
   }
 
   const exportLive = async (fmt: "srt" | "vtt" | "ass" | "jsonl" | "txt") => {
-    let content = ""
-    if (daemonOnline()) {
-      const res = await daemon.liveExport(fmt)
-      content = res?.content ?? ""
+    if (!daemonOnline()) {
+      props.onToast("Export failed: local daemon is offline.")
+      return
     }
+    const res = await daemon.liveExport(fmt)
+    const content = res?.content ?? ""
     if (!content) {
-      content = feed()
-        .map((it) => `[${it.lang}] ${it.original}\n${it.translation}`)
-        .join("\n\n")
+      props.onToast(`Export failed: daemon returned no .${fmt.toUpperCase()} content.`)
+      return
     }
-    const blob = new Blob([content], { type: "text/plain;charset=utf-8" })
+    const mime =
+      fmt === "jsonl"
+        ? "application/x-ndjson;charset=utf-8"
+        : fmt === "vtt"
+          ? "text/vtt;charset=utf-8"
+          : "text/plain;charset=utf-8"
+    const blob = new Blob([content], { type: mime })
     const url = URL.createObjectURL(blob)
     const a = document.createElement("a")
     a.href = url
@@ -940,7 +979,31 @@ export function LiveWorkspace(props: Props) {
               searchPlaceholder={props.t("live_search_options")}
               emptyLabel={props.t("live_no_options")}
               onOpen={() => void refreshAudioApps()}
-              onChange={(val) => setTargetApp(val)}
+              onChange={(val) => {
+                targetAppDirty = true
+                setTargetApp(val)
+                if (listening() && daemonOnline()) {
+                  void daemon
+                    .liveStart({
+                      loopback_device: localStorage.getItem("seavoice_audio_device") || "default",
+                      vad_mode: localStorage.getItem("seavoice_vad_mode") || "auto",
+                      mode: "live",
+                      target_app: val !== "all" ? val : undefined,
+                    })
+                    .then((r) => {
+                      if (r.ok && r.data?.running) {
+                        targetAppDirty = false
+                        props.onToast(
+                          val !== "all"
+                            ? tf("toast_listening_app", { app: val })
+                            : props.t("toast_listening_all"),
+                        )
+                      } else {
+                        props.onToast("Failed to switch audio source during live session.")
+                      }
+                    })
+                }
+              }}
             />
 
             {/* Source → Target Language Pair Pill */}
@@ -997,8 +1060,12 @@ export function LiveWorkspace(props: Props) {
                 type="button"
                 class={`${glassClass("teal", { button: true, ripple: true })} g-btn`}
                 onClick={async () => {
-                  await toggleTauriOverlay()
-                  props.onToast(props.t("toast_overlay_toggled"))
+                  try {
+                    const ok = await toggleTauriOverlay()
+                    props.onToast(ok ? props.t("toast_overlay_toggled") : "Failed to toggle overlay window.")
+                  } catch {
+                    props.onToast("Failed to toggle overlay window.")
+                  }
                 }}
               >
                 {props.t("btn_movie_overlay")}
@@ -1195,10 +1262,14 @@ export function LiveWorkspace(props: Props) {
             {(item) => {
               const isFav = () => Boolean(favorites()[item.id])
               const sid = () => parseSpeakerId(item.speaker)
+              const isYou = () => item.speaker === "you"
               const spkSlot = () => speakerColorSlot(sid())
               const otherSpeakers = () => {
                 const cur = sid()
                 const ids = new Set<number>()
+                for (const s of sessionSpeakerIds()) {
+                  if (s !== cur) ids.add(s)
+                }
                 for (const c of feed()) {
                   const s = parseSpeakerId(c.speaker)
                   if (s != null && s !== cur) ids.add(s)
@@ -1207,26 +1278,38 @@ export function LiveWorkspace(props: Props) {
               }
               const updateSpkGender = async (targetSid: number, g: "auto" | "female" | "male") => {
                 const sessId = activeSessionId()
-                if (sessId == null) return
+                if (sessId == null) {
+                  props.onToast("No active session — speaker hint was not saved.")
+                  return
+                }
                 const r = await daemon.updateSessionSpeaker(sessId, targetSid, { gender_hint: g })
-                if (r.ok) {
+                if (r.ok && r.data?.ok !== false) {
                   setSpeakerGenders((prev) => ({ ...prev, [targetSid]: g }))
                   setOpenSpeakerMenuId(null)
                   props.onToast(`${props.t("spk_prefix")} ${targetSid} → ${g}`)
+                } else {
+                  props.onToast(r.data?.error ?? "Failed to update speaker pronoun hint.")
                 }
               }
               const mergeInto = async (fromSid: number, intoSid: number) => {
                 const sessId = activeSessionId()
-                if (sessId == null || fromSid === intoSid) return
+                if (sessId == null || fromSid === intoSid) {
+                  props.onToast("No active session — speakers were not merged.")
+                  return
+                }
                 const r = await daemon.mergeSessionSpeakers(sessId, fromSid, intoSid)
-                if (r.ok) {
+                if (r.ok && r.data?.ok !== false) {
                   const next = feed().map((c) =>
                     parseSpeakerId(c.speaker) === fromSid ? { ...c, speaker: `spk:${intoSid}` } : c,
                   )
                   cachedFeedSnapshot = next
                   setFeed(next)
                   setOpenSpeakerMenuId(null)
+                  setPendingMergeTarget(null)
+                  void refreshSessionSpeakerIds()
                   props.onToast(`${props.t("spk_merged")} ${fromSid} → ${intoSid}`)
+                } else {
+                  props.onToast(r.data?.error ?? "Failed to merge speakers.")
                 }
               }
               return (
@@ -1240,6 +1323,9 @@ export function LiveWorkspace(props: Props) {
                 >
                   <div class="sv-row sv-space">
                     <div class="sv-row" style={{ gap: "6px", "flex-wrap": "wrap" }}>
+                      <Show when={isYou()}>
+                        <span class="sv-mini-tag is-blue">{formatSpeakerLabel("you", props.t)}</span>
+                      </Show>
                       <Show when={sid() != null}>
                         <button
                           type="button"
@@ -1249,7 +1335,12 @@ export function LiveWorkspace(props: Props) {
                             "border-inline-start": `3px solid ${spkSlot().accentVar}`,
                           }}
                           title={props.t("spk_merge")}
-                          onClick={() => setOpenSpeakerMenuId(openSpeakerMenuId() === item.id ? null : item.id)}
+                          onClick={() => {
+                            const nextOpen = openSpeakerMenuId() === item.id ? null : item.id
+                            setOpenSpeakerMenuId(nextOpen)
+                            setPendingMergeTarget(null)
+                            if (nextOpen != null) void refreshSessionSpeakerIds()
+                          }}
                         >
                           {props.t("spk_prefix")} {sid()}
                         </button>
@@ -1336,13 +1427,33 @@ export function LiveWorkspace(props: Props) {
                       ))}
                       <For each={otherSpeakers()}>
                         {(targetSid) => (
-                          <button
-                            type="button"
-                            class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
-                            onClick={() => void mergeInto(sid()!, targetSid)}
+                          <Show
+                            when={pendingMergeTarget() === targetSid}
+                            fallback={
+                              <button
+                                type="button"
+                                class={`${glassClass("blue", { button: true, ripple: true })} g-btn g-btn--sm`}
+                                onClick={() => setPendingMergeTarget(targetSid)}
+                              >
+                                {props.t("spk_merge")} → {targetSid}
+                              </button>
+                            }
                           >
-                            {props.t("spk_merge")} → {targetSid}
-                          </button>
+                            <button
+                              type="button"
+                              class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                              onClick={() => void mergeInto(sid()!, targetSid)}
+                            >
+                              Confirm {sid()} → {targetSid}
+                            </button>
+                            <button
+                              type="button"
+                              class="sv-link-btn"
+                              onClick={() => setPendingMergeTarget(null)}
+                            >
+                              {props.t("hub_cancel")}
+                            </button>
+                          </Show>
                         )}
                       </For>
                     </div>
@@ -1356,6 +1467,7 @@ export function LiveWorkspace(props: Props) {
                               <Show when={tok.trim().length > 0 && /[\p{L}\p{N}]/u.test(tok)} fallback={tok}>
                                 <button
                                   type="button"
+                                  tabIndex={-1}
                                   class="sv-word-btn"
                                   title={props.t("live_lookup_word_hint")}
                                   onClick={() => void runWordLookup(tok, item)}

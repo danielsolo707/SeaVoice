@@ -7,6 +7,7 @@ import {
   type SessionSummary,
 } from "../lib/daemon.js"
 import { parseSpeakerId, speakerColorSlot } from "../lib/speakers.js"
+import { GlassSelect } from "./GlassSelect.js"
 
 interface Props {
   t: (k: string) => string
@@ -46,19 +47,35 @@ export function SessionHistorySection(props: Props) {
   const [renameDraft, setRenameDraft] = createSignal("")
   const [exportFmt, setExportFmt] = createSignal<"srt" | "vtt" | "ass" | "jsonl" | "txt" | "md">("srt")
   const [includeSpeakers, setIncludeSpeakers] = createSignal(true)
+  const [loading, setLoading] = createSignal(true)
+  const [loadError, setLoadError] = createSignal<string | null>(null)
   const [mergeSource, setMergeSource] = createSignal<number | null>(null)
+  const [mergeTarget, setMergeTarget] = createSignal<number | null>(null)
   const [confirmDeleteId, setConfirmDeleteId] = createSignal<number | null>(null)
+  const [confirmAction, setConfirmAction] = createSignal<null | { kind: "prune-empty" | "prune-voice-30d" | "clear-voice"; id?: number }>(null)
+  const uiLocale = () => (typeof document !== "undefined" && document.documentElement.lang) || undefined
 
   const refreshList = async (preserveSelected = true) => {
-    const res = await daemon.sessions()
-    if (!res?.sessions) return
-    setSessions(res.sessions)
-    setActiveSessionId(res.active_session_id ?? null)
-    const cur = selectedId()
-    if (!preserveSelected || (cur != null && !res.sessions.some((s) => s.id === cur))) {
-      setSelectedId(null)
-      setEntries([])
-      setSpeakers([])
+    setLoading(true)
+    setLoadError(null)
+    try {
+      const res = await daemon.sessions()
+      if (!res?.sessions) {
+        setLoadError("Unable to load sessions from the local daemon.")
+        return
+      }
+      setSessions(res.sessions)
+      setActiveSessionId(res.active_session_id ?? null)
+      const cur = selectedId()
+      if (!preserveSelected || (cur != null && !res.sessions.some((s) => s.id === cur))) {
+        setSelectedId(null)
+        setEntries([])
+        setSpeakers([])
+      }
+    } catch {
+      setLoadError("Failed to reach local daemon while loading sessions.")
+    } finally {
+      setLoading(false)
     }
   }
 
@@ -67,7 +84,9 @@ export function SessionHistorySection(props: Props) {
     setSpeakerFilter(null)
     setRenameMode(false)
     setMergeSource(null)
+    setMergeTarget(null)
     setConfirmDeleteId(null)
+    setConfirmAction(null)
     const [eRes, sRes] = await Promise.all([daemon.sessionEntries(id), daemon.sessionSpeakers(id)])
     setEntries(eRes?.entries ?? [])
     setSpeakers(sRes?.speakers ?? [])
@@ -152,8 +171,11 @@ export function SessionHistorySection(props: Props) {
     try {
       const r = await daemon.clearSessionVoiceData(id)
       if (r.ok) {
+        setConfirmAction(null)
         await refreshList(true)
         props.onToast(props.t("sess_voice_cleared"))
+      } else {
+        props.onToast(r.data?.error ?? "Failed to clear voice data")
       }
     } finally {
       setBusy(false)
@@ -165,8 +187,11 @@ export function SessionHistorySection(props: Props) {
     try {
       const r = await daemon.pruneSessions({ empty_only: true })
       if (r.ok) {
+        setConfirmAction(null)
         await refreshList(true)
         props.onToast(`${props.t("sess_pruned")}: ${r.data?.sessions_deleted ?? 0}`)
+      } else {
+        props.onToast(r.data?.error ?? "Failed to prune empty sessions")
       }
     } finally {
       setBusy(false)
@@ -178,8 +203,11 @@ export function SessionHistorySection(props: Props) {
     try {
       const r = await daemon.pruneSessions({ older_than_days: days, voice_only: true })
       if (r.ok) {
+        setConfirmAction(null)
         await refreshList(true)
         props.onToast(`${props.t("sess_voice_cleared")} (${r.data?.prototypes_deleted ?? 0})`)
+      } else {
+        props.onToast(r.data?.error ?? "Failed to prune old voice data")
       }
     } finally {
       setBusy(false)
@@ -193,6 +221,8 @@ export function SessionHistorySection(props: Props) {
     if (r.ok && r.data?.speakers) {
       setSpeakers(r.data.speakers)
       props.onToast(`${props.t("spk_prefix")} ${speakerId} → ${gender}`)
+    } else {
+      props.onToast(r.data?.error ?? "Failed to update speaker pronoun hint")
     }
   }
 
@@ -204,10 +234,13 @@ export function SessionHistorySection(props: Props) {
       const r = await daemon.mergeSessionSpeakers(id, fromId, intoId)
       if (r.ok) {
         setMergeSource(null)
+        setMergeTarget(null)
         setSpeakerFilter(null)
         await selectSession(id)
         await refreshList(true)
         props.onToast(`${props.t("spk_merged")} ${fromId} → ${intoId}`)
+      } else {
+        props.onToast(r.data?.error ?? "Failed to merge speakers")
       }
     } finally {
       setBusy(false)
@@ -266,23 +299,78 @@ export function SessionHistorySection(props: Props) {
           >
             {props.t("sess_fts_btn")}
           </button>
-          <button
-            type="button"
-            disabled={busy()}
-            class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-            onClick={() => void pruneEmpty()}
+          <Show
+            when={confirmAction()?.kind === "prune-empty"}
+            fallback={
+              <button
+                type="button"
+                disabled={busy() || Boolean(loadError())}
+                class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => setConfirmAction({ kind: "prune-empty" })}
+              >
+                {props.t("sess_prune_empty")}
+              </button>
+            }
           >
-            {props.t("sess_prune_empty")}
-          </button>
-          <button
-            type="button"
-            disabled={busy()}
-            class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
-            onClick={() => void pruneOldVoice(30)}
+            <button
+              type="button"
+              disabled={busy()}
+              class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={() => void pruneEmpty()}
+            >
+              Confirm Prune Empty
+            </button>
+            <button
+              type="button"
+              class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={() => setConfirmAction(null)}
+            >
+              {props.t("hub_cancel")}
+            </button>
+          </Show>
+          <Show
+            when={confirmAction()?.kind === "prune-voice-30d"}
+            fallback={
+              <button
+                type="button"
+                disabled={busy() || Boolean(loadError())}
+                class={`${glassClass("amber", { button: true, ripple: true })} g-btn g-btn--sm`}
+                onClick={() => setConfirmAction({ kind: "prune-voice-30d" })}
+              >
+                {props.t("sess_prune_voice_30d")}
+              </button>
+            }
           >
-            {props.t("sess_prune_voice_30d")}
-          </button>
+            <button
+              type="button"
+              disabled={busy()}
+              class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={() => void pruneOldVoice(30)}
+            >
+              Confirm Clear &gt;30d Voice
+            </button>
+            <button
+              type="button"
+              class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={() => setConfirmAction(null)}
+            >
+              {props.t("hub_cancel")}
+            </button>
+          </Show>
         </div>
+        <Show when={loadError()}>
+          <div class="sv-alert-inline" role="alert" style={{ "margin-top": "8px" }}>
+            {loadError()}
+            <button
+              type="button"
+              class="sv-link-btn"
+              style={{ "margin-inline-start": "8px" }}
+              onClick={() => void refreshList(true)}
+            >
+              Retry
+            </button>
+          </div>
+        </Show>
       </div>
 
       {/* Optional FTS5 full-text hit strip */}
@@ -299,8 +387,9 @@ export function SessionHistorySection(props: Props) {
             </div>
             <For each={hits().slice(0, 12)}>
               {(h) => (
-                <div
-                  class="sv-list-row sv-list-row--interactive"
+                <button
+                  type="button"
+                  class="sv-list-row sv-list-row--interactive sv-history-row-btn"
                   onClick={() => {
                     setSearchHits(null)
                     void selectSession(h.entry.session_id)
@@ -314,7 +403,7 @@ export function SessionHistorySection(props: Props) {
                       {h.entry.translation || h.entry.original}
                     </span>
                   </div>
-                </div>
+                </button>
               )}
             </For>
           </div>
@@ -324,23 +413,37 @@ export function SessionHistorySection(props: Props) {
       {/* Split Session List + Detail Preview */}
       <div class="sv-history-split">
         <div class="sv-group-card sv-history-list">
+          <Show when={loading() && sessions().length === 0 && !loadError()}>
+            <div class="sv-list-row">
+              <span class="sv-muted">{props.t("cpick_loading")}</span>
+            </div>
+          </Show>
+          <Show when={!loading() || sessions().length > 0}>
           <For
             each={filteredSessions()}
             fallback={
               <div class="sv-list-row">
-                <span class="sv-muted">{props.t("live_history_none")}</span>
+                <span class="sv-muted">
+                  {loadError()
+                    ? loadError()
+                    : filterText().trim()
+                      ? "No sessions match your filter."
+                      : props.t("live_history_none")}
+                </span>
               </div>
             }
           >
             {(s) => {
               const isActive = () => activeSessionId() === s.id
               return (
-                <div
-                  class={`sv-list-row sv-list-row--interactive ${selectedId() === s.id ? "is-selected" : ""}`}
+                <button
+                  type="button"
+                  aria-pressed={selectedId() === s.id}
+                  class={`sv-list-row sv-list-row--interactive sv-history-row-btn ${selectedId() === s.id ? "is-selected" : ""}`}
                   onClick={() => void selectSession(s.id)}
                 >
                   <div class="sv-list-row__main">
-                    <div class="sv-row" style={{ gap: "6px", "flex-wrap": "wrap" }}>
+                    <div class="sv-row" style={{ gap: "6px", "flex-wrap": "nowrap", "min-width": "0" }}>
                       <strong>
                         #{s.id} · {s.title}
                       </strong>
@@ -353,14 +456,15 @@ export function SessionHistorySection(props: Props) {
                     </div>
                     <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
                       {s.entry_count} {props.t("live_history_lines")} · {formatDuration(s.duration_sec)} ·{" "}
-                      {new Date(s.started * 1000).toLocaleString()}
+                      {new Date(s.started * 1000).toLocaleString(uiLocale())}
                     </span>
                   </div>
                   <span class="sv-chevron">›</span>
-                </div>
+                </button>
               )
             }}
           </For>
+          </Show>
         </div>
 
         <div class="sv-picker-list sv-selectable">
@@ -424,14 +528,35 @@ export function SessionHistorySection(props: Props) {
                         </button>
                       </Show>
                       <Show when={(sess().voice_data_bytes ?? 0) > 0}>
-                        <button
-                          type="button"
-                          disabled={busy()}
-                          class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                          onClick={() => void clearVoice(sess().id)}
+                        <Show
+                          when={confirmAction()?.kind === "clear-voice" && confirmAction()?.id === sess().id}
+                          fallback={
+                            <button
+                              type="button"
+                              disabled={busy()}
+                              class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                              onClick={() => setConfirmAction({ kind: "clear-voice", id: sess().id })}
+                            >
+                              {props.t("sess_clear_voice")}
+                            </button>
+                          }
                         >
-                          {props.t("sess_clear_voice")}
-                        </button>
+                          <button
+                            type="button"
+                            disabled={busy()}
+                            class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                            onClick={() => void clearVoice(sess().id)}
+                          >
+                            Confirm Clear Voice
+                          </button>
+                          <button
+                            type="button"
+                            class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                            onClick={() => setConfirmAction(null)}
+                          >
+                            {props.t("hub_cancel")}
+                          </button>
+                        </Show>
                       </Show>
                       <Show
                         when={confirmDeleteId() === sess().id}
@@ -469,18 +594,22 @@ export function SessionHistorySection(props: Props) {
                   {/* Export row */}
                   <div class="sv-list-row" style={{ "flex-wrap": "wrap", gap: "8px" }}>
                     <div class="sv-row" style={{ gap: "6px" }}>
-                      <select
-                        class="sv-input sv-input--compact"
+                      <GlassSelect
+                        id="sess-export-fmt"
+                        ariaLabel="Export format"
+                        size="sm"
+                        minMenuWidth={120}
                         value={exportFmt()}
-                        onChange={(e) => setExportFmt(e.currentTarget.value as typeof exportFmt extends () => infer T ? T : never)}
-                      >
-                        <option value="srt">SRT</option>
-                        <option value="vtt">VTT</option>
-                        <option value="ass">ASS</option>
-                        <option value="jsonl">JSONL</option>
-                        <option value="txt">TXT</option>
-                        <option value="md">Markdown</option>
-                      </select>
+                        options={[
+                          { value: "srt", label: "SRT" },
+                          { value: "vtt", label: "VTT" },
+                          { value: "ass", label: "ASS" },
+                          { value: "jsonl", label: "JSONL" },
+                          { value: "txt", label: "TXT" },
+                          { value: "md", label: "Markdown" },
+                        ]}
+                        onChange={(v) => setExportFmt(v as typeof exportFmt extends () => infer T ? T : never)}
+                      />
                       <label class="sv-row sv-muted" style={{ gap: "5px", "font-size": "12px", cursor: "pointer" }}>
                         <input
                           type="checkbox"
@@ -503,6 +632,40 @@ export function SessionHistorySection(props: Props) {
                 {/* Per-session Speaker Chips (filter + Merge + optional Auto/Female/Male) */}
                 <Show when={speakers().length > 0}>
                   <div class="sv-group-card">
+                    <Show when={mergeSource() != null}>
+                      <div class="sv-list-row sv-space" role="status" style={{ "font-size": "12px", background: "color-mix(in srgb, var(--sg-amber-a) 35%, transparent)" }}>
+                        <span>
+                          <Show
+                            when={mergeTarget() != null}
+                            fallback={`Select target speaker to merge Speaker ${mergeSource()} into (irreversible).`}
+                          >
+                            {`Merge Speaker ${mergeSource()} into Speaker ${mergeTarget()}? This cannot be undone.`}
+                          </Show>
+                        </span>
+                        <div class="sv-row" style={{ gap: "6px" }}>
+                          <Show when={mergeTarget() != null}>
+                            <button
+                              type="button"
+                              disabled={busy()}
+                              class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                              onClick={() => void mergeSpeakerInto(mergeSource()!, mergeTarget()!)}
+                            >
+                              Confirm Merge
+                            </button>
+                          </Show>
+                          <button
+                            type="button"
+                            class="sv-link-btn"
+                            onClick={() => {
+                              setMergeSource(null)
+                              setMergeTarget(null)
+                            }}
+                          >
+                            {props.t("hub_cancel")}
+                          </button>
+                        </div>
+                      </div>
+                    </Show>
                     <div class="sv-list-row" style={{ "flex-wrap": "wrap", gap: "6px" }}>
                       <button
                         type="button"
@@ -533,19 +696,19 @@ export function SessionHistorySection(props: Props) {
                                 />
                                 {props.t("spk_prefix")} {sp.speaker_id} ({sp.utterance_count})
                               </button>
-                              <select
-                                class="sv-input sv-input--compact"
-                                style={{ padding: "2px 6px", "font-size": "11px" }}
+                              <GlassSelect
+                                id={`sess-spk-gender-${sp.speaker_id}`}
+                                ariaLabel={`Pronoun hint for Speaker ${sp.speaker_id}`}
+                                size="sm"
+                                minMenuWidth={100}
                                 value={sp.gender_hint || "auto"}
-                                aria-label={`Pronoun hint for Speaker ${sp.speaker_id}`}
-                                onChange={(e) =>
-                                  void setSpeakerGender(sp.speaker_id, e.currentTarget.value as "auto" | "female" | "male")
-                                }
-                              >
-                                <option value="auto">{props.t("spk_gender_auto")}</option>
-                                <option value="female">{props.t("spk_gender_female")}</option>
-                                <option value="male">{props.t("spk_gender_male")}</option>
-                              </select>
+                                options={[
+                                  { value: "auto", label: props.t("spk_gender_auto") },
+                                  { value: "female", label: props.t("spk_gender_female") },
+                                  { value: "male", label: props.t("spk_gender_male") },
+                                ]}
+                                onChange={(v) => void setSpeakerGender(sp.speaker_id, v as "auto" | "female" | "male")}
+                              />
                               <Show when={speakers().length > 1}>
                                 <button
                                   type="button"
@@ -554,10 +717,12 @@ export function SessionHistorySection(props: Props) {
                                   onClick={() => {
                                     if (mergeSource() === sp.speaker_id) {
                                       setMergeSource(null)
+                                      setMergeTarget(null)
                                     } else if (mergeSource() != null) {
-                                      void mergeSpeakerInto(mergeSource()!, sp.speaker_id)
+                                      setMergeTarget(sp.speaker_id)
                                     } else {
                                       setMergeSource(sp.speaker_id)
+                                      setMergeTarget(null)
                                     }
                                   }}
                                 >
@@ -582,7 +747,11 @@ export function SessionHistorySection(props: Props) {
                     each={visibleEntries()}
                     fallback={
                       <div class="sv-list-row">
-                        <span class="sv-muted">{props.t("live_history_none")}</span>
+                        <span class="sv-muted">
+                          {speakerFilter() != null
+                            ? "No transcript lines match this speaker filter."
+                            : "No transcript lines recorded in this session."}
+                        </span>
                       </div>
                     }
                   >

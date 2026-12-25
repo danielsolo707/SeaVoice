@@ -371,13 +371,45 @@ export function CustomProviderModal(props: Props) {
               <div class="sv-row" style={{ "justify-content": "space-between", gap: "8px", "flex-wrap": "wrap" }}>
                 <strong>Models ({models().length})</strong>
                 <div class="sv-row" style={{ gap: "6px" }}>
-                  <input dir="ltr" class="sv-input sv-input--compact sv-mono" placeholder="Add model ID..." value={newModelId()} onInput={(e) => setNewModelId(e.currentTarget.value)} />
+                  <input
+                    dir="ltr"
+                    class="sv-input sv-input--compact sv-mono"
+                    aria-label="Model ID"
+                    placeholder="Add model ID..."
+                    value={newModelId()}
+                    onInput={(e) => setNewModelId(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault()
+                        const id = newModelId().trim()
+                        if (!id) {
+                          setError("Enter a model ID before clicking Add.")
+                          return
+                        }
+                        if (models().some((m) => m.id === id)) {
+                          setError(`Model "${id}" is already in the list.`)
+                          return
+                        }
+                        setError(null)
+                        setModels((prev) => [...prev, { id, name: id, model_type: protocol() === "transcriptions" ? "transcription" : "chat" }])
+                        setNewModelId("")
+                      }
+                    }}
+                  />
                   <button
                     type="button"
                     class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
                     onClick={() => {
                       const id = newModelId().trim()
-                      if (!id || models().some((m) => m.id === id)) return
+                      if (!id) {
+                        setError("Enter a model ID before clicking Add.")
+                        return
+                      }
+                      if (models().some((m) => m.id === id)) {
+                        setError(`Model "${id}" is already in the list.`)
+                        return
+                      }
+                      setError(null)
                       setModels((prev) => [...prev, { id, name: id, model_type: protocol() === "transcriptions" ? "transcription" : "chat" }])
                       setNewModelId("")
                     }}

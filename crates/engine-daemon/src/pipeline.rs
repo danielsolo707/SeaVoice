@@ -402,6 +402,10 @@ pub struct PipelineConfig {
     pub diarization_device_mode: String, // "auto" | "gpu" | "cpu"
     #[serde(default = "default_diarization_sensitivity")]
     pub diarization_sensitivity: String, // "low" | "balanced" | "high"
+    /// Opt-in retention of voiceprint embeddings in SQLite after a session ends.
+    /// Off by default so prototypes are deleted on session end (and never written in Privacy Mode).
+    #[serde(default)]
+    pub retain_voiceprints: bool,
     #[serde(default = "default_variant_policy")]
     pub live_variant_policy: String, // "fastest" | "balanced" | "quality" | "explicit"
     #[serde(default)]
@@ -432,8 +436,8 @@ impl Default for PipelineConfig {
             translation_tier: "local".into(),
             translation_provider_id: "lmstudio".into(),
             translation_model: "qwen2.5-7b-instruct".into(),
-            fallback_provider_id: Some("openrouter".into()),
-            fallback_model: Some("google/gemini-2.5-flash".into()),
+            fallback_provider_id: None,
+            fallback_model: None,
             target_language: "fa".into(),
             vocabulary: "SeaVoice, Sea Glass, MuseTalk, LatentSync, OmniVoice, OpenCode".into(),
             glossary_pairs: Vec::new(),
@@ -450,6 +454,7 @@ impl Default for PipelineConfig {
             diarization_enabled: true,
             diarization_device_mode: "auto".into(),
             diarization_sensitivity: "balanced".into(),
+            retain_voiceprints: false,
             live_variant_policy: "fastest".into(),
             translation_variant: None,
             lookup_ref: None,
@@ -572,13 +577,11 @@ fn resolve_asr_endpoint(
         })
         .unwrap_or_else(|| "http://127.0.0.1:8890".into());
     let base = base.trim_end_matches('/').to_string();
-    let is_local = matches!(
-        canon.as_str(),
-        "lmstudio" | "ollama" | "local-gguf" | "transcribe-cpp" | "local-worker"
-    ) || crate::is_loopback_url(&base);
+    let is_local = (override_base_url.is_none() && canon == "transcribe-cpp")
+        || crate::is_loopback_url(&base);
     if privacy_mode && !is_local {
         return Err(format!(
-            "Privacy Mode is ON: cloud ASR '{canon}' is blocked."
+            "Privacy Mode is ON: cloud ASR '{canon}' ({base}) is blocked."
         ));
     }
     let api_key = v2_cred
@@ -1370,7 +1373,28 @@ async fn run_translation_dispatch(
                     continue;
                 }
                 let fb_id = engine_providers::canonical_provider_alias(&hop.provider_id);
-                let is_local = matches!(fb_id.as_str(), "lmstudio" | "ollama" | "local-gguf");
+                let fb_base = state
+                    .vault_v2
+                    .list_custom_providers()
+                    .into_iter()
+                    .find(|cp| cp.id == fb_id)
+                    .map(|cp| cp.base_url)
+                    .or_else(|| {
+                        state
+                            .vault
+                            .get_provider(&fb_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|c| c.base_url)
+                    })
+                    .or_else(|| {
+                        state
+                            .catalog
+                            .get_provider(&fb_id)
+                            .and_then(|p| p.default_base_url)
+                    })
+                    .unwrap_or_else(|| crate::default_base_url(&fb_id).to_string());
+                let is_local = crate::is_loopback_url(&fb_base);
                 if cfg.privacy_mode && !is_local {
                     continue;
                 }
@@ -1511,9 +1535,13 @@ async fn run_translation_dispatch(
             let tag = engine_storage::parse_speaker_id(&job.speaker)
                 .map(|id| format!("[Speaker {id}]"))
                 .or_else(|| (job.speaker == "you").then(|| "[You]".into()));
-            context_pairs
-                .lock()
-                .insert_with_speaker(job.utterance_id, tag, job.original.clone(), final_text.clone());
+            let mut ctx_guard = context_pairs.lock();
+            let norm_orig = if is_chinese_source(&job.source_lang) {
+                normalize_ta_pronouns(&job.original, &ctx_guard.snapshot())
+            } else {
+                job.original.clone()
+            };
+            ctx_guard.insert_with_speaker(job.utterance_id, tag, norm_orig, final_text.clone());
         }
         let line = crate::LiveSubtitleLine {
             id: job.utterance_id,
@@ -1602,6 +1630,10 @@ pub async fn process_captured_segment(
     if !state.transcribe.contains_speech(&seg.samples) {
         return;
     }
+    // Capture the session ID when the segment arrives so a stop/start/switch
+    // mid-flight can never assign speakers or prototypes into the wrong session.
+    let seg_session_id = state.capture.lock().active_session_id;
+    let diarizer_already_loaded = state.diarizer.status().loaded;
     // Kick off per-session speaker embedding IN PARALLEL with ASR for finalized "Them" segments
     // so speaker identification adds effectively zero latency to live subtitles.
     let diarize_handle = if !seg.partial
@@ -1623,8 +1655,17 @@ pub async fn process_captured_segment(
             mgr.is_running() && mgr.active_ngl.unwrap_or(0) > 0
         };
         Some(tokio::task::spawn_blocking(move || {
-            diarizer.ensure_loaded(&d_mode, hw.0, hw.1, llm_gpu).ok()?;
-            diarizer.embed_with_overlap_check(&pcm_d).ok()
+            if let Err(e) = diarizer.ensure_loaded(&d_mode, hw.0, hw.1, llm_gpu) {
+                tracing::warn!("Diarizer load failed: {e}");
+                return None;
+            }
+            match diarizer.embed_with_overlap_check(&pcm_d) {
+                Ok(out) => Some(out),
+                Err(e) => {
+                    tracing::warn!("Diarizer embed failed: {e}");
+                    None
+                }
+            }
         }))
     } else {
         None
@@ -2025,69 +2066,98 @@ pub async fn process_captured_segment(
         return;
     }
 
-    // Collect parallel per-session speaker embedding without ever blocking subtitles.
+    // Collect parallel per-session speaker embedding without ever blocking subtitles indefinitely.
     if seg.channel == SpeakerChannel::Them && cfg.diarization_enabled {
+        let timeout_ms = if diarizer_already_loaded { 800 } else { 4_000 };
         let embed_res = match diarize_handle {
-            Some(h) => tokio::time::timeout(std::time::Duration::from_millis(250), h)
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .flatten(),
+            Some(h) => match tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), h).await {
+                Ok(Ok(val)) => val,
+                Ok(Err(e)) => {
+                    tracing::warn!("Diarizer task panicked/cancelled: {e}");
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "Diarizer embedding timed out after {timeout_ms}ms (first_load={})",
+                        !diarizer_already_loaded
+                    );
+                    None
+                }
+            },
             None => None,
         };
-        let active_sid = state.capture.lock().active_session_id;
-        let sens = engine_diarize::ClusterSensitivity::from_mode_str(&cfg.diarization_sensitivity);
-        let (decision, emb_to_save) = {
-            let mut cl = state.diarize_clusterer.lock();
-            cl.set_sensitivity(sens);
-            // Strictly scope speaker memory to `active_session_id` (restore only from this session!).
-            if cl.session_id() != active_sid {
-                if let Some(sid) = active_sid {
-                    let rows = state
-                        .store
-                        .lock()
-                        .load_session_prototypes(sid)
-                        .unwrap_or_default();
-                    cl.restore_prototypes(
-                        sid,
-                        rows.into_iter()
-                            .map(|r| (r.speaker_id, r.embedding, r.duration_sec as f32, r.quality_score as f32)),
-                    );
+        // Guard against session-switch race: only update the clusterer/DB if the
+        // session that produced this segment is still active.
+        let current_sid = state.capture.lock().active_session_id;
+        let same_session = current_sid == seg_session_id;
+        if same_session {
+            let active_sid = seg_session_id;
+            let sens =
+                engine_diarize::ClusterSensitivity::from_mode_str(&cfg.diarization_sensitivity);
+            let (decision, emb_to_save, suppress_persist) = {
+                let mut cl = state.diarize_clusterer.lock();
+                cl.set_sensitivity(sens);
+                // Strictly scope speaker memory to `active_session_id`.
+                // In Privacy Mode keep prototypes in RAM only (never load/write SQLite).
+                if cl.session_id() != active_sid {
+                    if let Some(sid) = active_sid.filter(|_| !cfg.privacy_mode) {
+                        let rows = state
+                            .store
+                            .lock()
+                            .load_session_prototypes(sid)
+                            .unwrap_or_default();
+                        cl.restore_prototypes(
+                            sid,
+                            rows.into_iter().map(|r| {
+                                (
+                                    r.speaker_id,
+                                    r.embedding,
+                                    r.duration_sec as f32,
+                                    r.quality_score as f32,
+                                )
+                            }),
+                        );
+                    } else {
+                        cl.reset(active_sid);
+                    }
+                }
+                let (emb_ref, mixed) = match embed_res.as_ref() {
+                    Some((v, m, _ms)) => (Some(v.as_slice()), *m),
+                    None => (None, false),
+                };
+                let dec = cl.assign(emb_ref, seg.duration_sec, now, mixed);
+                let save_emb = if dec.updated_prototype && !cfg.privacy_mode && !cl.persist_suppressed() {
+                    embed_res.map(|(v, _, _)| v)
                 } else {
-                    cl.reset(None);
+                    None
+                };
+                (dec, save_emb, cl.persist_suppressed())
+            };
+            if let Some(spk_id) = decision.speaker_id {
+                speaker = format!("spk:{spk_id}");
+                if let Some(sid) = active_sid.filter(|_| !cfg.privacy_mode) {
+                    let store = state.store.lock();
+                    let _ = store.upsert_session_speaker(sid, spk_id, seg.duration_sec as f64, now);
+                    if let Some(emb) = emb_to_save.filter(|_| !suppress_persist) {
+                        let qual = (seg.duration_sec.clamp(1.0, 6.0) / 6.0 * 0.6
+                            + decision.similarity.clamp(0.0, 1.0) * 0.4)
+                            as f64;
+                        let _ = store.save_speaker_prototype(
+                            sid,
+                            spk_id,
+                            &emb,
+                            seg.duration_sec as f64,
+                            qual,
+                            now,
+                            engine_diarize::MAX_PROTOTYPES_PER_SPEAKER,
+                        );
+                    }
                 }
             }
-            let (emb_ref, mixed) = match embed_res.as_ref() {
-                Some((v, m, _ms)) => (Some(v.as_slice()), *m),
-                None => (None, false),
-            };
-            let dec = cl.assign(emb_ref, seg.duration_sec, now, mixed);
-            let save_emb = if dec.updated_prototype {
-                embed_res.map(|(v, _, _)| v)
-            } else {
-                None
-            };
-            (dec, save_emb)
-        };
-        if let Some(spk_id) = decision.speaker_id {
-            speaker = format!("spk:{spk_id}");
-            if let Some(sid) = active_sid {
-                let store = state.store.lock();
-                let _ = store.upsert_session_speaker(sid, spk_id, seg.duration_sec as f64, now);
-                if let Some(emb) = emb_to_save {
-                    let qual = (seg.duration_sec.clamp(1.0, 6.0) / 6.0 * 0.6
-                        + decision.similarity.clamp(0.0, 1.0) * 0.4) as f64;
-                    let _ = store.save_speaker_prototype(
-                        sid,
-                        spk_id,
-                        &emb,
-                        seg.duration_sec as f64,
-                        qual,
-                        now,
-                        engine_diarize::MAX_PROTOTYPES_PER_SPEAKER,
-                    );
-                }
-            }
+        } else {
+            tracing::debug!(
+                "Skipped diarizer assignment across session boundary ({seg_session_id:?} -> {current_sid:?})"
+            );
         }
     }
 
@@ -3225,5 +3295,22 @@ mod glossary_tests {
         assert_eq!(h.cooldown_until, 0.0, "empty fallback chain must not black-hole primary in cooldown");
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalized_chinese_pronoun_enters_context_chain() {
+        let mut ctx = OrderedContextBuffer::new(4);
+        // Line 1: ASR wrote 他, but predicate 是我老婆 repairs it to 她 before storing in context.
+        let line1_raw = "他是我老婆";
+        let line1_norm = normalize_ta_pronouns(line1_raw, &ctx.snapshot());
+        assert!(line1_norm.contains('\u{5979}'), "expected 她 in line1_norm={line1_norm}");
+        ctx.insert(1, line1_norm.clone(), "She is my wife.".into());
+
+        // Line 2: ASR wrote 他 again with no female predicate; recent repaired 她 keeps the chain alive.
+        let line2_raw = "他刚到了";
+        let line2_norm = normalize_ta_pronouns(line2_raw, &ctx.snapshot());
+        assert!(line2_norm.contains('\u{5979}'), "expected 她 in line2_norm={line2_norm}");
+        assert!(crate::live_pro::gender_mismatch(&line2_norm, "He just arrived.", "en"));
+        assert!(!crate::live_pro::gender_mismatch(&line2_norm, "She just arrived.", "en"));
     }
 }

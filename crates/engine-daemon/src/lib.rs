@@ -59,7 +59,7 @@ use engine_native_win::{
     pick_media_file_interactive, probe_local_hardware, set_autostart_enabled,
     set_system_audio_ducking, AppAwareRule, HardwareProfile, ProviderCredential, SecureVault,
 };
-use engine_storage::{render_ass, render_markdown, render_srt_opts, SeaVoiceStore};
+use engine_storage::{render_markdown, render_srt_opts, SeaVoiceStore};
 use features::{load_persisted_settings, save_persisted_settings};
 use futures_util::stream::Stream;
 use parking_lot::Mutex;
@@ -709,7 +709,14 @@ impl DaemonState {
             cap.capture_mode = "idle".into();
             cap.target_app = None;
             if let Some(sid) = cap.active_session_id.take() {
-                let _ = self.store.lock().end_session(sid, unix_now());
+                let retain = self.pipeline_cfg.lock().retain_voiceprints;
+                let store = self.store.lock();
+                let _ = store.end_session(sid, unix_now());
+                if !retain {
+                    let _ = store.clear_session_voice_data(sid);
+                }
+                drop(store);
+                self.diarize_clusterer.lock().reset(None);
             }
             active
         };
@@ -1359,7 +1366,8 @@ pub fn clear_live_subtitles(st: &DaemonState) {
     st.translation_cache.lock().clear();
     st.live_pending.lock().clear();
     st.live_dispatch_seq.lock().clear();
-    st.diarize_clusterer.lock().reset(st.capture.lock().active_session_id);
+    // Do NOT reset `diarize_clusterer` mid-session: clearing subtitles must keep
+    // in-session speaker IDs distinct so subsequent utterances do not collide with spk:1.
     st.bump_live_reset_gen();
     let _ = st.tx.send(LiveSubtitleLine {
         id: 0,

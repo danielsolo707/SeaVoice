@@ -94,6 +94,10 @@ pub struct SessionClusterer {
     next_speaker_id: i64,
     last_speaker_id: Option<i64>,
     last_ts: f64,
+    /// When true (after Clear Voice Data on an active session), speaker IDs stay
+    /// distinct in memory while callers skip persisting new prototypes to SQLite
+    /// until the next session starts.
+    persist_suppressed: bool,
 }
 
 impl SessionClusterer {
@@ -105,11 +109,26 @@ impl SessionClusterer {
             next_speaker_id: 1,
             last_speaker_id: None,
             last_ts: 0.0,
+            persist_suppressed: false,
         }
     }
 
     pub fn session_id(&self) -> Option<i64> {
         self.session_id
+    }
+
+    pub fn persist_suppressed(&self) -> bool {
+        self.persist_suppressed
+    }
+
+    /// Clear in-memory prototype vectors for the active session without resetting
+    /// `next_speaker_id` (prevents speaker-ID collisions) and suppress re-persisting
+    /// new prototypes until `reset(...)` starts a fresh session.
+    pub fn clear_prototypes_keep_ids(&mut self) {
+        self.clusters.clear();
+        self.last_speaker_id = None;
+        self.last_ts = 0.0;
+        self.persist_suppressed = true;
     }
 
     pub fn set_sensitivity(&mut self, sensitivity: ClusterSensitivity) {
@@ -126,6 +145,7 @@ impl SessionClusterer {
         self.next_speaker_id = 1;
         self.last_speaker_id = None;
         self.last_ts = 0.0;
+        self.persist_suppressed = false;
     }
 
     /// Restore clusters belonging strictly to `session_id` (never across sessions).
@@ -196,15 +216,15 @@ impl SessionClusterer {
     ) -> ClusterDecision {
         // Short utterance gate: never spawn clusters or pollute centroids.
         let Some(raw_emb) = embedding.filter(|e| !e.is_empty()) else {
-            return self.assign_short(ts, mixed_overlap);
+            return self.assign_short(ts, speech_sec, mixed_overlap);
         };
         if speech_sec < MIN_UPDATE_SPEECH_SEC {
-            return self.assign_short(ts, mixed_overlap);
+            return self.assign_short(ts, speech_sec, mixed_overlap);
         }
 
         let mut emb = raw_emb.to_vec();
         if !l2_normalize(&mut emb) {
-            return self.assign_short(ts, mixed_overlap);
+            return self.assign_short(ts, speech_sec, mixed_overlap);
         }
 
         let (match_th, strong_th) = self.sensitivity.thresholds();
@@ -217,7 +237,7 @@ impl SessionClusterer {
         match best {
             None => {
                 if mixed_overlap || speech_sec < MIN_NEW_CLUSTER_SPEECH_SEC {
-                    return self.assign_short(ts, mixed_overlap);
+                    return self.assign_short(ts, speech_sec, mixed_overlap);
                 }
                 let id = self.next_speaker_id;
                 self.next_speaker_id += 1;
@@ -282,7 +302,7 @@ impl SessionClusterer {
                     mixed_overlap,
                 }
             }
-            Some((best_id, sim)) => {
+            Some((_best_id, sim)) => {
                 // Distinct speaker candidate.
                 if !mixed_overlap
                     && speech_sec >= MIN_NEW_CLUSTER_SPEECH_SEC
@@ -309,10 +329,11 @@ impl SessionClusterer {
                         mixed_overlap: false,
                     }
                 } else {
-                    self.last_speaker_id = Some(best_id);
-                    self.last_ts = ts;
+                    // Below match threshold and unable to create a new cluster (overlap,
+                    // short segment, or max speaker cap reached): report explicit unknown
+                    // instead of force-assigning to an unrelated known speaker.
                     ClusterDecision {
-                        speaker_id: Some(best_id),
+                        speaker_id: None,
                         similarity: sim,
                         created_new: false,
                         updated_prototype: false,
@@ -323,15 +344,25 @@ impl SessionClusterer {
         }
     }
 
-    fn assign_short(&mut self, ts: f64, mixed_overlap: bool) -> ClusterDecision {
-        let inherit = if self.last_speaker_id.is_some()
+    fn assign_short(&mut self, ts: f64, speech_sec: f32, mixed_overlap: bool) -> ClusterDecision {
+        // Measure gap from previous segment END (`self.last_ts`) to current segment START
+        // (`ts - speech_sec`), so natural continuous short utterances inherit the speaker
+        // instead of failing because the utterance itself lasted >1.2s.
+        let seg_start = ts - speech_sec.max(0.0) as f64;
+        let gap = seg_start - self.last_ts;
+        let inherit = if !mixed_overlap
+            && self.last_speaker_id.is_some()
             && self.last_ts > 0.0
-            && (ts - self.last_ts).abs() <= SHORT_CONTINUITY_GAP_SEC
+            && gap >= -(speech_sec.max(0.0) as f64 + 0.5)
+            && gap <= SHORT_CONTINUITY_GAP_SEC
         {
             self.last_speaker_id
         } else {
             None
         };
+        if inherit.is_some() {
+            self.last_ts = ts.max(self.last_ts);
+        }
         ClusterDecision {
             speaker_id: inherit,
             similarity: 0.0,
@@ -407,5 +438,35 @@ mod tests {
         assert_eq!(c.speaker_count(), 0);
         let d5 = c.assign(Some(&spk_b), 2.5, 200.0, false);
         assert_eq!(d5.speaker_id, Some(1));
+    }
+
+    #[test]
+    fn labeled_two_speaker_unknown_continuity_and_clear_voice_guard() {
+        // Synthetic labeled 2-speaker evaluation fixture (no model files needed in CI).
+        let mut c = SessionClusterer::new(Some(42), ClusterSensitivity::Balanced);
+        let alice = vec![0.98, 0.10, 0.05, 0.0];
+        let bob = vec![0.05, 0.99, 0.05, 0.0];
+        let carol = vec![0.0, 0.05, 0.99, 0.05];
+
+        let mut labeled = vec![
+            (10.0, 2.2, Some(alice.clone()), false, Some(1)), // Alice starts
+            (11.6, 1.0, None, false, Some(1)), // 1.0s short continuation (gap 0.6s) inherits Alice
+            (14.5, 2.4, Some(bob.clone()), false, Some(2)),   // Bob starts
+            (16.2, 1.6, Some(carol.clone()), false, None),    // <1.8s unknown speaker stays None!
+            (20.0, 2.3, Some(carol.clone()), true, None),     // mixed overlap unknown stays None!
+            (26.0, 0.8, None, false, None),                   // long gap (>1.2s) returns None!
+        ];
+        for (ts, dur, emb, mixed, expected) in labeled.drain(..) {
+            let dec = c.assign(emb.as_deref(), dur, ts, mixed);
+            assert_eq!(dec.speaker_id, expected, "mismatch at ts={ts}");
+        }
+
+        // Clear Voice Data suppresses re-persistence while keeping next speaker ID monotonic.
+        c.clear_prototypes_keep_ids();
+        assert!(c.persist_suppressed());
+        let after_clear = c.assign(Some(&alice), 2.5, 30.0, false);
+        assert_eq!(after_clear.speaker_id, Some(3));
+        c.reset(Some(43));
+        assert!(!c.persist_suppressed());
     }
 }

@@ -284,10 +284,19 @@ pub struct ModelCost {
     pub service_tier_multipliers: BTreeMap<String, f64>,
     #[serde(default)]
     pub promotion: Option<PromotionInfo>,
+    /// Whether `cost` was explicitly declared in the upstream catalog with no unpriced/other-modality fee.
+    #[serde(default)]
+    pub has_explicit_cost: bool,
+    /// True when the upstream catalog specifies pricing for non-text/non-audio modalities (e.g. image/video/web_search).
+    #[serde(default)]
+    pub has_other_modality_cost: bool,
 }
 
 impl ModelCost {
     pub fn is_free(&self) -> bool {
+        if !self.has_explicit_cost || self.has_other_modality_cost {
+            return false;
+        }
         self.input <= 0.0
             && self.output <= 0.0
             && self.audio_input.unwrap_or(0.0) <= 0.0

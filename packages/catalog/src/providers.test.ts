@@ -3,6 +3,7 @@ import {
   formatContext,
   formatCostPair,
   formatUsd,
+  isModelExplicitlyFree,
   modalityLabel,
   parseModelRef,
   splitHighlight,
@@ -53,6 +54,23 @@ describe("cloud provider formatting helpers", () => {
         cost: { input: 0, output: 0, audio_input: 0.0043, audio_input_unit: "minute" },
       }),
     ).toBe("$0.0043/min")
+    expect(
+      formatCostPair({
+        ...baseModel,
+        cost: { input: 0, output: 0, has_explicit_cost: false },
+      }),
+    ).toBe("—")
+    expect(
+      formatCostPair({
+        ...baseModel,
+        model_type: "image",
+        cost: { input: 0, output: 0, has_explicit_cost: true, has_other_modality_cost: true },
+      }),
+    ).toBe("—")
+    expect(isModelExplicitlyFree({ ...baseModel, cost: { input: 0, output: 0, has_explicit_cost: true } })).toBe(true)
+    expect(isModelExplicitlyFree({ ...baseModel, cost: { input: 0, output: 0, has_explicit_cost: false } })).toBe(false)
+    expect(isModelExplicitlyFree({ ...baseModel, model_type: "image", cost: { input: 0, output: 0, has_explicit_cost: true } })).toBe(false)
+    expect(isModelExplicitlyFree({ ...baseModel, cost: { input: 0, output: 0, has_explicit_cost: true, has_other_modality_cost: true } })).toBe(false)
   })
 
   test("formatContext, formatUsd, splitHighlight, and modalityLabel work accurately", () => {

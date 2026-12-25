@@ -60,6 +60,8 @@ export function ComputeHubWorkspace(props: Props) {
   const [allProviders, setAllProviders] = createSignal<CatalogProviderItem[]>([])
   const [customProviders, setCustomProviders] = createSignal<CustomProviderDef[]>([])
   const [catalogMeta, setCatalogMeta] = createSignal<CatalogMeta | null>(null)
+  const [cloudLoading, setCloudLoading] = createSignal(true)
+  const [cloudError, setCloudError] = createSignal<string | null>(null)
   const [syncingCatalog, setSyncingCatalog] = createSignal(false)
   const [allLimit, setAllLimit] = createSignal(60)
   const [pipeCfg, setPipeCfg] = createSignal<PipelineConfig | null>(null)
@@ -78,26 +80,46 @@ export function ComputeHubWorkspace(props: Props) {
   const [installedMap, setInstalledMap] = createSignal<Record<string, boolean>>({})
   const [dlProgress, setDlProgress] = createSignal<Record<string, DownloadProgress>>({})
   const [llmRunning, setLlmRunning] = createSignal(false)
+  const [llmActiveModelId, setLlmActiveModelId] = createSignal<string | null>(null)
   const [showOfflineGguf, setShowOfflineGguf] = createSignal(false)
 
   let importFileRef: HTMLInputElement | undefined
 
   const refreshCloudState = async () => {
-    const [statusRes, provRes, customRes, cfgRes, usageRes] = await Promise.all([
-      daemon.catalogStatus(),
-      daemon.catalogProviders({ limit: 500, include_subscriptions: true }),
-      daemon.customProvidersList(),
-      daemon.pipelineGet(),
-      daemon.usageSummary({ range: "today" }),
-    ])
-    if (statusRes?.ok) setCatalogMeta(statusRes.meta)
-    // Defense in depth: local providers belong in the two Local sections only.
-    if (provRes?.ok) setAllProviders((provRes.providers ?? []).filter((p) => !p.is_local))
-    if (customRes?.ok) setCustomProviders(customRes.providers ?? [])
-    if (cfgRes) setPipeCfg(cfgRes)
-    if (usageRes?.ok) {
-      setUsage(usageRes.summary)
-      setBudget(usageRes.budget)
+    setCloudLoading(true)
+    setCloudError(null)
+    try {
+      const [statusRes, provRes, customRes, cfgRes, usageRes] = await Promise.all([
+        daemon.catalogStatus(),
+        daemon.catalogProviders({ limit: 500, include_subscriptions: true }),
+        daemon.customProvidersList(),
+        daemon.pipelineGet(),
+        daemon.usageSummary({ range: "today" }),
+      ])
+      if (statusRes?.ok) setCatalogMeta(statusRes.meta)
+      // Defense in depth: local providers belong in the two Local sections only.
+      if (provRes?.ok) {
+        setAllProviders((provRes.providers ?? []).filter((p) => !p.is_local))
+      } else {
+        setAllProviders([])
+        setCloudError("Unable to load cloud providers from the local daemon.")
+      }
+      if (customRes?.ok) setCustomProviders(customRes.providers ?? [])
+      if (cfgRes) setPipeCfg(cfgRes)
+      if (usageRes?.ok) {
+        setUsage(usageRes.summary)
+        setBudget(usageRes.budget)
+      } else {
+        setUsage(null)
+        setBudget(null)
+      }
+    } catch {
+      setAllProviders([])
+      setUsage(null)
+      setBudget(null)
+      setCloudError("Daemon unreachable while loading cloud providers.")
+    } finally {
+      setCloudLoading(false)
     }
   }
 
@@ -124,7 +146,10 @@ export function ComputeHubWorkspace(props: Props) {
         refreshCloudState(),
       ])
       if (disposed) return
-      if (llm) setLlmRunning(llm.running)
+      if (llm) {
+        setLlmRunning(llm.running)
+        setLlmActiveModelId(llm.running ? (llm.model_id ?? null) : null)
+      }
       if (catRes?.models) {
         const inst: Record<string, boolean> = {}
         for (const m of catRes.models) inst[m.id] = m.installed
@@ -230,8 +255,11 @@ export function ComputeHubWorkspace(props: Props) {
     model: CatalogModelItem,
     variant?: string,
   ) => {
-    const cur = pipeCfg() ?? (await daemon.pipelineGet())
-    if (!cur) return
+    const cur = pipeCfg() ?? props.pipeSummary ?? (await daemon.pipelineGet())
+    if (!cur) {
+      props.onToast("Failed to save model selection: daemon offline.")
+      return
+    }
     let next: PipelineConfig
     if (role === "translation") {
       next = {
@@ -263,16 +291,22 @@ export function ComputeHubWorkspace(props: Props) {
       }
     }
     const r = await daemon.pipelineSet(next)
-    if (r.ok) {
-      setPipeCfg(next)
-      props.onPipelineChanged?.(next)
+    if (r.ok && r.data?.ok !== false) {
+      const applied = r.data?.config ?? next
+      setPipeCfg(applied)
+      props.onPipelineChanged?.(applied)
       props.onToast(`${role.toUpperCase()} → ${model.provider_id}/${model.id}${variant ? `#${variant}` : ""}`)
+    } else {
+      props.onToast(`Failed to save ${role} model: ${r.data?.error ?? "daemon error"}`)
     }
   }
 
   const testActiveTranslator = async () => {
-    const cfg = pipeCfg()
-    if (!cfg) return
+    const cfg = pipeCfg() ?? props.pipeSummary
+    if (!cfg) {
+      props.onToast("Daemon offline: cannot test active translator.")
+      return
+    }
     setTestingStrip(true)
     try {
       const r = await daemon.providerTest({
@@ -283,9 +317,9 @@ export function ComputeHubWorkspace(props: Props) {
       if (r.ok && r.data?.ok) {
         props.onToast(`OK (${r.data.latency_ms}ms) → ${r.data.sample_output || cfg.translation_model}`)
       } else {
-        props.onToast(
-          `Test failed: ${r.data?.error?.message || "check API key / connection"}`,
-        )
+        const err = r.data?.error
+        const msg = typeof err === "string" ? err : err?.message || "check API key / connection"
+        props.onToast(`Test failed: ${msg}`)
       }
     } finally {
       setTestingStrip(false)
@@ -342,9 +376,6 @@ export function ComputeHubWorkspace(props: Props) {
               </Show>
               <Show when={p.is_custom}>
                 <span class="sv-mini-tag">CUSTOM</span>
-              </Show>
-              <Show when={p.has_free_models}>
-                <span class="sv-mini-tag is-green">FREE</span>
               </Show>
               <Show when={p.active_account?.cooldown_until && p.active_account.cooldown_until > Date.now() / 1000}>
                 <span class="sv-mini-tag is-coral">COOLDOWN</span>
@@ -508,51 +539,74 @@ export function ComputeHubWorkspace(props: Props) {
                           </div>
                           <div class="sv-list-row__action">
                             <Show when={installed()}>
-                              <button
-                                type="button"
-                                class={`${glassClass(llmRunning() ? "coral" : "blue", { button: true, ripple: true })} g-btn g-btn--sm`}
-                                onClick={async () => {
-                                  if (llmRunning()) {
-                                    await daemon.llmStop()
-                                    setLlmRunning(false)
-                                    props.onToast("llama-server stopped")
-                                  } else {
-                                    const r = await daemon.llmStart(m.id)
-                                    if (r.ok && r.data?.ok) {
-                                      setLlmRunning(true)
-                                      props.onToast(`llama-server running ${m.name}`)
-                                    } else {
-                                      props.onToast(r.data?.error ?? "Install llama-server first")
-                                    }
-                                  }
-                                }}
-                              >
-                                {llmRunning() ? props.t("hub_stop") : props.t("hub_launch")}
-                              </button>
+                              {(() => {
+                                const isThisRunning = () => llmRunning() && llmActiveModelId() === m.id
+                                return (
+                                  <button
+                                    type="button"
+                                    class={`${glassClass(isThisRunning() ? "coral" : "blue", { button: true, ripple: true })} g-btn g-btn--sm`}
+                                    onClick={async () => {
+                                      if (isThisRunning()) {
+                                        const sr = await daemon.llmStop()
+                                        if (sr?.ok) {
+                                          setLlmRunning(false)
+                                          setLlmActiveModelId(null)
+                                          props.onToast("llama-server stopped")
+                                        } else {
+                                          props.onToast("Failed to stop llama-server")
+                                        }
+                                      } else {
+                                        const r = await daemon.llmStart(m.id)
+                                        if (r.ok && r.data?.ok) {
+                                          setLlmRunning(true)
+                                          setLlmActiveModelId(m.id)
+                                          props.onToast(`llama-server running ${m.name}`)
+                                        } else {
+                                          props.onToast(r.data?.error ?? "Install llama-server first")
+                                        }
+                                      }
+                                    }}
+                                  >
+                                    {isThisRunning() ? props.t("hub_stop") : props.t("hub_launch")}
+                                  </button>
+                                )
+                              })()}
                             </Show>
                             <Show
                               when={downloading()}
                               fallback={
-                                <button
-                                  type="button"
-                                  class={`${glassClass(installed() ? "green" : "mint", { button: true, ripple: true })} g-btn g-btn--sm`}
-                                  onClick={async () => {
-                                    const r = await daemon.modelDownload(m.id)
-                                    props.onToast(
-                                      r.ok
-                                        ? `Started SHA-256 download for ${m.name}`
-                                        : (r.data?.error ?? "Daemon offline"),
-                                    )
-                                  }}
+                                <Show
+                                  when={!installed()}
+                                  fallback={
+                                    <span class="sv-mini-tag is-green" title="Model is installed and verified on disk">
+                                      {props.t("hub_installed")}
+                                    </span>
+                                  }
                                 >
-                                  {installed() ? props.t("hub_installed") : `${props.t("hub_download")} ${m.sizeGb} GB`}
-                                </button>
+                                  <button
+                                    type="button"
+                                    class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                                    onClick={async () => {
+                                      const r = await daemon.modelDownload(m.id)
+                                      if (r.ok && r.data?.ok !== false) {
+                                        props.onToast(`Started SHA-256 download for ${m.name}`)
+                                      } else {
+                                        props.onToast(r.data?.error ?? "Daemon offline")
+                                      }
+                                    }}
+                                  >
+                                    {`${props.t("hub_download")} ${m.sizeGb} GB`}
+                                  </button>
+                                </Show>
                               }
                             >
                               <button
                                 type="button"
                                 class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
-                                onClick={() => void daemon.modelCancel(m.id)}
+                                onClick={async () => {
+                                  const cr = await daemon.modelCancel(m.id)
+                                  if (!cr?.ok) props.onToast(`Failed to cancel ${m.name}`)
+                                }}
                               >
                                 {props.t("hub_cancel")}
                               </button>
@@ -641,12 +695,21 @@ export function ComputeHubWorkspace(props: Props) {
                 <div class="sv-active-strip__item">
                   <span class="sv-hex-label">{props.t("hub_today_cost")}</span>
                   <div class="sv-row" style={{ gap: "6px" }}>
-                    <strong class="sv-mono" dir="ltr" style={{ "font-size": "13px" }}>
-                      {formatUsd(usage()?.cost_usd ?? 0)}
-                    </strong>
-                    <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
-                      ({usage()?.requests ?? 0} req)
-                    </span>
+                    <Show
+                      when={usage()}
+                      fallback={<span class="sv-muted sv-mono" style={{ "font-size": "12px" }}>—</span>}
+                    >
+                      {(u) => (
+                        <>
+                          <strong class="sv-mono" dir="ltr" style={{ "font-size": "13px" }}>
+                            {formatUsd(u().cost_usd)}
+                          </strong>
+                          <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
+                            ({u().requests} req)
+                          </span>
+                        </>
+                      )}
+                    </Show>
                     <Show when={budget()?.warning}>
                       <span class="sv-mini-tag is-amber">BUDGET</span>
                     </Show>
@@ -664,7 +727,8 @@ export function ComputeHubWorkspace(props: Props) {
           <div class="sv-panel__head" style={{ "flex-wrap": "wrap", gap: "10px" }}>
             <div>
               <h3 class="sv-panel__title">
-                {props.t("hub_vault_title")} ({allProviders().length})
+                {props.t("hub_vault_title")}
+                {!cloudLoading() && !cloudError() ? ` (${allProviders().length})` : ""}
               </h3>
               <p class="sv-muted">
                 <Show when={catalogMeta()} fallback={props.t("hub_vault_desc")}>
@@ -769,6 +833,35 @@ export function ComputeHubWorkspace(props: Props) {
             ))}
           </div>
 
+          <Show when={cloudError()}>
+            <div class="sv-alert-inline" role="alert" style={{ "margin-bottom": "10px" }}>
+              {cloudError()}
+              <button
+                type="button"
+                class="sv-link-btn"
+                style={{ "margin-inline-start": "8px" }}
+                onClick={() => void refreshCloudState()}
+              >
+                Retry
+              </button>
+            </div>
+          </Show>
+          <Show when={cloudLoading() && allProviders().length === 0 && !cloudError()}>
+            <p class="sv-muted" style={{ padding: "12px 2px" }}>{props.t("cpick_loading")}</p>
+          </Show>
+          <Show
+            when={
+              !cloudLoading() &&
+              !cloudError() &&
+              connectedProviders().length === 0 &&
+              customCatalogProviders().length === 0 &&
+              popularProviders().length === 0 &&
+              otherProviders().length === 0
+            }
+          >
+            <p class="sv-muted" style={{ padding: "12px 2px" }}>{props.t("cpick_empty")}</p>
+          </Show>
+
           {/* 1. Connected Providers */}
           <Show when={connectedProviders().length > 0}>
             <div class="sv-hex-section">
@@ -851,6 +944,7 @@ export function ComputeHubWorkspace(props: Props) {
           open={pickerRole() !== null}
           initialType={pickerRole() === "asr" ? "transcription" : "chat"}
           connectedProviderIds={connectedIdSet()}
+          forceConnectedOnly={pickerRole() === "fallback"}
           selectedKey={
             pickerRole() === "asr" && pipeCfg()
               ? `${pipeCfg()!.asr_provider_id}/${pipeCfg()!.asr_model}`

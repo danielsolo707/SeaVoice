@@ -102,11 +102,41 @@ $SileroDest = Join-Path $ModelsOut $SileroName
 Get-VerifiedFile -Urls $SileroUrls -Dest $SileroDest -ExpectedSha256 $SileroSha256 -ExpectedBytes $SileroBytes
 Write-Host "Verified Silero VAD: $SileroDest"
 
+function Write-DirShaManifest {
+  param([string]$Dir, [string]$ManifestPath)
+  $lines = Get-ChildItem -Path $Dir -File | Where-Object { $_.Name -ne (Split-Path -Leaf $ManifestPath) } | Sort-Object Name | ForEach-Object {
+    $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    "$h  $($_.Name)"
+  }
+  $lines | Set-Content -Encoding ASCII -Path $ManifestPath
+}
+
+function Test-DirShaManifest {
+  param([string]$Dir, [string]$ManifestPath)
+  if (-not (Test-Path $ManifestPath)) { return $false }
+  $lines = @(Get-Content -Path $ManifestPath | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+  if ($lines.Count -eq 0) { return $false }
+  foreach ($line in $lines) {
+    if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { return $false }
+    $expected = $Matches[1]
+    $file = Join-Path $Dir $Matches[2]
+    if (-not (Test-Path $file)) { return $false }
+    $actual = (Get-FileHash -Path $file -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+      Write-Warning "Cached runtime SHA-256 mismatch for $file (expected $expected, got $actual)"
+      return $false
+    }
+  }
+  return $true
+}
+
 # 2. llama-server (Windows Vulkan + CPU GGML backends) -> runtime/llama-server/
 $LlamaOut = Join-Path $OutDir "llama-server"
 $LlamaExe = Join-Path $LlamaOut "llama-server.exe"
 $LlamaStamp = Join-Path $LlamaOut ".runtime-version"
-$needLlama = $Force -or -not (Test-Path $LlamaExe) -or -not (Test-Path $LlamaStamp) -or ((Get-Content -Raw $LlamaStamp).Trim() -ne $LlamaTag)
+$LlamaManifest = Join-Path $LlamaOut ".sha256sums"
+$llamaCacheValid = (Test-Path $LlamaExe) -and (Test-Path $LlamaStamp) -and ((Get-Content -Raw $LlamaStamp).Trim() -eq $LlamaTag) -and (Test-DirShaManifest -Dir $LlamaOut -ManifestPath $LlamaManifest)
+$needLlama = $Force -or -not $llamaCacheValid
 
 if ($needLlama) {
   $LlamaZip = Join-Path $DownloadCache $LlamaZipName
@@ -134,6 +164,7 @@ if ($needLlama) {
     Copy-Item -Path $_.FullName -Destination (Join-Path $LlamaOut $_.Name) -Force
   }
   Set-Content -Encoding ASCII -NoNewline -Path $LlamaStamp -Value $LlamaTag
+  Write-DirShaManifest -Dir $LlamaOut -ManifestPath $LlamaManifest
   Remove-Item -Recurse -Force $ExtractTmp
 
   # Smoke-test the extracted binary immediately (`--version` writes to stderr on llama.cpp).
@@ -160,7 +191,9 @@ Write-Host "Verified WeSpeaker ResNet34-LM: $SpkDest"
 
 $OrtDll = Join-Path $DiarizeOut "onnxruntime.dll"
 $OrtStamp = Join-Path $DiarizeOut ".ort-version"
-$needOrt = $Force -or -not (Test-Path $OrtDll) -or -not (Test-Path $OrtStamp) -or ((Get-Content -Raw $OrtStamp).Trim() -ne $OrtDmlVer)
+$OrtManifest = Join-Path $DiarizeOut ".ort-sha256sums"
+$ortCacheValid = (Test-Path $OrtDll) -and (Test-Path $OrtStamp) -and ((Get-Content -Raw $OrtStamp).Trim() -eq $OrtDmlVer) -and (Test-DirShaManifest -Dir $DiarizeOut -ManifestPath $OrtManifest)
+$needOrt = $Force -or -not $ortCacheValid
 if ($needOrt) {
   $OrtNupkg = Join-Path $DownloadCache "ort-directml-$OrtDmlVer.zip"
   $expectedSha512B64 = $OrtDmlSha512B64
@@ -199,6 +232,7 @@ if ($needOrt) {
     Copy-Item -Path $_.FullName -Destination (Join-Path $DiarizeOut $_.Name) -Force
   }
   Set-Content -Encoding ASCII -NoNewline -Path $OrtStamp -Value $OrtDmlVer
+  Write-DirShaManifest -Dir $DiarizeOut -ManifestPath $OrtManifest
   Remove-Item -Recurse -Force $OrtTmp
   Write-Host "Verified ONNX Runtime DirectML ($OrtDmlVer): $OrtDll"
 } else {

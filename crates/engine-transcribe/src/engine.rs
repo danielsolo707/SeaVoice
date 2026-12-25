@@ -38,10 +38,53 @@ const RECLAIM_GRACE: Duration = Duration::from_millis(350);
 
 static INIT_BACKENDS_ONCE: Once = Once::new();
 
+#[cfg(windows)]
+pub fn is_vulkan_runtime_available() -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use std::sync::OnceLock;
+
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        unsafe extern "system" {
+            fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut std::ffi::c_void;
+            fn FreeLibrary(h_lib_module: *mut std::ffi::c_void) -> i32;
+        }
+        let name: Vec<u16> = std::ffi::OsStr::new("vulkan-1.dll")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `name` is NUL-terminated UTF-16; if loaded we immediately release it.
+        unsafe {
+            let handle = LoadLibraryW(name.as_ptr());
+            if !handle.is_null() {
+                FreeLibrary(handle);
+                true
+            } else {
+                false
+            }
+        }
+    })
+}
+
+#[cfg(not(windows))]
+pub fn is_vulkan_runtime_available() -> bool {
+    cfg!(feature = "vulkan")
+}
+
 fn ensure_backends_init() {
     INIT_BACKENDS_ONCE.call_once(|| {
         let _ = catch_unwind(|| {
-            let _ = transcribe_cpp::init_backends_default();
+            if is_vulkan_compiled() && !is_vulkan_runtime_available() {
+                tracing::warn!(
+                    "vulkan-1.dll not found — restricting transcribe.cpp to CPU backend"
+                );
+                let _ = transcribe_cpp::init_backends_with(
+                    None::<&Path>,
+                    transcribe_cpp::BackendMask::for_backend(Backend::Cpu),
+                );
+            } else {
+                let _ = transcribe_cpp::init_backends_default();
+            }
         });
     });
 }
@@ -754,6 +797,8 @@ impl TranscribeEngine {
             BackendPreference::Gpu => {
                 if !is_vulkan_compiled() {
                     Err("This binary was not built with Vulkan GPU support.".into())
+                } else if !is_vulkan_runtime_available() {
+                    Err("Vulkan loader (vulkan-1.dll) is not installed on this system. Install a GPU driver or switch Compute Device to Auto / CPU.".into())
                 } else {
                     try_backend(Backend::Vulkan, None)
                 }
@@ -763,6 +808,11 @@ impl TranscribeEngine {
                     try_backend(
                         Backend::Cpu,
                         Some("Binary built without Vulkan GPU support".into()),
+                    )
+                } else if !is_vulkan_runtime_available() {
+                    try_backend(
+                        Backend::Cpu,
+                        Some("vulkan-1.dll not found (no GPU driver) — running on CPU".into()),
                     )
                 } else {
                     match try_backend(Backend::Auto, None) {

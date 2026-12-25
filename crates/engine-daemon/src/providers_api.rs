@@ -546,7 +546,7 @@ pub(crate) async fn api_catalog_models_search(
     let custom_defs = st.vault_v2.list_custom_providers();
     let local_custom_ids: HashSet<String> = custom_defs
         .iter()
-        .filter(|cp| is_loopback_url(&cp.base_url) || is_local_provider_id(&cp.id))
+        .filter(|cp| is_loopback_url(&cp.base_url))
         .map(|cp| cp.id.clone())
         .collect();
     let conn_ids: HashSet<String> = st.vault_v2.connected_provider_ids().into_iter().collect();
@@ -1667,17 +1667,18 @@ fn record_usage_row(
 }
 
 /// Check Privacy Mode hard lock + Budget cap before calling any cloud provider.
+/// Locality is decided strictly by the resolved URL (never by provider ID alone),
+/// so a remote `base_url` configured under e.g. `ollama` cannot bypass Privacy Mode.
 pub(crate) fn check_route_allowed(
     st: &DaemonState,
     provider_id: &str,
     base_url: &str,
 ) -> Result<(), String> {
     let cfg = st.pipeline_cfg.lock().clone();
-    let is_local =
-        matches!(provider_id, "lmstudio" | "ollama" | "local-gguf") || is_loopback_url(base_url);
+    let is_local = is_loopback_url(base_url);
     if cfg.privacy_mode && !is_local {
         return Err(format!(
-            "Privacy Mode is enabled: blocked cloud request to '{provider_id}'"
+            "Privacy Mode is enabled: blocked cloud request to '{provider_id}' ({base_url})"
         ));
     }
     if !is_local && (cfg.budget_session_usd.is_some() || cfg.budget_daily_usd.is_some()) {
@@ -2352,4 +2353,26 @@ pub(crate) async fn execute_routed_text(
     }
 
     Err(last_err)
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn privacy_mode_blocks_local_provider_id_with_remote_base_url() {
+        let dir = std::env::temp_dir().join(format!("seavoice-priv-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = crate::DaemonState::new(Some(dir.join("priv.db")), false).expect("test state");
+        {
+            let mut cfg = st.pipeline_cfg.lock();
+            cfg.privacy_mode = true;
+        }
+        assert!(check_route_allowed(&st, "ollama", "https://example.com/v1").is_err());
+        assert!(check_route_allowed(&st, "lmstudio", "https://evil.example/v1").is_err());
+        assert!(check_route_allowed(&st, "local-gguf", "https://example.com/v1").is_err());
+        assert!(check_route_allowed(&st, "ollama", "http://127.0.0.1:11434/v1").is_ok());
+        assert!(check_route_allowed(&st, "lmstudio", "http://localhost:1234/v1").is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -13,7 +13,7 @@ import {
 import { lockBodyScroll } from "../../lib/scrollLock.js"
 import { GlassSelect } from "../GlassSelect.js"
 import { ProviderLogo } from "./ProviderLogo.js"
-import { formatContext, formatCostPair, modalityLabel } from "./format.js"
+import { formatContext, formatCostPair, isModelExplicitlyFree, modalityLabel } from "./format.js"
 
 type Step = "accounts" | "auth" | "oauth" | "models"
 
@@ -203,6 +203,8 @@ export function ProviderConnectDialog(props: Props) {
   const loadProviderModels = async (pid: string, accountId?: string | null) => {
     const seq = ++modelsSeq
     setModelsLoading(true)
+    setModels([])
+    setModelsTotal(0)
     try {
       let nextList: CatalogModelItem[] | null = null
       let nextTotal = 0
@@ -220,12 +222,16 @@ export function ProviderConnectDialog(props: Props) {
         if (r?.ok) {
           nextList = (r.models ?? []).filter((m) => m.status !== "deprecated")
           nextTotal = r.total ?? nextList.length
+        } else {
+          setFormError("Failed to load models from local daemon.")
         }
       }
       if (nextList) {
         setModels(nextList)
         setModelsTotal(nextTotal)
       }
+    } catch {
+      if (seq === modelsSeq) setFormError("Daemon unreachable while loading models.")
     } finally {
       if (seq === modelsSeq) setModelsLoading(false)
     }
@@ -312,13 +318,14 @@ export function ProviderConnectDialog(props: Props) {
         setAddingAccount(false)
       } else {
         setStep("auth")
-      }
-      if (det.accounts.length === 0) {
         prepareNewAccount(p)
       }
     } else {
+      setAccounts([])
+      setEnvDetected([])
       setStep("auth")
       prepareNewAccount(p)
+      setFormError("Unable to load provider details from daemon.")
     }
   }
 
@@ -327,12 +334,36 @@ export function ProviderConnectDialog(props: Props) {
       detailSeq++
       presetsSeq++
       modelsSeq++
+      setAccounts([])
+      setEnvDetected([])
+      setModels([])
+      setModelsTotal(0)
+      setApiKey("")
+      setBaseUrl("")
+      setLabel("")
+      setAuthHeaderMode("")
+      setSetupVars({})
+      setExtraHeadersText("")
+      setShowAdvanced(false)
       abortOauth()
       return
     }
     const p = props.provider
     // Synchronous scroll lock: released when open flips false or component unmounts.
     onCleanup(lockBodyScroll())
+    // Reset all per-provider state immediately so a previous provider's account/secret/models never flash.
+    setAccounts([])
+    setEnvDetected([])
+    setModels([])
+    setModelsTotal(0)
+    setStep(props.initialStep ?? "auth")
+    setLabel("")
+    setApiKey("")
+    setBaseUrl("")
+    setAuthHeaderMode("")
+    setSetupVars({})
+    setExtraHeadersText("")
+    setShowAdvanced(false)
     setTestReport(null)
     setFormError(null)
     setConfirmRemoveId(null)
@@ -909,7 +940,7 @@ export function ProviderConnectDialog(props: Props) {
                                 <input
                                   id={`sf-${f.key}`}
                                   dir="ltr"
-                                  type={f.key.includes("SECRET") || f.key.includes("TOKEN") ? "password" : "text"}
+                                  type={/(secret|token|password|credential|api[_-]?key)/i.test(f.key) ? "password" : "text"}
                                   class="sv-input sv-mono"
                                   placeholder={f.placeholder}
                                   value={setupVars()[f.key] ?? ""}
@@ -1156,9 +1187,16 @@ export function ProviderConnectDialog(props: Props) {
                               dir="ltr"
                               class="sv-input sv-mono"
                               style={{ flex: "1" }}
+                              aria-label={props.t("pc_oauth_paste_ph")}
                               placeholder={props.t("pc_oauth_paste_ph")}
                               value={oauthPasteUrl()}
                               onInput={(e) => setOauthPasteUrl(e.currentTarget.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && !busy()) {
+                                  e.preventDefault()
+                                  void submitOauthPaste()
+                                }
+                              }}
                             />
                             <button
                               type="button"
@@ -1254,6 +1292,7 @@ export function ProviderConnectDialog(props: Props) {
                         type="search"
                         class="sv-input sv-input--compact"
                         style={{ flex: "1", "min-width": "180px" }}
+                        aria-label={props.t("pc_models_search")}
                         placeholder={props.t("pc_models_search")}
                         value={modelQuery()}
                         onInput={(e) => setModelQuery(e.currentTarget.value)}
@@ -1288,7 +1327,7 @@ export function ProviderConnectDialog(props: Props) {
                                   <Show when={m.limit.context > 0}>
                                     <span class="sv-mini-tag">{formatContext(m.limit.context)}</span>
                                   </Show>
-                                  <span class={`sv-mini-tag ${m.cost.input === 0 && m.cost.output === 0 ? "is-green" : ""}`}>
+                                  <span class={`sv-mini-tag ${isModelExplicitlyFree(m) ? "is-green" : ""}`}>
                                     {formatCostPair(m)}
                                   </span>
                                   <Show when={m.reasoning.supported}>
@@ -1329,6 +1368,11 @@ export function ProviderConnectDialog(props: Props) {
                                   >
                                     {props.t("pc_add_fallback")}
                                   </button>
+                                </Show>
+                                <Show when={m.model_type === "speech" || m.model_type === "realtime"}>
+                                  <span class="sv-muted" style={{ "font-size": "11px" }}>
+                                    Catalog only
+                                  </span>
                                 </Show>
                               </div>
                             </div>

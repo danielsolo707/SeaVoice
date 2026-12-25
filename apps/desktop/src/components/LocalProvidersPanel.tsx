@@ -373,26 +373,6 @@ export function LocalProvidersPanel(props: Props) {
     }
   }
 
-  const restartGpuWorker = async () => {
-    setInlineError(null)
-    setBusyKey("worker-restart")
-    try {
-      props.onToast("Restarting GPU Worker to reclaim native RAM & VRAM...")
-      const r = await daemon.workerRestart()
-      await refresh(false)
-      if (r.ok && r.data?.ok) {
-        props.onToast("GPU Worker restarted cleanly")
-      } else {
-        setInlineError({
-          title: "GPU Worker restart failed",
-          detail: r.data?.error ?? "Could not restart worker",
-        })
-      }
-    } finally {
-      setBusyKey(null)
-    }
-  }
-
   const openPicker = (view: "compare" | "all") => {
     setPickerView(view)
     setPickerOpen(true)
@@ -400,7 +380,6 @@ export function LocalProvidersPanel(props: Props) {
 
   const lmProvider = () => providers().find((p) => p.id === "lmstudio")
   const otherProviders = () => providers().filter((p) => p.id !== "lmstudio")
-  const onlineOtherProviders = () => otherProviders().filter((p) => p.online || p.models.length > 0)
 
   const activeAsrId = () => pipeCfg()?.asr_model || "qwen3_asr06_b"
   const activeAsrMeta = createMemo(() => verifiedAsr().find((v) => v.id === activeAsrId()))
@@ -412,17 +391,6 @@ export function LocalProvidersPanel(props: Props) {
   const lmReady = () => Boolean(lmProvider()?.online)
   const loadedAsrList = () => workerStat()?.health?.loaded_models ?? []
   const activeAsrLoaded = () => loadedAsrList().some((x) => x.includes(activeAsrId()))
-
-  const vramTotalGb = () => {
-    const mb = workerStat()?.health?.vram_total_mb || hw()?.vram_total_mb || 0
-    return mb > 0 ? mb / 1024 : 0
-  }
-  const vramFreeGb = () => {
-    const mb = workerStat()?.health?.vram_free_mb || hw()?.vram_free_mb || 0
-    return mb > 0 ? mb / 1024 : 0
-  }
-  const vramUsedGb = () => Math.max(0, vramTotalGb() - vramFreeGb())
-  const vramPct = () => (vramTotalGb() > 0 ? Math.min(100, Math.round((vramUsedGb() / vramTotalGb()) * 100)) : 0)
 
   return (
     <div class="sv-hex-stack">
@@ -719,17 +687,13 @@ export function LocalProvidersPanel(props: Props) {
             class="sv-link-btn"
             onClick={() => setShowOtherServers((v) => !v)}
           >
-            {showOtherServers()
-              ? props.t("hub_hide")
-              : onlineOtherProviders().length > 0
-                ? `${onlineOtherProviders().length} ${props.t("loc_online_count")}`
-                : props.t("loc_configure_url")}
+            {showOtherServers() ? props.t("hub_hide") : props.t("loc_configure_url")}
           </button>
         </div>
 
-        <Show when={showOtherServers() || onlineOtherProviders().length > 0}>
+        <Show when={showOtherServers()}>
           <div class="sv-group-card">
-            <For each={showOtherServers() ? otherProviders() : onlineOtherProviders()}>
+            <For each={otherProviders()}>
               {(prov) => (
                 <div class="sv-list-row">
                   <div class="sv-list-row__main">
@@ -746,6 +710,7 @@ export function LocalProvidersPanel(props: Props) {
                           {(m) => (
                             <button
                               type="button"
+                              disabled={Boolean(busyKey())}
                               class={`sv-model-chip ${glassClass(
                                 pipeCfg()?.translation_provider_id === prov.id && pipeCfg()?.translation_model === m.id
                                   ? "mint"
@@ -773,10 +738,17 @@ export function LocalProvidersPanel(props: Props) {
                 <input
                   class="sv-input sv-mono"
                   dir="ltr"
+                  aria-label={props.t("loc_custom_ep_ph")}
                   style={{ flex: "1", "min-height": "34px", padding: "5px 10px", "text-align": "left" }}
                   placeholder={props.t("loc_custom_ep_ph")}
                   value={customUrl()}
                   onInput={(e) => setCustomUrl(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault()
+                      void refresh(true)
+                    }
+                  }}
                 />
                 <button
                   type="button"

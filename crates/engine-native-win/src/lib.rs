@@ -529,7 +529,12 @@ pub fn probe_local_hardware() -> HardwareProfile {
         }
     }
 
-    let has_vulkan = Path::new(r"C:\Windows\System32\vulkan-1.dll").is_file() || has_cuda;
+    let exe_vulkan = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("vulkan-1.dll")))
+        .is_some_and(|p| p.is_file());
+    let has_vulkan =
+        exe_vulkan || Path::new(r"C:\Windows\System32\vulkan-1.dll").is_file() || has_cuda;
     let vram_gb = vram_total_mb as f32 / 1024.0;
     let recommended_quant = if vram_gb >= 12.0 {
         "BF16"

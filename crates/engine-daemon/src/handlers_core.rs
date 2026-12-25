@@ -911,7 +911,14 @@ pub(crate) async fn api_live_stop(
         move || {
             stop_taken_handles_blocking(old_handles);
             if let Some(sid) = ended_sid {
-                let _ = st_c.store.lock().end_session(sid, unix_now());
+                let retain = st_c.pipeline_cfg.lock().retain_voiceprints;
+                let store = st_c.store.lock();
+                let _ = store.end_session(sid, unix_now());
+                if !retain {
+                    let _ = store.clear_session_voice_data(sid);
+                }
+                drop(store);
+                st_c.diarize_clusterer.lock().reset(None);
             }
             if !st_c.pipeline_cfg.lock().privacy_mode {
                 let lines = st_c.recent.lock().clone();
@@ -1225,7 +1232,12 @@ pub(crate) async fn api_session_voice_data_delete(
         return code.into_response();
     }
     match st.store.lock().clear_session_voice_data(id) {
-        Ok(deleted) => Json(json!({ "ok": true, "id": id, "prototypes_deleted": deleted })).into_response(),
+        Ok(deleted) => {
+            if st.capture.lock().active_session_id == Some(id) {
+                st.diarize_clusterer.lock().clear_prototypes_keep_ids();
+            }
+            Json(json!({ "ok": true, "id": id, "prototypes_deleted": deleted })).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": e.to_string() })),
@@ -1360,10 +1372,10 @@ pub(crate) async fn api_session_export(
     let fmt = p.format.unwrap_or_else(|| "md".into()).to_ascii_lowercase();
     let content = match fmt.as_str() {
         "srt" => render_srt_opts(&entries, include_speakers),
-        "ass" => render_ass(&title, &entries),
-        "vtt" => live_pro::export_entries_format(&entries, "vtt"),
-        "jsonl" => live_pro::export_entries_format(&entries, "jsonl"),
-        "txt" => live_pro::export_entries_format(&entries, "txt"),
+        "ass" => engine_storage::render_ass_opts(&title, &entries, include_speakers),
+        "vtt" => live_pro::export_entries_format_opts(&entries, "vtt", include_speakers),
+        "jsonl" => live_pro::export_entries_format_opts(&entries, "jsonl", include_speakers),
+        "txt" => live_pro::export_entries_format_opts(&entries, "txt", include_speakers),
         _ => render_markdown(&title, &entries, &chapters),
     };
     Json(json!({ "session_id": id, "format": fmt, "content": content })).into_response()

@@ -15,6 +15,7 @@ import {
 } from "@seavoice/sea-glass-kit"
 import { closeStalePartials, pruneExpiredCues, wrapCueText } from "@seavoice/protocol"
 import { parseSpeakerId, speakerColorSlot } from "./lib/speakers.js"
+import { STRINGS, isRtl, type LangCode } from "./i18n/index.js"
 import {
   DEFAULT_OVERLAY_PREFS,
   daemon,
@@ -44,9 +45,19 @@ interface LiveLine {
 }
 
 function FloatingOverlay() {
+  const initLangSaved = typeof localStorage !== "undefined" ? localStorage.getItem("seavoice_ui_lang") : null
+  const initOvLang: LangCode =
+    initLangSaved === "en" || initLangSaved === "fa" || initLangSaved === "zh" ? initLangSaved : "en"
+  const [uiLang, setUiLang] = createSignal<LangCode>(initOvLang)
+  const ot = (key: string, fallback: string) => STRINGS[uiLang()][key] ?? STRINGS.en[key] ?? fallback
+  if (typeof document !== "undefined") {
+    document.documentElement.lang = initOvLang
+    document.documentElement.dir = isRtl(initOvLang) ? "rtl" : "ltr"
+  }
   const [prefs, setPrefs] = createSignal<OverlayPrefs>({ ...DEFAULT_OVERLAY_PREFS })
   const [hovered, setHovered] = createSignal(false)
   const [editMode, setEditMode] = createSignal(false)
+  const barInteractive = () => hovered() || editMode() || prefs().overlay_style === "stream"
   const [silentHidden, setSilentHidden] = createSignal(false)
   const [listening, setListening] = createSignal(false)
   const [paused, setPaused] = createSignal(false)
@@ -484,6 +495,12 @@ function FloatingOverlay() {
     const onStorage = () => {
       const s = restoreSavedTheme()
       applyThemeIfChanged(s.theme, s.mode)
+      const nextLang = localStorage.getItem("seavoice_ui_lang")
+      if (nextLang === "en" || nextLang === "fa" || nextLang === "zh") {
+        setUiLang(nextLang)
+        document.documentElement.lang = nextLang
+        document.documentElement.dir = isRtl(nextLang) ? "rtl" : "ltr"
+      }
     }
 
     const onKey = (e: KeyboardEvent) => {
@@ -599,12 +616,13 @@ function FloatingOverlay() {
       {/* Whisper-quiet hover toolbar (always visible in Stream mode, edit mode, or on hover) */}
       <div
         class={`sv-movie-bar ${hovered() || editMode() || prefs().overlay_style === "stream" ? "is-shown" : ""}`}
+        aria-hidden={!(hovered() || editMode() || prefs().overlay_style === "stream")}
         data-tauri-drag-region
       >
         <div class="sv-movie-bar__drag" data-tauri-drag-region>
           <span class={`sv-status-dot ${listening() && paused() ? "is-paused" : listening() ? "is-live" : ""}`} />
           <span class="sv-movie-bar__title" data-tauri-drag-region>
-            {editMode() ? "Drag bar to move · Pull edges to resize · Esc" : "SeaVoice"}
+            {editMode() ? ot("ov_drag_hint", "Drag bar to move · Pull edges to resize · Esc") : "SeaVoice"}
           </span>
           <Show when={noticePill()}>
             {(msg) => (
@@ -618,14 +636,16 @@ function FloatingOverlay() {
         <div class="sv-movie-bar__actions" onDblClick={(e) => e.stopPropagation()}>
           <button
             type="button"
+            tabIndex={barInteractive() ? 0 : -1}
             class="sv-ov-pill"
-            title={listening() && !paused() ? "Pause listening (keeps session & models warm)" : listening() && paused() ? "Resume listening" : "Start listening"}
+            title={listening() && !paused() ? ot("live_pause", "Pause") : listening() && paused() ? ot("live_resume", "Resume") : ot("live_start", "Start listening")}
             onClick={() => void toggleListen()}
           >
             {listening() && !paused() ? "❚❚" : "▶"}
           </button>
           <button
             type="button"
+            tabIndex={barInteractive() ? 0 : -1}
             class="sv-ov-pill"
             title="Cycle visible lines (Both / Translation / Original)"
             onClick={cycleDisplayLines}
@@ -634,6 +654,7 @@ function FloatingOverlay() {
           </button>
           <button
             type="button"
+            tabIndex={barInteractive() ? 0 : -1}
             class="sv-ov-pill"
             title="Decrease font size"
             onClick={() => adjustFontSize(-2)}
@@ -642,6 +663,7 @@ function FloatingOverlay() {
           </button>
           <button
             type="button"
+            tabIndex={barInteractive() ? 0 : -1}
             class="sv-ov-pill"
             title="Increase font size"
             onClick={() => adjustFontSize(2)}
@@ -650,35 +672,39 @@ function FloatingOverlay() {
           </button>
           <button
             type="button"
+            tabIndex={barInteractive() ? 0 : -1}
             class={`sv-ov-pill ${editMode() ? "is-active" : ""}`}
             title="Move & resize overlay"
             aria-pressed={editMode()}
             onClick={() => void toggleEditMode()}
           >
-            {editMode() ? "Done" : "Edit"}
+            {editMode() ? ot("hub_done", "Done") : ot("hub_edit", "Edit")}
           </button>
           <button
             type="button"
+            tabIndex={barInteractive() ? 0 : -1}
             class="sv-ov-pill"
             title="Switch Cinema Bar / Glass Stream"
             onClick={() =>
               void updatePrefs({ overlay_style: prefs().overlay_style === "cinema" ? "stream" : "cinema" })
             }
           >
-            {prefs().overlay_style === "cinema" ? "Stream" : "Cinema"}
+            {prefs().overlay_style === "cinema" ? ot("ov_style_stream", "Stream") : ot("ov_style_cinema", "Cinema")}
           </button>
           <button
             type="button"
+            tabIndex={barInteractive() ? 0 : -1}
             class={`sv-ov-pill ${prefs().click_through ? "is-active" : ""}`}
-            title="Lock click-through over movies (unlock from tray or Settings)"
+            title={ot("ov_lock_hint", "Lock click-through over movies (unlock from tray or Settings)")}
             onClick={() => void updatePrefs({ click_through: !prefs().click_through })}
           >
-            {prefs().click_through ? "Locked" : "Lock"}
+            {prefs().click_through ? ot("ov_locked", "Locked") : ot("ov_lock", "Lock")}
           </button>
           <button
             type="button"
+            tabIndex={barInteractive() ? 0 : -1}
             class="sv-ov-pill"
-            title="Hide overlay"
+            title={ot("ov_hide", "Hide overlay")}
             onClick={() => void setTauriOverlayVisible(false)}
           >
             ×
@@ -692,9 +718,10 @@ function FloatingOverlay() {
           <Show when={latestLine()}>
             {(line) => {
               const sid = () => parseSpeakerId(line().speaker)
+              const isYou = () => line().speaker === "you"
               const accentStyle = () =>
                 sid() != null
-                  ? { "border-inline-start": `3px solid ${speakerColorSlot(sid()).accentVar}`, "padding-inline-start": "12px" }
+                  ? { "border-inline-start-color": speakerColorSlot(sid()).accentVar }
                   : undefined
               return (
               <div
@@ -702,6 +729,11 @@ function FloatingOverlay() {
                 style={accentStyle()}
                 data-tauri-drag-region
               >
+                <Show when={sid() != null || isYou()}>
+                  <div class="sv-speaker-label-chip" style={{ color: sid() != null ? speakerColorSlot(sid()).accentVar : undefined }}>
+                    {isYou() ? ot("spk_you", "You") : `${ot("spk_prefix", "Speaker")} ${sid()}`}
+                  </div>
+                </Show>
                 <Show when={showOriginal() && line().original}>
                   <For each={wrapped(line().original)}>
                     {(part) => (
@@ -743,10 +775,10 @@ function FloatingOverlay() {
               fallback={
                 <div class="sv-stream-empty">
                   {listening() && paused()
-                    ? "Paused · Press ▶ to resume instantly"
+                    ? ot("ov_paused_hint", "Paused · Press ▶ to resume instantly")
                     : listening()
-                      ? "Listening for speech…"
-                      : "Ready · Press ▶ to start live subtitles"}
+                      ? ot("ov_listening_hint", "Listening for speech…")
+                      : ot("ov_ready_hint", "Ready · Press ▶ to start live subtitles")}
                 </div>
               }
             >
@@ -755,6 +787,7 @@ function FloatingOverlay() {
                   {(line, idx) => {
                     const isLatest = () => idx() === visibleStreamLines().length - 1
                     const sid = () => parseSpeakerId(line.speaker)
+                    const isYou = () => line.speaker === "you"
                     return (
                       <article
                         class={`sv-stream-card ${isLatest() ? "is-latest" : ""} ${prefs().swap_order ? "is-swapped" : ""}`}
@@ -767,6 +800,11 @@ function FloatingOverlay() {
                         <Show when={showOriginal() && line.original}>
                           <div class="sv-stream-meta">
                             <span class="sv-stream-lang">{(line.lang || "AUTO").toUpperCase()}</span>
+                            <Show when={sid() != null || isYou()}>
+                              <span class="sv-speaker-label-chip" style={{ color: sid() != null ? speakerColorSlot(sid()).accentVar : undefined }}>
+                                {isYou() ? ot("spk_you", "You") : `${ot("spk_prefix", "Speaker")} ${sid()}`}
+                              </span>
+                            </Show>
                             <span class="sv-stream-orig sv-bidi" dir="auto" style={lineTextStyle(line, false)}>
                               <For each={wrapped(line.original)}>
                                 {(part) => <span class="sv-cue-line">{part}</span>}

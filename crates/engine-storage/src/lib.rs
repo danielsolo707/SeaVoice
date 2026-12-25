@@ -1320,6 +1320,14 @@ fn escape_ass_text(text: &str) -> String {
 /// Export dual-line styled ASS (SubStation Alpha v4+) subtitles with independent
 /// Original/Translation styles, non-overlapping centisecond timestamps, and RTL BiDi wrapping.
 pub fn render_ass(title: &str, entries: &[TranscriptEntry]) -> String {
+    render_ass_opts(title, entries, false)
+}
+
+pub fn render_ass_opts(
+    title: &str,
+    entries: &[TranscriptEntry],
+    include_speakers: bool,
+) -> String {
     let safe_title = if title.trim().is_empty() {
         "SeaVoice Subtitles"
     } else {
@@ -1355,18 +1363,29 @@ pub fn render_ass(title: &str, entries: &[TranscriptEntry]) -> String {
         }
         let s_ts = format_ass_ts(start);
         let e_ts = format_ass_ts(end);
+        let prefix = if include_speakers {
+            speaker_display_prefix(e).unwrap_or_default()
+        } else {
+            String::new()
+        };
         if !e.original.trim().is_empty() {
+            let orig_text = if e.translation.trim().is_empty() {
+                format!("{prefix}{}", e.original)
+            } else {
+                e.original.clone()
+            };
             out.push_str(&format!(
                 "Dialogue: 0,{s_ts},{e_ts},Original,{},0,0,0,,{}\n",
                 e.speaker,
-                escape_ass_text(&e.original)
+                escape_ass_text(&orig_text)
             ));
         }
         if !e.translation.trim().is_empty() {
+            let tr_text = format!("{prefix}{}", e.translation);
             out.push_str(&format!(
                 "Dialogue: 1,{s_ts},{e_ts},Translation,{},0,0,0,,{}\n",
                 e.speaker,
-                escape_ass_text(&e.translation)
+                escape_ass_text(&tr_text)
             ));
         }
     }

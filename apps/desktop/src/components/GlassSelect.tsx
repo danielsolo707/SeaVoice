@@ -214,6 +214,7 @@ export function GlassSelect(props: Props) {
         aria-label={props.ariaLabel}
         aria-haspopup="listbox"
         aria-expanded={open()}
+        aria-controls={open() && props.id ? `${props.id}-listbox` : undefined}
         class={`sv-gselect ${
           props.size === "sm"
             ? "sv-gselect--sm"
@@ -252,10 +253,14 @@ export function GlassSelect(props: Props) {
         <Portal>
           <div
             ref={menuRef}
+            id={props.id ? `${props.id}-listbox` : undefined}
             class={`${glassClass("white", { still: true })} sv-gselect-menu`}
             style={menuStyle()}
             role="listbox"
             aria-label={props.ariaLabel}
+            aria-activedescendant={
+              props.id && filtered().length > 0 ? `${props.id}-opt-${activeIdx()}` : undefined
+            }
           >
             <Show when={showSearch()}>
               <div class="sv-gselect-menu__search">
@@ -263,6 +268,7 @@ export function GlassSelect(props: Props) {
                   ref={searchRef}
                   type="search"
                   class="sv-gselect-menu__input"
+                  aria-label={props.searchPlaceholder ?? "Filter options"}
                   placeholder={props.searchPlaceholder ?? "Filter..."}
                   value={query()}
                   onInput={(e) => {
@@ -287,6 +293,7 @@ export function GlassSelect(props: Props) {
                   return (
                     <button
                       type="button"
+                      id={props.id ? `${props.id}-opt-${i()}` : undefined}
                       role="option"
                       aria-selected={isSelected()}
                       disabled={opt.disabled}

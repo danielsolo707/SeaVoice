@@ -348,6 +348,8 @@ export interface CatalogModelItem {
     reasoning?: number | null
     audio_input?: number | null
     audio_input_unit?: string | null
+    has_explicit_cost?: boolean
+    has_other_modality_cost?: boolean
     cache?: { read?: number | null; write?: number | null }
     promotion?: { factor: number; until: string } | null
   }
@@ -1027,7 +1029,7 @@ export const daemon = {
         method: "DELETE",
         headers: await authHeaders(),
       })
-      const data = (await r.json().catch(() => null)) as { ok: boolean; prototypes_deleted?: number } | null
+      const data = (await r.json().catch(() => null)) as { ok: boolean; prototypes_deleted?: number; error?: string } | null
       return { ok: r.ok && Boolean(data?.ok), status: r.status, data }
     } catch {
       return { ok: false, status: 0, data: null }
@@ -1080,7 +1082,7 @@ export const daemon = {
   ankiAdd: (req: { original: string; translation: string; deck?: string; model?: string; url?: string }) =>
     postJson<{ ok: boolean; note_id?: number; error?: string }>("/api/anki/add", req),
   pipelineGet: () => getJson<PipelineConfig>("/api/pipeline/config"),
-  pipelineSet: (cfg: PipelineConfig) => postJson<{ ok: boolean; config?: PipelineConfig }>("/api/pipeline/config", cfg),
+  pipelineSet: (cfg: PipelineConfig) => postJson<{ ok: boolean; config?: PipelineConfig; error?: string }>("/api/pipeline/config", cfg),
   modelsCatalog: () =>
     getJson<{ models: Array<{ id: string; installed: boolean; size_bytes: number }> }>("/api/models/catalog"),
   modelDownload: (model_id: string) =>

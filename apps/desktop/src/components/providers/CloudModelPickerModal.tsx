@@ -7,14 +7,17 @@ import {
   type ModelPrefRow,
 } from "../../lib/daemon.js"
 import { lockBodyScroll } from "../../lib/scrollLock.js"
+import { registerModalLayer } from "../../lib/focusTrap.js"
 import { ProviderLogo } from "./ProviderLogo.js"
-import { formatContext, formatCostPair, modalityLabel, splitHighlight } from "./format.js"
+import { formatContext, formatCostPair, isModelExplicitlyFree, modalityLabel, splitHighlight } from "./format.js"
 
 interface Props {
   open: boolean
   title?: string
   initialType?: "chat" | "transcription" | "speech" | "realtime" | "all"
   connectedProviderIds?: Set<string>
+  /** When true (e.g. Fallback picker), locks results strictly to connected providers only. */
+  forceConnectedOnly?: boolean
   selectedKey?: string
   t: (k: string) => string
   onClose: () => void
@@ -54,13 +57,16 @@ export function CloudModelPickerModal(props: Props) {
   const [showDeprecated, setShowDeprecated] = createSignal(false)
   const [showHidden, setShowHidden] = createSignal(false)
   const [loading, setLoading] = createSignal(false)
+  const [searchError, setSearchError] = createSignal<string | null>(null)
   const [results, setResults] = createSignal<CatalogModelItem[]>([])
   const [total, setTotal] = createSignal(0)
+  const effectiveConnectedOnly = () => Boolean(props.forceConnectedOnly) || connectedOnly()
   const [prefsMap, setPrefsMap] = createSignal<Record<string, ModelPrefRow>>({})
   const [activeIndex, setActiveIndex] = createSignal(0)
   const [variantChoice, setVariantChoice] = createSignal<Record<string, string>>({})
   const [limit, setLimit] = createSignal(80)
   let searchRef: HTMLInputElement | undefined
+  let cardRef: HTMLDivElement | undefined
   let debounceTimer: number | undefined
   let focusRaf: number | undefined
   let searchSeq = 0
@@ -113,7 +119,7 @@ export function CloudModelPickerModal(props: Props) {
     JSON.stringify([
       query().trim(),
       modality(),
-      connectedOnly(),
+      effectiveConnectedOnly(),
       freeOnly(),
       showDeprecated(),
       lim,
@@ -123,11 +129,12 @@ export function CloudModelPickerModal(props: Props) {
     const seq = ++searchSeq
     const q = query().trim()
     const tFilter = modality()
-    const connOnly = connectedOnly()
+    const connOnly = effectiveConnectedOnly()
     const free = freeOnly()
     const dep = showDeprecated()
     lastStartedKey = JSON.stringify([q, tFilter, connOnly, free, dep, lim])
     setLoading(true)
+    setSearchError(null)
     try {
       const res = await daemon.catalogSearchModels({
         q: q || undefined,
@@ -141,12 +148,22 @@ export function CloudModelPickerModal(props: Props) {
       })
       if (seq !== searchSeq) return
       if (res?.ok) {
-        const models = res.models ?? []
+        const raw = res.models ?? []
+        const models = props.forceConnectedOnly
+          ? raw.filter((m) => Boolean(props.connectedProviderIds?.has(m.provider_id)))
+          : raw
         setResults(models)
-        setTotal(res.total ?? models.length)
+        setTotal(props.forceConnectedOnly ? models.length : (res.total ?? models.length))
+      } else {
+        setResults([])
+        setTotal(0)
+        setSearchError("Failed to load models from local daemon.")
       }
     } catch {
-      // Keep the previous results when a search request fails.
+      if (seq !== searchSeq) return
+      setResults([])
+      setTotal(0)
+      setSearchError("Failed to reach local daemon while searching models.")
     } finally {
       if (seq === searchSeq) setLoading(false)
     }
@@ -202,6 +219,9 @@ export function CloudModelPickerModal(props: Props) {
       pickEpoch++
       modalSession++
       setLoading(false)
+      setResults([])
+      setTotal(0)
+      setSearchError(null)
       return
     }
     onCleanup(lockBodyScroll())
@@ -210,7 +230,11 @@ export function CloudModelPickerModal(props: Props) {
       pickEpoch++
       pickInFlight = false
       setModality(props.initialType ?? "chat")
+      setConnectedOnly(Boolean(props.forceConnectedOnly))
       setQuery("")
+      setResults([])
+      setTotal(0)
+      setSearchError(null)
       setActiveIndex(0)
       setLimit(80)
       void loadPrefs()
@@ -331,6 +355,15 @@ export function CloudModelPickerModal(props: Props) {
 
   const pickItem = async (m: CatalogModelItem) => {
     if (pickInFlight) return
+    const isConnected = Boolean(props.connectedProviderIds?.has(m.provider_id))
+    // Never allow selecting a disconnected provider's model via row click or Enter.
+    if (props.connectedProviderIds && !isConnected) {
+      if (props.onConnectProvider) {
+        props.onClose()
+        props.onConnectProvider(m.provider_id)
+      }
+      return
+    }
     pickInFlight = true
     const session = modalSession
     const epoch = pickEpoch
@@ -362,19 +395,19 @@ export function CloudModelPickerModal(props: Props) {
 
   createEffect(() => {
     if (!props.open) return
+    onCleanup(registerModalLayer(() => cardRef, () => props.onClose()))
     const onWinKey = (e: KeyboardEvent) => {
       const items = visibleItems()
-      if (e.key === "Escape") {
-        e.preventDefault()
-        e.stopImmediatePropagation()
-        props.onClose()
-      } else if (e.key === "ArrowDown") {
+      if (e.key === "ArrowDown") {
         e.preventDefault()
         setActiveIndex((i) => Math.min(Math.max(0, items.length - 1), i + 1))
       } else if (e.key === "ArrowUp") {
         e.preventDefault()
         setActiveIndex((i) => Math.max(0, i - 1))
       } else if (e.key === "Enter") {
+        const target = e.target as HTMLElement | null
+        if (target && target.closest("button, a, select, summary")) return
+        if (loading() || searchError()) return
         const idx = Math.min(Math.max(0, activeIndex()), items.length - 1)
         if (items[idx]) {
           e.preventDefault()
@@ -398,7 +431,7 @@ export function CloudModelPickerModal(props: Props) {
             if (e.target === e.currentTarget) props.onClose()
           }}
         >
-          <div class={`${glassClass("white", { still: true })} sv-cpick-modal`}>
+          <div ref={cardRef} class={`${glassClass("white", { still: true })} sv-cpick-modal`}>
             <header class="sv-pmodal__head">
               <div>
                 <h2 class="sv-pmodal__title">{props.title || props.t("cpick_title")}</h2>
@@ -433,10 +466,15 @@ export function CloudModelPickerModal(props: Props) {
                 type="search"
                 class="sv-input"
                 dir="ltr"
+                aria-label={props.t("cpick_search_ph")}
+                aria-controls="sv-cpick-listbox"
+                aria-activedescendant={visibleItems().length > 0 ? `sv-cpick-opt-${activeIndex()}` : undefined}
                 placeholder={props.t("cpick_search_ph")}
                 value={query()}
                 onInput={(e) => {
                   setQuery(e.currentTarget.value)
+                  setResults([])
+                  setTotal(0)
                   setActiveIndex(0)
                 }}
               />
@@ -451,6 +489,8 @@ export function CloudModelPickerModal(props: Props) {
                         class={`sv-pill-btn ${modality() === mod.id ? "is-active" : ""}`}
                         onClick={() => {
                           setModality(mod.id)
+                          setResults([])
+                          setTotal(0)
                           setActiveIndex(0)
                         }}
                       >
@@ -462,13 +502,19 @@ export function CloudModelPickerModal(props: Props) {
                 <div class="sv-row" style={{ gap: "6px", "flex-wrap": "wrap" }}>
                   <button
                     type="button"
-                    class={`sv-pill-btn ${connectedOnly() ? "is-active" : ""}`}
+                    disabled={Boolean(props.forceConnectedOnly)}
+                    title={props.forceConnectedOnly ? "Fallback models must be connected APIs" : undefined}
+                    class={`sv-pill-btn ${effectiveConnectedOnly() ? "is-active" : ""}`}
                     onClick={() => {
+                      if (props.forceConnectedOnly) return
                       setConnectedOnly((v) => !v)
+                      setResults([])
+                      setTotal(0)
                       setActiveIndex(0)
                     }}
                   >
                     {props.t("cpick_connected_only")}
+                    {props.forceConnectedOnly ? " (locked)" : ""}
                   </button>
                   <button
                     type="button"
@@ -504,12 +550,29 @@ export function CloudModelPickerModal(props: Props) {
               </div>
             </div>
 
-            <div class="sv-cpick__list" role="listbox">
-              <Show when={loading() && visibleItems().length === 0}>
+            <div id="sv-cpick-listbox" class="sv-cpick__list" role="listbox">
+              <Show when={searchError()}>
+                <div class="sv-alert-inline" role="alert" style={{ margin: "8px 10px" }}>
+                  {searchError()}
+                  <button
+                    type="button"
+                    class="sv-link-btn"
+                    style={{ "margin-inline-start": "8px" }}
+                    onClick={() => void runSearch(limit())}
+                  >
+                    Retry
+                  </button>
+                </div>
+              </Show>
+              <Show when={!searchError() && loading()}>
                 <div class="sv-cpick__empty">{props.t("cpick_loading")}</div>
               </Show>
-              <Show when={!loading() && visibleItems().length === 0}>
-                <div class="sv-cpick__empty">{props.t("cpick_empty")}</div>
+              <Show when={!searchError() && !loading() && visibleItems().length === 0}>
+                <div class="sv-cpick__empty">
+                  {props.forceConnectedOnly && (props.connectedProviderIds?.size ?? 0) === 0
+                    ? "Connect a provider API key first to add it as a fallback model."
+                    : props.t("cpick_empty")}
+                </div>
               </Show>
 
               <For each={visibleItems()}>
@@ -523,8 +586,7 @@ export function CloudModelPickerModal(props: Props) {
                     return i > 0 ? sectionLabelFor(visibleItems()[i - 1]) : null
                   }
                   const curLabel = () => sectionLabelFor(m)
-                  const isFree = () =>
-                    (m.cost.input ?? 0) <= 0 && (m.cost.output ?? 0) <= 0 && (m.cost.audio_input ?? 0) <= 0
+                  const isFree = () => isModelExplicitlyFree(m)
 
                   return (
                     <>
@@ -532,6 +594,7 @@ export function CloudModelPickerModal(props: Props) {
                         <div class="sv-cpick__section">{curLabel()}</div>
                       </Show>
                       <div
+                        id={`sv-cpick-opt-${idx()}`}
                         role="option"
                         aria-selected={activeIndex() === idx()}
                         class={`sv-cpick__row ${activeIndex() === idx() ? "is-active" : ""} ${isSelected() ? "is-current" : ""}`}

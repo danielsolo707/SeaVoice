@@ -3,6 +3,7 @@ import { Portal } from "solid-js/web"
 import { glassClass } from "@seavoice/sea-glass-kit"
 import { daemon, type CatalogProviderItem, type PipelineConfig, type VerifyReport } from "../lib/daemon.js"
 import { lockBodyScroll } from "../lib/scrollLock.js"
+import { registerModalLayer } from "../lib/focusTrap.js"
 import { GlassSelect } from "./GlassSelect.js"
 import { ProviderLogo } from "./providers/ProviderLogo.js"
 
@@ -44,6 +45,7 @@ export function FirstRunWizard(props: Props) {
   const [localState, setLocalState] = createSignal<"idle" | "checking" | "online" | "offline">("idle")
 
   let selectSeq = 0
+  let wizardCardRef: HTMLDivElement | undefined
   const cloudAccounts = new Map<string, string>()
 
   const responseErrorText = (data: unknown): string => {
@@ -60,6 +62,7 @@ export function FirstRunWizard(props: Props) {
 
   onMount(async () => {
     onCleanup(lockBodyScroll())
+    onCleanup(registerModalLayer(() => wizardCardRef, () => skip()))
     const cat = await daemon.catalogProviders({ modality: "chat", limit: 40 })
     if (cat?.ok && cat.providers.length > 0) {
       const top = [...cat.providers]
@@ -227,7 +230,7 @@ export function FirstRunWizard(props: Props) {
   return (
     <Portal>
       <div class="sv-splash-backdrop" role="dialog" aria-modal="true" aria-label={props.t("wizard_title")}>
-        <div class={`${glassClass("white", { still: true })} sv-splash-card`}>
+        <div ref={wizardCardRef} class={`${glassClass("white", { still: true })} sv-splash-card`}>
           <div class="sv-splash-head">
             <div class={`${glassClass("mint", { still: true })} sv-splash-logo`} aria-hidden="true">
               SV
@@ -330,7 +333,10 @@ export function FirstRunWizard(props: Props) {
                 autocomplete="off"
                 placeholder={props.t("wizard_api_key_ph")}
                 value={apiKey()}
-                onInput={(e) => setApiKey(e.currentTarget.value)}
+                onInput={(e) => {
+                  setApiKey(e.currentTarget.value)
+                  setVerifyReport(null)
+                }}
               />
             </div>
             <div class="sv-field">
@@ -340,7 +346,10 @@ export function FirstRunWizard(props: Props) {
                 dir="ltr"
                 class="sv-input sv-mono"
                 value={defaultModel()}
-                onInput={(e) => setDefaultModel(e.currentTarget.value)}
+                onInput={(e) => {
+                  setDefaultModel(e.currentTarget.value)
+                  setVerifyReport(null)
+                }}
               />
             </div>
             <Show when={verifyReport()?.ok}>
@@ -358,7 +367,7 @@ export function FirstRunWizard(props: Props) {
 
           <Show when={error()}>
             {(err) => (
-              <div class={`${glassClass("coral", { still: true })} sv-inline-error`}>
+              <div role="alert" class={`${glassClass("coral", { still: true })} sv-inline-error`}>
                 <div class="sv-inline-error__body">
                   <p class="sv-muted" style={{ margin: 0, "font-size": "12.5px" }}>
                     {err()}

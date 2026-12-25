@@ -22,8 +22,8 @@ pub use catalog::{
 };
 pub use download::{download_catalog_model, download_silero_vad, DownloadEvent, DownloadStage};
 pub use engine::{
-    available_devices, is_vulkan_compiled, BackendPreference, EngineStatus, SileroVadEngine,
-    TranscribeEngine, TranscribeOutput,
+    available_devices, is_vulkan_compiled, is_vulkan_runtime_available, BackendPreference,
+    EngineStatus, SileroVadEngine, TranscribeEngine, TranscribeOutput,
 };
 pub use found_and_custom::{
     delete_custom_model, import_custom_model_file, list_custom_models, scan_found_models,
