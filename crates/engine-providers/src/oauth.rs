@@ -1074,6 +1074,7 @@ async fn start_device_inner(
             aid,
             device_code,
             poll_delay_ms,
+            poll_padding_ms,
             expires_in_secs,
             device_headers,
         )
@@ -1081,6 +1082,68 @@ async fn start_device_inner(
     });
 
     Ok(status_obj)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DevicePollOutcome {
+    Token,
+    Pending,
+    SlowDown { next_delay_ms: u64 },
+    Fail(String),
+}
+
+/// Classify a device-token polling response.
+/// GitHub returns HTTP 200 OK with `{"error":"authorization_pending"}` (and
+/// `slow_down` / `access_denied` / `expired_token`), whereas RFC 8628 uses HTTP 400.
+/// Always inspect a non-empty JSON `error` field before treating HTTP 2xx as a token.
+fn classify_device_poll_response(
+    status: reqwest::StatusCode,
+    v: &Value,
+    delay_ms: u64,
+    poll_padding_ms: u64,
+) -> DevicePollOutcome {
+    if let Some(err) = v
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match err {
+            "authorization_pending" => DevicePollOutcome::Pending,
+            "slow_down" => {
+                let next_delay_ms = match v.get("interval").and_then(Value::as_u64).filter(|&s| s > 0) {
+                    Some(secs) => secs
+                        .saturating_mul(1_000)
+                        .saturating_add(poll_padding_ms)
+                        .max(delay_ms.saturating_add(5_000)),
+                    None => delay_ms.saturating_add(5_000),
+                };
+                DevicePollOutcome::SlowDown { next_delay_ms }
+            }
+            "access_denied" | "expired_token" => {
+                DevicePollOutcome::Fail(format!("Device sign-in {err}"))
+            }
+            _ => {
+                let desc = v["error_description"].as_str().unwrap_or("");
+                let fallback = v.to_string();
+                let detail = if desc.is_empty() { &fallback } else { desc };
+                DevicePollOutcome::Fail(format!(
+                    "Device token exchange HTTP {status}: {}",
+                    crate::secret::redact_and_truncate(detail, 256)
+                ))
+            }
+        };
+    }
+    if status.is_success() {
+        return DevicePollOutcome::Token;
+    }
+    let desc = v["error_description"].as_str().unwrap_or("");
+    let fallback = v.to_string();
+    let detail = if desc.is_empty() { &fallback } else { desc };
+    DevicePollOutcome::Fail(format!(
+        "Device token exchange HTTP {status}: {}",
+        crate::secret::redact_and_truncate(detail, 256)
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1091,6 +1154,7 @@ async fn device_poll_task(
     aid: String,
     device_code: String,
     initial_delay_ms: u64,
+    poll_padding_ms: u64,
     expires_in_secs: u64,
     device_headers: Vec<(String, String)>,
 ) {
@@ -1160,71 +1224,57 @@ async fn device_poll_task(
         };
         let status = resp.status();
         let v: Value = resp.json().await.unwrap_or(Value::Null);
-        if status.is_success() {
-            match token_data_from_response(&v, rec.response_field, rec.label.as_deref()) {
-                Ok(token) => {
-                    // Do not persist a token if the attempt was cancelled while the
-                    // token request was in flight.
-                    let still_active = attempts
-                        .lock()
-                        .get(&aid)
-                        .is_some_and(|r| !r.cancelled && r.status.state == "pending");
-                    if !still_active {
-                        return;
-                    }
-                    let headers: HashMap<String, String> = rec.account_extra_headers.into_iter().collect();
-                    match vault.save_oauth_account_with_meta(
-                        &rec.provider_id,
-                        rec.label.as_deref(),
-                        &token,
-                        rec.account_base_url.as_deref(),
-                        (!headers.is_empty()).then_some(&headers),
-                    ) {
-                        Ok(acc) => {
-                            let outcome = {
-                                let mut map = attempts.lock();
-                                match map.get_mut(&aid) {
-                                    Some(r) if !r.cancelled && r.status.state == "pending" => {
-                                        r.status.state = "complete".into();
-                                        r.status.account_id = Some(acc.id.clone());
-                                        true
-                                    }
-                                    _ => false,
-                                }
-                            };
-                            if !outcome {
-                                let _ = vault.remove_account(&acc.id);
-                            }
+        match classify_device_poll_response(status, &v, delay_ms, poll_padding_ms) {
+            DevicePollOutcome::Token => {
+                match token_data_from_response(&v, rec.response_field, rec.label.as_deref()) {
+                    Ok(token) => {
+                        // Do not persist a token if the attempt was cancelled while the
+                        // token request was in flight.
+                        let still_active = attempts
+                            .lock()
+                            .get(&aid)
+                            .is_some_and(|r| !r.cancelled && r.status.state == "pending");
+                        if !still_active {
+                            return;
                         }
-                        Err(e) => fail_attempt(&attempts, &aid, &e),
+                        let headers: HashMap<String, String> =
+                            rec.account_extra_headers.into_iter().collect();
+                        match vault.save_oauth_account_with_meta(
+                            &rec.provider_id,
+                            rec.label.as_deref(),
+                            &token,
+                            rec.account_base_url.as_deref(),
+                            (!headers.is_empty()).then_some(&headers),
+                        ) {
+                            Ok(acc) => {
+                                let outcome = {
+                                    let mut map = attempts.lock();
+                                    match map.get_mut(&aid) {
+                                        Some(r) if !r.cancelled && r.status.state == "pending" => {
+                                            r.status.state = "complete".into();
+                                            r.status.account_id = Some(acc.id.clone());
+                                            true
+                                        }
+                                        _ => false,
+                                    }
+                                };
+                                if !outcome {
+                                    let _ = vault.remove_account(&acc.id);
+                                }
+                            }
+                            Err(e) => fail_attempt(&attempts, &aid, &e),
+                        }
                     }
+                    Err(e) => fail_attempt(&attempts, &aid, &e),
                 }
-                Err(e) => fail_attempt(&attempts, &aid, &e),
-            }
-            return;
-        }
-        let err = v["error"].as_str().unwrap_or("").to_string();
-        match err.as_str() {
-            "authorization_pending" => {}
-            "slow_down" => {
-                delay_ms = delay_ms.saturating_add(5_000);
-            }
-            "access_denied" | "expired_token" => {
-                fail_attempt(&attempts, &aid, &format!("Device sign-in {err}"));
                 return;
             }
-            _ => {
-                let desc = v["error_description"].as_str().unwrap_or("");
-                let fallback = v.to_string();
-                let detail = if desc.is_empty() { &fallback } else { desc };
-                fail_attempt(
-                    &attempts,
-                    &aid,
-                    &format!(
-                        "Device token exchange HTTP {status}: {}",
-                        crate::secret::redact_and_truncate(detail, 256)
-                    ),
-                );
+            DevicePollOutcome::Pending => {}
+            DevicePollOutcome::SlowDown { next_delay_ms } => {
+                delay_ms = next_delay_ms;
+            }
+            DevicePollOutcome::Fail(msg) => {
+                fail_attempt(&attempts, &aid, &msg);
                 return;
             }
         }
@@ -1292,6 +1342,155 @@ mod tests {
         assert_eq!(presets[0].token_url.as_deref(), Some("https://github.com/login/oauth/access_token"));
         let full = find_preset("github-copilot", "device").unwrap();
         assert_eq!(full.client_id.as_deref(), Some("Ov23li8tweQw6odWQebz"));
+    }
+
+    #[test]
+    fn device_poll_handles_github_http_200_errors_and_rfc8628() {
+        let ok = reqwest::StatusCode::OK;
+        let bad = reqwest::StatusCode::BAD_REQUEST;
+
+        // GitHub returns HTTP 200 OK for pending/slow_down/denied/expired.
+        assert_eq!(
+            classify_device_poll_response(
+                ok,
+                &json!({"error": "authorization_pending", "error_description": "The authorization request is still pending."}),
+                8_000,
+                3_000,
+            ),
+            DevicePollOutcome::Pending
+        );
+        assert_eq!(
+            classify_device_poll_response(
+                ok,
+                &json!({"error": "slow_down", "interval": 15}),
+                8_000,
+                3_000,
+            ),
+            DevicePollOutcome::SlowDown { next_delay_ms: 18_000 }
+        );
+        assert_eq!(
+            classify_device_poll_response(ok, &json!({"error": "slow_down"}), 8_000, 3_000),
+            DevicePollOutcome::SlowDown { next_delay_ms: 13_000 }
+        );
+        assert_eq!(
+            classify_device_poll_response(ok, &json!({"error": "access_denied"}), 8_000, 3_000),
+            DevicePollOutcome::Fail("Device sign-in access_denied".into())
+        );
+        assert_eq!(
+            classify_device_poll_response(ok, &json!({"error": "expired_token"}), 8_000, 3_000),
+            DevicePollOutcome::Fail("Device sign-in expired_token".into())
+        );
+        match classify_device_poll_response(
+            ok,
+            &json!({"error": "incorrect_device_code", "error_description": "The device_code provided is not valid."}),
+            8_000,
+            3_000,
+        ) {
+            DevicePollOutcome::Fail(msg) => {
+                assert!(msg.contains("incorrect_device_code") || msg.contains("not valid"), "unexpected: {msg}");
+                assert!(!msg.contains("empty 'access_token'"), "unexpected: {msg}");
+            }
+            other => panic!("expected Fail, got {other:?}"),
+        }
+
+        // RFC 8628 HTTP 400 and successful token response.
+        assert_eq!(
+            classify_device_poll_response(bad, &json!({"error": "authorization_pending"}), 8_000, 3_000),
+            DevicePollOutcome::Pending
+        );
+        assert_eq!(
+            classify_device_poll_response(
+                ok,
+                &json!({"access_token": "ghu_test_123", "token_type": "bearer", "scope": "read:user"}),
+                8_000,
+                3_000,
+            ),
+            DevicePollOutcome::Token
+        );
+    }
+
+    #[tokio::test]
+    async fn device_poll_task_keeps_polling_after_http_200_authorization_pending() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for body in [
+                r#"{"error":"authorization_pending","error_description":"The authorization request is still pending."}"#,
+                r#"{"access_token":"ghu_mock_token","token_type":"bearer","scope":"read:user"}"#,
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(resp.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!(
+            "seavoice_oauth_poll_test_{}",
+            hex::encode(os_random_bytes(6).unwrap())
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let vault = Arc::new(VaultV2::open(&tmp));
+        let attempts = Arc::new(Mutex::new(HashMap::new()));
+        let aid = "oauth_test_poll".to_string();
+        attempts.lock().insert(
+            aid.clone(),
+            AttemptRecord {
+                status: OAuthAttemptStatus {
+                    attempt_id: aid.clone(),
+                    provider_id: "github-copilot".into(),
+                    state: "pending".into(),
+                    authorize_url: "https://github.com/login/device".into(),
+                    user_code: Some("1234-5678".into()),
+                    redirect_uri: None,
+                    error: None,
+                    account_id: None,
+                },
+                provider_id: "github-copilot".into(),
+                token_url: format!("http://{addr}/login/oauth/access_token"),
+                client_id: "Ov23li8tweQw6odWQebz".into(),
+                verifier: String::new(),
+                csrf_state: String::new(),
+                redirect_uri: String::new(),
+                label: Some("GitHub Test".into()),
+                cancelled: false,
+                token_encoding: TokenEncoding::Form,
+                token_extra_fields: vec![],
+                token_headers: vec![("Accept".into(), "application/json".into())],
+                response_field: TokenResponseField::AccessToken,
+                account_base_url: Some("https://api.githubcopilot.com".into()),
+                account_extra_headers: vec![],
+                cancel_notify: Arc::new(tokio::sync::Notify::new()),
+                created_at: Instant::now(),
+            },
+        );
+
+        device_poll_task(
+            attempts.clone(),
+            vault.clone(),
+            reqwest::Client::new(),
+            aid.clone(),
+            "dev_code_123".into(),
+            10,
+            0,
+            30,
+            vec![("Accept".into(), "application/json".into())],
+        )
+        .await;
+
+        server.await.unwrap();
+        let final_status = attempts.lock().get(&aid).unwrap().status.clone();
+        assert_eq!(final_status.state, "complete", "unexpected status: {final_status:?}");
+        assert!(final_status.account_id.is_some());
+        let acc_id = final_status.account_id.unwrap();
+        let cred = vault.get_account_credential(&acc_id).unwrap();
+        assert_eq!(cred.oauth.unwrap().access, "ghu_mock_token");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
