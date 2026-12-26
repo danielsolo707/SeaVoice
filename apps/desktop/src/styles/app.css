@@ -3546,3 +3546,166 @@ html:has(.sv-overlay-body) {
     flex-basis: calc(100% - 44px);
   }
 }
+
+/* ==========================================================================
+   ComfyUI-Style Local Model Download Manager & Settings About View
+   100% Sea Glass design tokens (zero hardcoded hex colors).
+   ========================================================================== */
+
+.sv-dm-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 18px;
+  background: color-mix(in srgb, var(--sg-white-a) 62%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 11%, transparent);
+}
+
+.sv-dm-stats {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  flex-wrap: wrap;
+}
+
+.sv-dm-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sv-dm-stat strong {
+  font-size: 15px;
+  line-height: 1.2;
+}
+
+.sv-dm-live-count {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--sg-amber-a) 72%, transparent);
+  color: var(--sg-amber-i);
+}
+
+.sv-dm-url-box {
+  border-color: color-mix(in srgb, var(--sg-handle) 45%, transparent);
+}
+
+.sv-dm-row.is-loaded {
+  background: color-mix(in srgb, var(--sg-mint-a) 28%, transparent);
+}
+
+.sv-mini-tag.is-blue {
+  background: color-mix(in srgb, var(--sg-blue-a) 72%, transparent);
+  color: var(--sg-blue-i);
+}
+
+.sv-mini-tag.is-teal {
+  background: color-mix(in srgb, var(--sg-mint-a) 68%, transparent);
+  color: var(--sg-mint-i);
+}
+
+/* Settings → About SeaVoice */
+.sv-about-hero {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 16px 18px;
+  border-radius: 22px;
+}
+
+.sv-about-hero__mark {
+  width: 56px;
+  height: 56px;
+  flex: none;
+  border-radius: 18px;
+  display: grid;
+  place-items: center;
+  font-size: 20px;
+  font-weight: 900;
+  letter-spacing: -0.04em;
+}
+
+.sv-about-hero__main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sv-about-hero__title {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 850;
+  letter-spacing: -0.02em;
+}
+
+.sv-about-hero__desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  opacity: 0.88;
+}
+
+.sv-about-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 14px;
+  padding: 12px 14px;
+}
+
+.sv-about-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.sv-about-kv span {
+  font-size: 11px;
+}
+
+.sv-about-kv strong {
+  font-size: 12.5px;
+  word-break: break-word;
+}
+
+.sv-about-credits-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px;
+  padding: 12px 14px;
+}
+
+.sv-about-credit {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--sg-white-a) 45%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 8%, transparent);
+}
+
+.sv-about-credit strong {
+  font-size: 12.5px;
+}
+
+.sv-about-credit span {
+  font-size: 11px;
+}
+
+@media (max-width: 640px) {
+  .sv-about-hero {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+  .sv-about-kv-grid,
+  .sv-about-credits-grid {
+    grid-template-columns: 1fr;
+  }
+}

@@ -48,6 +48,7 @@ export function CustomProviderModal(props: Props) {
   const [authMode, setAuthMode] = createSignal("bearer")
   const [apiKey, setApiKey] = createSignal("")
   const [extraHeadersText, setExtraHeadersText] = createSignal("")
+  const [extraBodyText, setExtraBodyText] = createSignal("")
   const [models, setModels] = createSignal<CustomModelDef[]>([])
   const [newModelId, setNewModelId] = createSignal("")
   const [busy, setBusy] = createSignal(false)
@@ -74,6 +75,7 @@ export function CustomProviderModal(props: Props) {
     setExtraHeadersText(
       ed ? Object.entries(ed.extra_headers ?? {}).map(([k, v]) => `${k}: ${v}`).join("\n") : "",
     )
+    setExtraBodyText(ed?.extra_body && Object.keys(ed.extra_body).length ? JSON.stringify(ed.extra_body, null, 2) : "")
     setModels(ed?.models ? [...ed.models] : [])
     setNewModelId("")
     setError(null)
@@ -101,6 +103,22 @@ export function CustomProviderModal(props: Props) {
       if (k && v) out[k] = v
     }
     return out
+  }
+
+  const parseExtraBody = (): Record<string, unknown> | null => {
+    const raw = extraBodyText().trim()
+    if (!raw) return {}
+    try {
+      const parsed = JSON.parse(raw)
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        setError("Extra request body must be a JSON object")
+        return null
+      }
+      return parsed as Record<string, unknown>
+    } catch {
+      setError("Extra request body is not valid JSON")
+      return null
+    }
   }
 
   const fetchModels = async () => {
@@ -158,6 +176,8 @@ export function CustomProviderModal(props: Props) {
       setError("Name and Base URL are required")
       return
     }
+    const extraBody = parseExtraBody()
+    if (!extraBody) return
     setBusy(true)
     setError(null)
     try {
@@ -169,6 +189,7 @@ export function CustomProviderModal(props: Props) {
         base_url: baseUrl().trim(),
         auth_header_mode: authMode(),
         extra_headers: parseHeaders(),
+        extra_body: extraBody,
         models: models(),
       }
       const res = existingId
@@ -361,6 +382,10 @@ export function CustomProviderModal(props: Props) {
               <div class="sv-field">
                 <label for="cp-hdrs">{props.t("cp_extra_headers")}</label>
                 <textarea id="cp-hdrs" dir="ltr" rows={2} class="sv-input sv-mono" placeholder="X-Custom-Header: value" value={extraHeadersText()} onInput={(e) => setExtraHeadersText(e.currentTarget.value)} />
+              </div>
+              <div class="sv-field">
+                <label for="cp-body">{props.t("cp_extra_body")}</label>
+                <textarea id="cp-body" dir="ltr" rows={2} class="sv-input sv-mono" placeholder='{"reasoning": {"effort": "none"}}' value={extraBodyText()} onInput={(e) => setExtraBodyText(e.currentTarget.value)} />
               </div>
 
               <div class="sv-row" style={{ "justify-content": "space-between", gap: "8px", "flex-wrap": "wrap" }}>

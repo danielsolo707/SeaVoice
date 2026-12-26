@@ -147,6 +147,7 @@ pub struct LiveCaptureHandles {
     pub paused: bool,
     pub last_loopback_device: Option<String>,
     pub last_mic_device: Option<String>,
+    pub last_include_loopback: bool,
     pub last_include_mic: bool,
     pub last_vad_mode: String,
     pub last_mode: String,
@@ -399,6 +400,8 @@ pub struct DaemonState {
     pub lmstudio_model_loaded_by_us: Mutex<Option<String>>,
     /// Serializes LM Studio load/unload calls so concurrent clicks never race.
     pub lmstudio_op_lock: tokio::sync::Mutex<()>,
+    /// Serializes built-in `llama-server` (`local-gguf`) start/switch calls.
+    pub llm_op_lock: tokio::sync::Mutex<()>,
     pub shutting_down: AtomicBool,
     pub translation_cache: Mutex<LruTranslationCache>,
     pub live_reset_gen: AtomicU64,
@@ -546,6 +549,7 @@ impl DaemonState {
                 paused: false,
                 last_loopback_device: None,
                 last_mic_device: None,
+                last_include_loopback: true,
                 last_include_mic: false,
                 last_vad_mode: "auto".into(),
                 last_mode: "live".into(),
@@ -564,6 +568,7 @@ impl DaemonState {
             lmstudio_server_started_by_us: AtomicBool::new(false),
             lmstudio_model_loaded_by_us: Mutex::new(None),
             lmstudio_op_lock: tokio::sync::Mutex::new(()),
+            llm_op_lock: tokio::sync::Mutex::new(()),
             shutting_down: AtomicBool::new(false),
             translation_cache: Mutex::new(LruTranslationCache::new(256)),
             live_reset_gen: AtomicU64::new(0),
@@ -1054,14 +1059,45 @@ async fn run_live_pipeline_inner(state: Arc<DaemonState>) {
             c.custom_prompt.clone(),
         )
     };
+    let mut pending_batch: VecDeque<CapturedSegment> = VecDeque::new();
     loop {
-        match rx.recv().await {
-            Ok(seg) => {
-                state.watchdog.heartbeat("pipeline", "healthy");
+        let next_seg = if let Some(queued) = pending_batch.pop_front() {
+            Ok(queued)
+        } else {
+            rx.recv().await
+        };
+        match next_seg {
+            Ok(mut seg) => {
+                // Coalesce immediately available queued segments so stale partial snapshots
+                // never create a multi-second ASR backlog while preserving EVERY finalized
+                // segment in strict order.
+                loop {
+                    match rx.try_recv() {
+                        Ok(newer) => pending_batch.push_back(newer),
+                        Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
+                            tracing::warn!(
+                                "Live ASR pipeline lagged and dropped {skipped} audio segment(s)"
+                            );
+                            hyp_them.reset();
+                            hyp_you.reset();
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if seg.partial {
+                    let superseded = pending_batch
+                        .iter()
+                        .any(|later| later.channel == seg.channel);
+                    if superseded {
+                        continue;
+                    }
+                }
                 // Drop stale partial segments queued right before a Pause.
                 if seg.partial && state.is_live_paused() {
                     continue;
                 }
+                state.watchdog.heartbeat("pipeline", "healthy");
                 let cur_gen = state.live_reset_gen.load(Ordering::Relaxed);
                 let (cur_src, cur_tgt, cur_preset, cur_custom) = {
                     let c = state.pipeline_cfg.lock();
@@ -1091,6 +1127,10 @@ async fn run_live_pipeline_inner(state: Arc<DaemonState>) {
                     last_preset = cur_preset;
                     last_custom = cur_custom;
                     context_pairs.lock().clear();
+                }
+                // Ensure quiet microphone segments are gently normalized before VAD/ASR.
+                if seg.channel == SpeakerChannel::You {
+                    engine_audio::normalize_mic_segment(&mut seg.samples);
                 }
                 process_captured_segment(
                     state.clone(),
@@ -1340,6 +1380,12 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/models/verify", get(api_models_verify))
         .route("/api/models/repair", post(api_models_repair))
         .route("/api/models/found", get(api_models_found))
+        .route("/api/models/manager", get(api_models_manager))
+        .route("/api/models/local/{id}", delete(api_models_delete_local))
+        .route("/api/models/download-url", post(api_models_download_url))
+        .route("/api/models/import-llm", post(api_models_import_llm))
+        .route("/api/models/open-folder", post(api_models_open_folder))
+        .route("/api/models/clean-partials", post(api_models_clean_partials))
         .route("/api/models/add-file", post(api_models_add_file))
         .route("/api/models/custom/{id}", delete(api_models_delete_custom))
         .route("/api/system/prereqs", get(api_system_prereqs))
@@ -1440,21 +1486,48 @@ pub fn toggle_live_capture_quick(st: &DaemonState) -> bool {
         return !next_paused;
     }
 
-    if let Ok(sess) = CaptureSession::start(
-        cap.last_loopback_device.clone(),
-        SpeakerChannel::Them,
-        cap.last_energy_threshold.max(0.001),
-        if cap.last_vad_mode == "fixed" {
-            MaxSpeechMode::Fixed
-        } else {
-            MaxSpeechMode::Auto
-        },
-        st.telemetry_tx.clone(),
-        st.segment_tx.clone(),
-    ) {
-        cap.loopback = Some(sess);
+    let vad_mode = if cap.last_vad_mode == "fixed" {
+        MaxSpeechMode::Fixed
+    } else {
+        MaxSpeechMode::Auto
+    };
+    let thresh = cap.last_energy_threshold.max(0.001);
+    let mut started_any = false;
+
+    if cap.last_include_loopback || !cap.last_include_mic {
+        if let Ok(sess) = CaptureSession::start(
+            cap.last_loopback_device.clone(),
+            SpeakerChannel::Them,
+            thresh,
+            vad_mode,
+            st.telemetry_tx.clone(),
+            st.segment_tx.clone(),
+        ) {
+            cap.loopback = Some(sess);
+            cap.capture_mode = "wasapi-loopback".into();
+            started_any = true;
+            st.watchdog.heartbeat("audio_loopback", "healthy");
+        }
+    }
+    if cap.last_include_mic {
+        if let Ok(sess) = CaptureSession::start(
+            cap.last_mic_device.clone(),
+            SpeakerChannel::You,
+            thresh.min(0.0045),
+            vad_mode,
+            st.telemetry_tx.clone(),
+            st.segment_tx.clone(),
+        ) {
+            cap.mic = Some(sess);
+            if !started_any {
+                cap.capture_mode = "mic-only".into();
+            }
+            started_any = true;
+            st.watchdog.heartbeat("audio_mic", "healthy");
+        }
+    }
+    if started_any {
         cap.paused = false;
-        cap.capture_mode = "wasapi-loopback".into();
         if cap.active_session_id.is_none() {
             if let Ok(sid) = st
                 .store
@@ -1465,7 +1538,6 @@ pub fn toggle_live_capture_quick(st: &DaemonState) -> bool {
             }
         }
         st.live_state_seq.fetch_add(1, Ordering::SeqCst);
-        st.watchdog.heartbeat("audio_loopback", "healthy");
         true
     } else {
         false
@@ -2627,6 +2699,337 @@ mod tests {
         st.shutdown_all();
         assert!(st.shutting_down.load(Ordering::SeqCst));
         drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "loads real local Hy-MT3-7B GGUF via bundled llama-server on GPU"]
+    async fn live_local_gguf_hy_mt3_loads_on_vulkan_and_translates() {
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let gguf = PathBuf::from(&local_app)
+            .join("SeaVoice")
+            .join("models")
+            .join("gguf")
+            .join("hy-mt3-7b")
+            .join("Hy-MT3-7B-Q4_K_M.gguf");
+        if !gguf.is_file() {
+            eprintln!("Skipping: {} not found", gguf.display());
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "seavoice_live_gguf_e2e_{}_{}",
+            std::process::id(),
+            unix_now() as u64
+        ));
+        let st = DaemonState::new(Some(dir.join("e2e.db")), false).unwrap();
+        let size = std::fs::metadata(&gguf).unwrap().len();
+        st.models
+            .record_installed(InstalledModelRecord {
+                id: "hy-mt3-7b".into(),
+                category: "translation".into(),
+                runtime: "llama-server".into(),
+                quant: "Q4_K_M".into(),
+                file_path: gguf.to_string_lossy().into_owned(),
+                sha256: "e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9".into(),
+                size_bytes: size,
+            })
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(st.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(75))
+            .build()
+            .unwrap();
+        let tok = st.auth_token.clone();
+
+        // 1) /api/local/providers must surface hy-mt3-7b under local-gguf even BEFORE starting llama-server!
+        let provs: Value = client
+            .get(format!("http://{addr}/api/local/providers"))
+            .header(DAEMON_TOKEN_HEADER, &tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let lg = provs["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "local-gguf")
+            .expect("local-gguf missing");
+        assert!(
+            lg["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["id"] == "hy-mt3-7b"),
+            "hy-mt3-7b not listed under local-gguf: {lg}"
+        );
+
+        // 2) Connect local-gguf -> auto-starts llama-server on discrete Vulkan GPU and waits for /health!
+        let conn: Value = client
+            .post(format!("http://{addr}/api/local/providers/connect"))
+            .header(DAEMON_TOKEN_HEADER, &tok)
+            .json(&json!({
+                "provider_id": "local-gguf",
+                "model": "hy-mt3-7b",
+                "auto_load": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        eprintln!("CONNECT local-gguf => {conn}");
+        assert_eq!(conn["ok"].as_bool(), Some(true), "connect failed: {conn}");
+        assert_eq!(conn["loaded"].as_bool(), Some(true));
+
+        // 3) /api/providers/test for local-gguf must pass!
+        let test_res: Value = client
+            .post(format!("http://{addr}/api/providers/test"))
+            .header(DAEMON_TOKEN_HEADER, &tok)
+            .json(&json!({
+                "provider_id": "local-gguf",
+                "model_id": "hy-mt3-7b",
+                "model_type": "chat"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        eprintln!("TEST local-gguf => {test_res}");
+        assert_eq!(test_res["ok"].as_bool(), Some(true), "provider test failed: {test_res}");
+
+        // 4) /api/translate English -> Persian through Hy-MT3-7B!
+        let tr: Value = client
+            .post(format!("http://{addr}/api/translate"))
+            .header(DAEMON_TOKEN_HEADER, &tok)
+            .json(&json!({
+                "provider_id": "local-gguf",
+                "model": "hy-mt3-7b",
+                "text": "Good morning everyone, welcome to the live meeting!",
+                "source_lang": "en",
+                "target_lang": "fa"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        eprintln!("TRANSLATE Hy-MT3-7B => {tr}");
+        assert_eq!(tr["ok"].as_bool(), Some(true), "translate failed: {tr}");
+        let out_txt = tr["translation"].as_str().unwrap_or("");
+        assert!(!out_txt.trim().is_empty(), "empty translation");
+
+        // 5) Clean stop!
+        let stop_res: Value = client
+            .post(format!("http://{addr}/api/llm/stop"))
+            .header(DAEMON_TOKEN_HEADER, &tok)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stop_res["stopped"].as_bool(), Some(true));
+
+        srv.abort();
+        st.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn download_manager_endpoints_enforce_auth_ssrf_and_manage_local_ggufs() {
+        let dir = std::env::temp_dir().join(format!(
+            "seavoice_dl_mgr_{}_{}",
+            std::process::id(),
+            unix_now() as u64
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = DaemonState::new(Some(dir.join("mgr.db")), false).unwrap();
+
+        // Create a valid fake GGUF file + an orphaned .part file inside temp dir.
+        let fake_gguf = dir.join("my-custom-q4_k_m.gguf");
+        std::fs::write(&fake_gguf, b"GGUF\x03\x00\x00\x00dummy-payload").unwrap();
+        let bad_file = dir.join("not-gguf.gguf");
+        std::fs::write(&bad_file, b"<html>404</html>").unwrap();
+        let part_dir = st.models.root().join("gguf").join("orphan");
+        std::fs::create_dir_all(&part_dir).unwrap();
+        std::fs::write(part_dir.join("broken.part"), b"partial-bytes-12345").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(st.clone());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let tok = st.auth_token.clone();
+
+        // 1) /api/models/manager requires daemon token!
+        let unauth = client
+            .get(format!("http://{addr}/api/models/manager"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2) SSRF & loopback URLs must be rejected on /api/models/download-url!
+        for evil in [
+            "http://169.254.169.254/latest/meta-data/model.gguf",
+            "http://127.0.0.1:8787/model.gguf",
+            "file:///C:/Windows/win.ini",
+        ] {
+            let r = client
+                .post(format!("http://{addr}/api/models/download-url"))
+                .header(DAEMON_TOKEN_HEADER, &tok)
+                .json(&json!({ "url": evil }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "must reject {evil}");
+        }
+
+        // 3) Import non-GGUF must be rejected; valid GGUF must register cleanly!
+        let bad_imp = client
+            .post(format!("http://{addr}/api/models/import-llm"))
+            .header(DAEMON_TOKEN_HEADER, &tok)
+            .json(&json!({ "path": bad_file.to_string_lossy() }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_imp.status(), StatusCode::BAD_REQUEST);
+
+        let good_imp: Value = client
+            .post(format!("http://{addr}/api/models/import-llm"))
+            .header(DAEMON_TOKEN_HEADER, &tok)
+            .json(&json!({ "path": fake_gguf.to_string_lossy() }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(good_imp["ok"].as_bool(), Some(true));
+        let imported_id = good_imp["model"]["id"].as_str().unwrap().to_string();
+        assert_eq!(good_imp["model"]["quant"].as_str(), Some("Q4_K_M"));
+
+        // 4) /api/models/manager lists the imported custom GGUF + built-in catalog models!
+        let mgr: Value = client
+            .get(format!("http://{addr}/api/models/manager"))
+            .header(DAEMON_TOKEN_HEADER, &tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(mgr["ok"].as_bool(), Some(true));
+        let items = mgr["items"].as_array().unwrap();
+        assert!(items.iter().any(|x| x["id"] == imported_id && x["status"] == "installed"));
+        assert!(items.iter().any(|x| x["id"] == "hy-mt3-7b"));
+        assert!(items.iter().any(|x| x["category"] == "asr"));
+
+        // 5) Clean partials frees our orphan .part file!
+        let cleaned: Value = client
+            .post(format!("http://{addr}/api/models/clean-partials"))
+            .header(DAEMON_TOKEN_HEADER, &tok)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(cleaned["ok"].as_bool(), Some(true));
+        assert_eq!(cleaned["removed"].as_u64(), Some(1));
+        assert!(cleaned["freed_bytes"].as_u64().unwrap() > 0);
+
+        // 6) Delete imported local GGUF cleanly removes file & manifest record!
+        let del: Value = client
+            .delete(format!("http://{addr}/api/models/local/{imported_id}"))
+            .header(DAEMON_TOKEN_HEADER, &tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(del["ok"].as_bool(), Some(true));
+        assert!(!fake_gguf.exists());
+
+        srv.abort();
+        st.shutdown_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn room_translate_after_session_stop_never_self_deadlocks() {
+        let dir = std::env::temp_dir().join(format!(
+            "seavoice_room_deadlock_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = DaemonState::new(Some(dir.join("room.db")), false).unwrap();
+        let tok = st.auth_token.clone();
+        let room_tok = st.room_token.clone();
+        let app = build_router(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        // Populate a session with a persisted entry, then clear recent & active_session_id (mimicking post-stop + >200 lines)
+        {
+            let sid = st.store.lock().new_session("Test", "live", 1.0).unwrap();
+            let _ = st.store.lock().add_entry(sid, 1.0, 1.0, "them", "en", "Hello world", "سلام");
+            st.capture.lock().active_session_id = None;
+            st.recent.lock().clear();
+        }
+
+        // Lookup a missing line id when active_session_id == None (used to self-deadlock on st.recent.lock())
+        let resp = client
+            .get(format!("http://{addr}/api/room/translate?id=999999&lang=fa&token={room_tok}"))
+            .header(DAEMON_TOKEN_HEADER, &tok)
+            .send()
+            .await
+            .expect("must return promptly without self-deadlock");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Daemon must still answer /api/state immediately (st.recent not wedged)
+        let state_resp = client
+            .get(format!("http://{addr}/api/state"))
+            .header(DAEMON_TOKEN_HEADER, &tok)
+            .send()
+            .await
+            .expect("api_state must respond after room_translate");
+        assert_eq!(state_resp.status(), StatusCode::OK);
+
+        srv.abort();
+        st.shutdown_all();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

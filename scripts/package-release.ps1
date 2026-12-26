@@ -3,7 +3,7 @@
   Package SeaVoice optimized Windows x64 portable release bundle (desktop + CLI).
 #>
 param(
-  [string]$Version = "0.3.2",
+  [string]$Version = "0.3.3",
   [ValidateSet("vulkan", "cpu")]
   [string]$Backend = "vulkan",
   [string]$RuntimeDir = "",

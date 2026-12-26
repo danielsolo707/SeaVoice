@@ -1011,6 +1011,38 @@ fn has_header_ci(headers: &BTreeMap<String, String>, name: &str) -> bool {
     headers.keys().any(|k| k.eq_ignore_ascii_case(name))
 }
 
+fn local_openai_route_spec(
+    pid: &str,
+    model_id: String,
+    base_url: String,
+    auth_header_mode: Option<String>,
+    extra_headers: BTreeMap<String, String>,
+    variant: Option<String>,
+) -> RouteSpec {
+    RouteSpec {
+        provider_id: pid.to_string(),
+        model_id,
+        protocol: "chat-completions".into(),
+        base_url,
+        path: None,
+        compat: Default::default(),
+        temperature_allowed: true,
+        reasoning: Default::default(),
+        variant,
+        service_tier: None,
+        auth_header_mode: auth_header_mode.unwrap_or_else(|| {
+            if pid == "local-gguf" {
+                "none".into()
+            } else {
+                "bearer".into()
+            }
+        }),
+        extra_headers,
+        extra_body: Default::default(),
+        unresolved_vars: vec![],
+    }
+}
+
 /// Normalize OAuth inference routing for providers whose OAuth token cannot be sent
 /// verbatim to the standard public API endpoint:
 /// - `openai` / `openai-codex` / `openai-chatgpt` OAuth -> `chatgpt.com/backend-api/codex`
@@ -1290,7 +1322,7 @@ pub(crate) async fn api_provider_test(
         .or_else(|| matches!(pid.as_str(), "cartesia" | "elevenlabs").then_some(ModelType::Speech))
         .unwrap_or(ModelType::Chat);
 
-    let model_id = req
+    let mut model_id = req
         .model_id
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
@@ -1308,6 +1340,23 @@ pub(crate) async fn api_provider_test(
         .or_else(|| st.catalog.default_model_for(&pid, mt))
         .unwrap_or_default();
 
+    let mut local_gguf_live_url: Option<String> = None;
+    if pid == "local-gguf" && override_base.is_none() {
+        match crate::ensure_local_gguf_ready_and_loaded(&st, &model_id).await {
+            Ok((live_url, clean_id, _, _)) => {
+                local_gguf_live_url = Some(live_url);
+                model_id = clean_id;
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let mut route = if let Some(cp) = custom_def {
         RouteSpec {
             provider_id: cp.id,
@@ -1322,8 +1371,22 @@ pub(crate) async fn api_provider_test(
             service_tier: None,
             auth_header_mode: req.auth_header_mode.unwrap_or(cp.auth_header_mode),
             extra_headers,
+            extra_body: cp.extra_body.clone(),
             unresolved_vars: vec![],
         }
+    } else if pid == "local-gguf" {
+        let base = override_base
+            .map(String::from)
+            .or(local_gguf_live_url)
+            .unwrap_or_else(|| crate::default_base_url("local-gguf").to_string());
+        local_openai_route_spec(
+            &pid,
+            model_id,
+            base,
+            req.auth_header_mode.clone(),
+            extra_headers,
+            None,
+        )
     } else {
         match st.catalog.resolve_route(
             &pid,
@@ -1344,11 +1407,32 @@ pub(crate) async fn api_provider_test(
                 .as_deref()
                 .or_else(|| stored.as_ref().and_then(|s| s.auth_header_mode.as_deref())),
             &setup_vars,
-            extra_headers,
+            extra_headers.clone(),
             None,
             None,
         ) {
             Ok(r) => r,
+            Err(_) if matches!(pid.as_str(), "lmstudio" | "ollama" | "openai-compatible") => {
+                let base = override_base
+                    .map(String::from)
+                    .or_else(|| stored.as_ref().and_then(|s| s.base_url.clone()))
+                    .or_else(|| {
+                        st.vault
+                            .get_provider(&pid)
+                            .ok()
+                            .flatten()
+                            .and_then(|c| c.base_url)
+                    })
+                    .unwrap_or_else(|| crate::default_base_url(&pid).to_string());
+                local_openai_route_spec(
+                    &pid,
+                    model_id,
+                    base,
+                    req.auth_header_mode.clone(),
+                    extra_headers,
+                    None,
+                )
+            }
             Err(e) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -1891,9 +1975,8 @@ pub(crate) async fn api_usage_summary(
         .lock()
         .usage_total_cost(range_since_epoch(Some("today")), None)
         .unwrap_or(0.0);
-    let session_usd = q
-        .session_id
-        .or_else(|| st.capture.lock().active_session_id)
+    let active_sid = q.session_id.or_else(|| st.capture.lock().active_session_id);
+    let session_usd = active_sid
         .and_then(|sid| st.store.lock().usage_total_cost(0.0, Some(sid)).ok())
         .unwrap_or(0.0);
     let budget = evaluate_budget(
@@ -2015,10 +2098,8 @@ pub(crate) fn check_route_allowed(
             .lock()
             .usage_total_cost(range_since_epoch(Some("today")), None)
             .unwrap_or(0.0);
-        let session_usd = st
-            .capture
-            .lock()
-            .active_session_id
+        let active_sid = st.capture.lock().active_session_id;
+        let session_usd = active_sid
             .and_then(|sid| st.store.lock().usage_total_cost(0.0, Some(sid)).ok())
             .unwrap_or(0.0);
         let budget = evaluate_budget(
@@ -2113,10 +2194,14 @@ pub(crate) async fn execute_routed_text(
         });
     }
 
-    let model_id = if !model_ref.model_id.trim().is_empty() {
+    let mut model_id = if !model_ref.model_id.trim().is_empty() {
         model_ref.model_id.clone()
     } else if let Some(cp) = &custom_def {
         cp.models.first().map(|m| m.id.clone()).unwrap_or_default()
+    } else if pid == "local-gguf" {
+        crate::resolve_local_gguf_model(st, "")
+            .map(|r| r.id)
+            .unwrap_or_default()
     } else {
         candidates[0]
             .default_models
@@ -2126,6 +2211,16 @@ pub(crate) async fn execute_routed_text(
             .ok_or_else(|| {
                 format!("No default model found for provider '{pid}'; pick a model explicitly.")
             })?
+    };
+
+    // Auto-start & verify bundled `llama-server` when routing to `local-gguf`!
+    let auto_local_gguf_url = if pid == "local-gguf" && override_base_url.is_none() {
+        let (live_url, clean_id, _, _) =
+            crate::ensure_local_gguf_ready_and_loaded(st, &model_id).await?;
+        model_id = clean_id;
+        Some(live_url)
+    } else {
+        None
     };
 
     let cat_model = st.catalog.get_model(&pid, &model_id);
@@ -2162,14 +2257,22 @@ pub(crate) async fn execute_routed_text(
     let max_tries = candidates.len().min(4);
     for mut cred in candidates.into_iter().take(max_tries) {
         let local_llm_url = if pid == "local-gguf" {
-            st.llm_mgr.lock().base_url()
+            auto_local_gguf_url
+                .clone()
+                .or_else(|| st.llm_mgr.lock().base_url())
         } else {
             None
         };
         let eff_base_override = override_base_url
             .filter(|s| !s.trim().is_empty())
             .or(local_llm_url.as_deref())
-            .or(cred.base_url.as_deref());
+            .or_else(|| {
+                if pid == "local-gguf" {
+                    None
+                } else {
+                    cred.base_url.as_deref()
+                }
+            });
         let mut extra_headers = custom_def
             .as_ref()
             .map(|c| c.extra_headers.clone())
@@ -2195,10 +2298,23 @@ pub(crate) async fn execute_routed_text(
                 service_tier: None,
                 auth_header_mode: cp.auth_header_mode.clone(),
                 extra_headers,
+                extra_body: cp.extra_body.clone(),
                 unresolved_vars: vec![],
             }
+        } else if pid == "local-gguf" {
+            let base = eff_base_override
+                .map(String::from)
+                .unwrap_or_else(|| crate::default_base_url("local-gguf").to_string());
+            local_openai_route_spec(
+                &pid,
+                model_id.clone(),
+                base,
+                cred.auth_header_mode.clone(),
+                extra_headers,
+                resolved_variant.as_ref().map(|v| v.id.clone()),
+            )
         } else {
-            st.catalog.resolve_route(
+            match st.catalog.resolve_route(
                 &pid,
                 &model_id,
                 &[
@@ -2212,10 +2328,33 @@ pub(crate) async fn execute_routed_text(
                 eff_base_override,
                 cred.auth_header_mode.as_deref(),
                 &cred.setup_vars,
-                extra_headers,
+                extra_headers.clone(),
                 resolved_variant.as_ref().map(|v| v.id.clone()),
                 None,
-            )?
+            ) {
+                Ok(r) => r,
+                Err(_) if matches!(pid.as_str(), "lmstudio" | "ollama" | "openai-compatible") => {
+                    let base = eff_base_override
+                        .map(String::from)
+                        .or_else(|| {
+                            st.vault
+                                .get_provider(&pid)
+                                .ok()
+                                .flatten()
+                                .and_then(|c| c.base_url)
+                        })
+                        .unwrap_or_else(|| crate::default_base_url(&pid).to_string());
+                    local_openai_route_spec(
+                        &pid,
+                        model_id.clone(),
+                        base,
+                        cred.auth_header_mode.clone(),
+                        extra_headers,
+                        resolved_variant.as_ref().map(|v| v.id.clone()),
+                    )
+                }
+                Err(e) => return Err(e),
+            }
         };
         check_route_allowed(st, &pid, &route.base_url)?;
         let t0 = Instant::now();

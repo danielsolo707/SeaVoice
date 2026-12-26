@@ -11,5 +11,8 @@ pub use cluster::{
     SpeakerPrototype, MAX_PROTOTYPES_PER_SPEAKER, MAX_SPEAKERS_PER_SESSION,
     MIN_NEW_CLUSTER_SPEECH_SEC, MIN_UPDATE_SPEECH_SEC,
 };
-pub use embedder::{resolve_diarizer_assets, should_prefer_gpu, DiarizerAssets, DiarizerStatus, SpeakerEmbedder};
-pub use fbank::{compute_kaldi_fbank_cmn, NUM_MELS, SAMPLE_RATE};
+pub use embedder::{
+    resolve_diarizer_assets, should_prefer_gpu, DiarizerAssets, DiarizerStatus, EmbedResult,
+    SpeakerEmbedder,
+};
+pub use fbank::{compute_kaldi_fbank_cmn, trim_silence_for_embedding, NUM_MELS, SAMPLE_RATE};

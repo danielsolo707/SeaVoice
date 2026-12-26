@@ -12,11 +12,16 @@ mod winrt_native;
 pub mod process_loopback;
 
 #[cfg(windows)]
-pub use process_loopback::{find_audio_app_pid, ProcessLoopbackSession};
+pub use process_loopback::{find_audio_app_pid, find_audio_app_pids, ProcessLoopbackSession};
 
 #[cfg(not(windows))]
 pub fn find_audio_app_pid(_app_name: &str) -> Option<u32> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn find_audio_app_pids(_app_name: &str) -> Vec<u32> {
+    Vec::new()
 }
 
 use base64::Engine;

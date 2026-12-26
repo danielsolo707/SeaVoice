@@ -33,6 +33,7 @@ import {
 import { lockBodyScroll } from "../lib/scrollLock.js"
 import { registerModalLayer } from "../lib/focusTrap.js"
 import { LocalProvidersPanel } from "./LocalProvidersPanel.js"
+import { AboutSection } from "./AboutSection.js"
 import { formatRouteLabel } from "./providers/format.js"
 import { RuntimeHardwareSection } from "./RuntimeHardwareSection.js"
 import { SessionHistorySection } from "./SessionHistorySection.js"
@@ -51,7 +52,15 @@ export function safeQrSvg(svg: string): string {
   return t
 }
 
-export type SettingsTab = "appearance" | "local" | "overlay" | "pipeline" | "fallback" | "sessions" | "system"
+export type SettingsTab =
+  | "pipeline"
+  | "local"
+  | "fallback"
+  | "overlay"
+  | "appearance"
+  | "sessions"
+  | "system"
+  | "about"
 
 interface Props {
   open: boolean
@@ -68,7 +77,7 @@ interface Props {
   setSoundOn: (v: boolean) => void
   activeTier: ComputeTier
   setActiveTier: (tier: ComputeTier) => void
-  onOpenHub: (tier: ComputeTier) => void
+  onOpenHub: (tier: ComputeTier, localTab?: "engines" | "manager") => void
   onPipelineChanged?: (cfg: PipelineConfig) => void
   onLocalStatusChanged?: (info: { online: boolean; starting: boolean; providerId: string; model: string }) => void
   onToast: (msg: string) => void
@@ -81,7 +90,7 @@ const ROOM_SWATCHES: Record<ThemeId, readonly [string, string, string, string]> 
 }
 
 export function SettingsModal(props: Props) {
-  const [tab, setTab] = createSignal<SettingsTab>(props.initialTab ?? "appearance")
+  const [tab, setTab] = createSignal<SettingsTab>(props.initialTab ?? "pipeline")
   const [searchQuery, setSearchQuery] = createSignal("")
   let searchInputRef: HTMLInputElement | undefined
   let modalCardRef: HTMLDivElement | undefined
@@ -99,6 +108,10 @@ export function SettingsModal(props: Props) {
   let pipeImportRef: HTMLInputElement | undefined
   const [devices, setDevices] = createSignal<AudioDevice[]>([])
   const [selectedDevice, setSelectedDevice] = createSignal(localStorage.getItem("seavoice_audio_device") || "default")
+  const [selectedMicDevice, setSelectedMicDevice] = createSignal(localStorage.getItem("seavoice_mic_device") || "default")
+  const [captureMode, setCaptureMode] = createSignal<"system" | "mic" | "both">(
+    ((localStorage.getItem("seavoice_capture_mode") as "system" | "mic" | "both") || "system"),
+  )
   const [vadMode, setVadMode] = createSignal<"auto" | "fixed">(
     (localStorage.getItem("seavoice_vad_mode") as "auto" | "fixed") || "auto",
   )
@@ -141,20 +154,22 @@ export function SettingsModal(props: Props) {
   })
 
   const SEARCH_INDEX = (): ReadonlyArray<{ tab: SettingsTab; title: string; keywords: string }> => [
+    { tab: "pipeline", title: props.t("set_tab_pipeline"), keywords: "audio microphone mic loopback prompt preset anime movie gaming technical tone صدا میکروفون پرامپت لحن انیمه فیلم 音频 麦克风 提示词 语气" },
+    { tab: "pipeline", title: props.t("mic_device_title"), keywords: "microphone mic input laptop voice capture میکروفون لپتاپ ورودی صدا 麦克风 录音" },
+    { tab: "pipeline", title: props.t("pipe_sec_routing"), keywords: "stream sse context turns memory latency benchmark privacy حریم خصوصی استریم 隐私 流式" },
+    { tab: "pipeline", title: props.t("dictate_vocab_title"), keywords: "audio device speaker loopback vad glossary vocabulary واژه نامه لغت 词汇 术语" },
+    { tab: "local", title: props.t("rt_sec_title"), keywords: "gpu cpu vulkan runtime hardware bundled llama-server vad verify device سخت افزار کارت گرافیک ولکان 硬件 显卡" },
+    { tab: "local", title: props.t("pipe_speech_model"), keywords: "asr whisper parakeet qwen3 gguf model download manager integrity repair incomplete مدل گفتار دانلود منیجر 语音 模型 下载管理" },
+    { tab: "local", title: "LM Studio & llama-server", keywords: "lm studio ollama llama local gguf hy-mt3 llm connect unload محلی مدل 本地" },
+    { tab: "fallback", title: props.t("set_tab_fallback"), keywords: "fallback chain promote primary failover cooldown route health جایگزین فالبک 备用 故障转移" },
+    { tab: "overlay", title: props.t("set_tab_overlay"), keywords: "overlay cinema stream glass movie subtitle font opacity زیرنویس شیشه فیلم 悬浮窗 字幕" },
+    { tab: "overlay", title: props.t("ov_lock"), keywords: "lock click through position reset swap order color قفل کلیک موقعیت 锁定 穿透" },
     { tab: "appearance", title: props.t("set_tab_appearance"), keywords: "theme color palette room dusk day تم رنگ پالت شب روز 主题 颜色" },
     { tab: "appearance", title: props.t("set_interface_lang"), keywords: "language farsi persian chinese english rtl زبان فارسی انگلیسی چینی 语言 中文" },
     { tab: "appearance", title: props.t("set_sound_title"), keywords: "sound foley audio click صدا کلیک صوتی 声音 音效" },
-    { tab: "local", title: props.t("rt_sec_title"), keywords: "gpu cpu vulkan runtime hardware bundled llama-server vad verify device سخت افزار کارت گرافیک 硬件 显卡" },
-    { tab: "local", title: props.t("pipe_speech_model"), keywords: "asr whisper parakeet qwen3 gguf model integrity repair incomplete مدل گفتار 语音 模型" },
-    { tab: "local", title: "LM Studio", keywords: "lm studio ollama llama local llm connect unload محلی مدل 本地" },
-    { tab: "overlay", title: props.t("set_tab_overlay"), keywords: "overlay cinema stream glass movie subtitle font opacity زیرنویس شیشه فیلم 悬浮窗 字幕" },
-    { tab: "overlay", title: props.t("ov_lock"), keywords: "lock click through position reset swap order color قفل کلیک موقعیت 锁定 穿透" },
-    { tab: "pipeline", title: props.t("set_tab_pipeline"), keywords: "prompt preset anime movie gaming technical tone پرامپت لحن انیمه فیلم 提示词 语气" },
-    { tab: "pipeline", title: props.t("pipe_sec_routing"), keywords: "stream sse context turns memory latency benchmark privacy حریم خصوصی استریم 隐私 流式" },
-    { tab: "fallback", title: props.t("set_tab_fallback"), keywords: "fallback chain promote primary failover cooldown route health جایگزین فالبک 备用 故障转移" },
     { tab: "sessions", title: props.t("set_tab_sessions"), keywords: "history sessions delete rename export srt vtt ass speaker merge voice data prune تاریخچه جلسه گوینده ادغام خروجی 历史 会话 说话人 导出" },
-    { tab: "pipeline", title: props.t("dictate_vocab_title"), keywords: "audio device speaker loopback vad glossary vocabulary واژه نامه لغت 词汇 术语" },
     { tab: "system", title: props.t("set_tab_system"), keywords: "hotkey shortcut pause lock hide clear movie ram vram memory leak restart worker diagnostics logs obs qr anki autostart میانبر حافظه ریستارت 快捷键 内存 重启 诊断" },
+    { tab: "about", title: props.t("set_tab_about"), keywords: "about version creator daniel danielsolo707 license github vulkan credits درباره نسخه سازنده گیت هاب 关于 版本 作者 许可" },
   ]
 
   const matchingSearchItems = () => {
@@ -350,13 +365,14 @@ export function SettingsModal(props: Props) {
   }
 
   const tabs: ReadonlyArray<{ id: SettingsTab; labelKey: string; slot: "mint" | "blue" | "teal" | "amber" | "magenta" }> = [
-    { id: "appearance", labelKey: "set_tab_appearance", slot: "mint" },
+    { id: "pipeline", labelKey: "set_tab_pipeline", slot: "mint" },
     { id: "local", labelKey: "set_tab_local", slot: "blue" },
+    { id: "fallback", labelKey: "set_tab_fallback", slot: "amber" },
     { id: "overlay", labelKey: "set_tab_overlay", slot: "teal" },
-    { id: "pipeline", labelKey: "set_tab_pipeline", slot: "amber" },
-    { id: "fallback", labelKey: "set_tab_fallback", slot: "blue" },
+    { id: "appearance", labelKey: "set_tab_appearance", slot: "mint" },
     { id: "sessions", labelKey: "set_tab_sessions", slot: "teal" },
     { id: "system", labelKey: "set_tab_system", slot: "magenta" },
+    { id: "about", labelKey: "set_tab_about", slot: "blue" },
   ]
 
   return (
@@ -583,16 +599,28 @@ export function SettingsModal(props: Props) {
                       Choose Local AI or Cloud APIs (hardware GPU/CPU is configured under Runtime below).
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
-                    onClick={() => {
-                      props.onOpenHub(props.activeTier)
-                      props.onClose()
-                    }}
-                  >
-                    {props.t("set_open_hub")}
-                  </button>
+                  <div class="sv-row" style={{ gap: "6px", "flex-wrap": "wrap" }}>
+                    <button
+                      type="button"
+                      class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
+                      onClick={() => {
+                        props.onOpenHub("local", "manager")
+                        props.onClose()
+                      }}
+                    >
+                      {props.t("dm_tab_manager")}
+                    </button>
+                    <button
+                      type="button"
+                      class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                      onClick={() => {
+                        props.onOpenHub(props.activeTier, "engines")
+                        props.onClose()
+                      }}
+                    >
+                      {props.t("set_open_hub")}
+                    </button>
+                  </div>
                 </div>
                 <div class="g-seg" role="radiogroup" aria-label={props.t("set_compute_tier")}>
                   {(
@@ -979,6 +1007,36 @@ export function SettingsModal(props: Props) {
               <div class="sv-hex-section">
                 <span class="sv-hex-label">{props.t("pipe_sec_audio")}</span>
                 <div class="sv-group-card">
+                  <div class="sv-list-row" style={{ "flex-wrap": "wrap", gap: "8px" }}>
+                    <div class="sv-list-row__main">
+                      <strong>{props.t("mic_mode_title")}</strong>
+                      <span class="sv-muted">{props.t("mic_mode_desc")}</span>
+                    </div>
+                    <div class="g-seg" role="radiogroup" aria-label={props.t("mic_mode_title")}>
+                      {(
+                        [
+                          ["system", props.t("mic_mode_system"), "teal"],
+                          ["mic", props.t("mic_mode_mic"), "mint"],
+                          ["both", props.t("mic_mode_both"), "blue"],
+                        ] as const
+                      ).map(([id, label, slot]) => (
+                        <button
+                          type="button"
+                          role="radio"
+                          aria-checked={captureMode() === id}
+                          class={`g-seg__item ${glassClass(captureMode() === id ? slot : "gray", { button: true, ripple: true })} ${captureMode() === id ? "is-sel" : ""}`}
+                          onClick={() => {
+                            setCaptureMode(id)
+                            localStorage.setItem("seavoice_capture_mode", id)
+                            window.dispatchEvent(new CustomEvent("seavoice-capture-mode-changed", { detail: id }))
+                          }}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
                   <div class="sv-list-row">
                     <div class="sv-list-row__main">
                       <strong>{props.t("live_device")}</strong>
@@ -1007,6 +1065,38 @@ export function SettingsModal(props: Props) {
                       onChange={(v) => {
                         setSelectedDevice(v)
                         localStorage.setItem("seavoice_audio_device", v)
+                      }}
+                    />
+                  </div>
+
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <strong>{props.t("mic_device_title")}</strong>
+                      <span class="sv-muted">{props.t("mic_device_desc")}</span>
+                    </div>
+                    <GlassSelect
+                      id="set-mic-dev"
+                      ariaLabel={props.t("mic_device_title")}
+                      size="sm"
+                      maxWidth="250px"
+                      minMenuWidth={250}
+                      leadingIcon="audio"
+                      align="end"
+                      value={selectedMicDevice()}
+                      options={[
+                        { value: "default", label: props.t("mic_dev_default"), dot: "ready" },
+                        ...devices()
+                          .filter((d) => d.kind === "mic")
+                          .map((d) => ({
+                            value: d.name,
+                            label: d.name,
+                            hint: d.is_default ? props.t("ov_color_default") : undefined,
+                            dot: (d.is_default ? "live" : "idle") as "live" | "idle",
+                          })),
+                      ]}
+                      onChange={(v) => {
+                        setSelectedMicDevice(v)
+                        localStorage.setItem("seavoice_mic_device", v)
                       }}
                     />
                   </div>
@@ -2193,6 +2283,11 @@ export function SettingsModal(props: Props) {
                   </For>
                 </div>
               </div>
+            </Show>
+
+            {/* TAB 8: ABOUT SEAVOICE */}
+            <Show when={tab() === "about"}>
+              <AboutSection t={props.t} onToast={props.onToast} />
             </Show>
           </div>
         </div>

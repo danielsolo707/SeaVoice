@@ -348,7 +348,20 @@ impl WatchdogState {
                     .loopback
                     .as_ref()
                     .map(|s| !s.is_alive())
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || {
+                        #[cfg(windows)]
+                        {
+                            cap.process_loopback
+                                .as_ref()
+                                .map(|s| !s.is_alive())
+                                .unwrap_or(false)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            false
+                        }
+                    };
                 let dm = cap.mic.as_ref().map(|s| !s.is_alive()).unwrap_or(false);
                 (dl, dm)
             }
@@ -567,7 +580,7 @@ pub async fn perform_recovery(st: &Arc<DaemonState>, hard: bool) -> Value {
         }
     }
 
-    // 5. Restart dead loopback/mic stream if a session is currently active and not paused.
+    // 5. Restart dead loopback/process-loopback/mic stream if a session is currently active and not paused.
     let need_reopen = {
         let cap = st.capture.lock();
         let has_session = cap.active_session_id.is_some();
@@ -575,8 +588,22 @@ pub async fn perform_recovery(st: &Arc<DaemonState>, hard: bool) -> Value {
             .loopback
             .as_ref()
             .map(|s| !s.is_alive())
-            .unwrap_or(false);
-        has_session && !cap.paused && dead_lb
+            .unwrap_or(false)
+            || {
+                #[cfg(windows)]
+                {
+                    cap.process_loopback
+                        .as_ref()
+                        .map(|s| !s.is_alive())
+                        .unwrap_or(false)
+                }
+                #[cfg(not(windows))]
+                {
+                    false
+                }
+            };
+        let dead_mic = cap.mic.as_ref().map(|s| !s.is_alive()).unwrap_or(false);
+        has_session && !cap.paused && (dead_lb || dead_mic)
     };
     if need_reopen {
         let resumed = handlers_core::reopen_capture_from_saved(st).await;

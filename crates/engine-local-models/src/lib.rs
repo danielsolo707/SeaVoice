@@ -7,8 +7,8 @@
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
-use std::io::Read;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -257,6 +257,209 @@ impl LocalModelStore {
         self.save_manifest(&m)
     }
 
+    pub fn remove_installed_record(&self, id: &str) -> Result<Option<InstalledModelRecord>, ModelError> {
+        let mut m = self.load_manifest()?;
+        let removed = m.models.remove(id);
+        if removed.is_some() {
+            self.save_manifest(&m)?;
+        }
+        Ok(removed)
+    }
+
+    /// Delete an installed local model (both its disk file / `.part` file and its `manifest.json` entry).
+    /// Returns bytes freed.
+    pub fn delete_installed_model(&self, id: &str) -> Result<u64, ModelError> {
+        let mut m = self.load_manifest()?;
+        let mut freed = 0u64;
+        if let Some(rec) = m.models.remove(id) {
+            let p = PathBuf::from(&rec.file_path);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                self.root.join(&p)
+            };
+            if resolved.is_file() {
+                freed += std::fs::metadata(&resolved).map(|md| md.len()).unwrap_or(0);
+                let _ = std::fs::remove_file(&resolved);
+            }
+            let part = resolved.with_extension("part");
+            if part.is_file() {
+                freed += std::fs::metadata(&part).map(|md| md.len()).unwrap_or(0);
+                let _ = std::fs::remove_file(&part);
+            }
+            if let Some(parent) = resolved.parent() {
+                if parent != self.root
+                    && parent.starts_with(&self.root)
+                    && std::fs::read_dir(parent)
+                        .map(|mut d| d.next().is_none())
+                        .unwrap_or(false)
+                {
+                    let _ = std::fs::remove_dir(parent);
+                }
+            }
+            self.save_manifest(&m)?;
+            return Ok(freed);
+        }
+        // Also clean catalog `.part` file if download was only partial.
+        if let Some(spec) = builtin_downloadable_catalog().into_iter().find(|c| c.id == id) {
+            let dest = self.root.join(&spec.filename);
+            for cand in [dest.clone(), dest.with_extension("part")] {
+                if cand.is_file() {
+                    freed += std::fs::metadata(&cand).map(|md| md.len()).unwrap_or(0);
+                    let _ = std::fs::remove_file(&cand);
+                }
+            }
+        }
+        Ok(freed)
+    }
+
+    /// Clean all `.part` / `.partial` files inside `<data_dir>/models/` (recursively up to depth 3).
+    /// Returns `(files_removed, bytes_freed)`.
+    pub fn clean_partial_files(&self) -> (usize, u64) {
+        fn walk(dir: &Path, depth: usize, count: &mut usize, bytes: &mut u64) {
+            if depth == 0 {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    walk(&p, depth - 1, count, bytes);
+                } else if p.is_file() {
+                    let ext = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if ext == "part" || ext == "partial" {
+                        let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        if std::fs::remove_file(&p).is_ok() {
+                            *count += 1;
+                            *bytes += sz;
+                        }
+                    }
+                }
+            }
+        }
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        walk(&self.root, 4, &mut count, &mut bytes);
+        (count, bytes)
+    }
+
+    /// Scan `<models_root>/manifest.json` + `<models_root>/gguf/**/*.gguf` for installed local LLM GGUF models
+    /// (excluding ASR/VAD GGUFs whose filenames match `silero-vad` or `known_asr_filenames`).
+    pub fn list_local_llm_models(&self, known_asr_filenames: &[&str]) -> Vec<InstalledModelRecord> {
+        let mut by_path: HashMap<String, InstalledModelRecord> = HashMap::new();
+        let manifest = self.load_manifest().unwrap_or_default();
+        for rec in manifest.models.into_values() {
+            if rec.category != "translation" && rec.runtime != "llama-server" {
+                continue;
+            }
+            let p = PathBuf::from(&rec.file_path);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                self.root.join(&p)
+            };
+            if resolved.is_file() {
+                let norm = resolved.to_string_lossy().to_ascii_lowercase();
+                let mut fixed = rec;
+                fixed.file_path = resolved.to_string_lossy().into_owned();
+                if let Ok(md) = std::fs::metadata(&resolved) {
+                    fixed.size_bytes = md.len();
+                }
+                by_path.insert(norm, fixed);
+            }
+        }
+
+        // Also scan `<models_root>/gguf/` (up to depth 2) for manually placed or unregistered LLM GGUFs.
+        let gguf_root = self.root.join("gguf");
+        fn collect_ggufs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+            if depth == 0 {
+                return;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    collect_ggufs(&p, depth - 1, out);
+                } else if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                {
+                    out.push(p);
+                }
+            }
+        }
+        let mut disk_files = Vec::new();
+        collect_ggufs(&gguf_root, 3, &mut disk_files);
+
+        for path in disk_files {
+            let fname = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let low = fname.to_ascii_lowercase();
+            if low.starts_with("silero-vad")
+                || known_asr_filenames
+                    .iter()
+                    .any(|asr| asr.eq_ignore_ascii_case(&fname))
+                || low.contains("whisper")
+                || low.contains("parakeet")
+                || low.contains("transcribe")
+                || low.contains("qwen3-asr")
+                || low.contains("moonshine")
+                || low.contains("sensevoice")
+                || low.contains("voxtral")
+            {
+                continue;
+            }
+            let norm = path.to_string_lossy().to_ascii_lowercase();
+            if by_path.contains_key(&norm) {
+                continue;
+            }
+            // Verify valid GGUF magic header so partial/corrupted files aren't listed as ready.
+            if !has_gguf_magic(&path) {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("local-gguf")
+                .to_string();
+            let id = stem
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_' { c } else { '-' })
+                .collect::<String>();
+            let quant = infer_quant_from_filename(&fname).unwrap_or_else(|| "GGUF".into());
+            let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            by_path.insert(
+                norm,
+                InstalledModelRecord {
+                    id,
+                    category: "translation".into(),
+                    runtime: "llama-server".into(),
+                    quant,
+                    file_path: path.to_string_lossy().into_owned(),
+                    sha256: String::new(),
+                    size_bytes,
+                },
+            );
+        }
+
+        let mut list: Vec<InstalledModelRecord> = by_path.into_values().collect();
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        list
+    }
+
     /// Download with live progress broadcasting, HTTP Range resume support, cancellation, and SHA-256 verification.
     pub async fn download_verified(
         &self,
@@ -355,6 +558,9 @@ impl LocalModelStore {
             };
 
             let mut last_emit = std::time::Instant::now();
+            let mut speed_sample_at = std::time::Instant::now();
+            let mut speed_sample_bytes = done_bytes;
+            let mut smoothed_mbps = 0.0f64;
             emit("downloading", done_bytes, total_bytes, &format!("Downloading from {url}"));
 
             let mut stream = resp.bytes_stream();
@@ -395,8 +601,26 @@ impl LocalModelStore {
                 }
                 out.write_all(&bytes).await?;
                 done_bytes += bytes.len() as u64;
-                if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
-                    emit("downloading", done_bytes, total_bytes, "Downloading...");
+                if last_emit.elapsed() >= std::time::Duration::from_millis(160) {
+                    let dt = speed_sample_at.elapsed().as_secs_f64();
+                    if dt >= 0.4 {
+                        let inst_mbps = (done_bytes.saturating_sub(speed_sample_bytes) as f64)
+                            / (1024.0 * 1024.0)
+                            / dt;
+                        smoothed_mbps = if smoothed_mbps <= 0.0 {
+                            inst_mbps
+                        } else {
+                            0.65 * smoothed_mbps + 0.35 * inst_mbps
+                        };
+                        speed_sample_at = std::time::Instant::now();
+                        speed_sample_bytes = done_bytes;
+                    }
+                    let msg = if smoothed_mbps > 0.05 {
+                        format!("Downloading · {smoothed_mbps:.1} MB/s")
+                    } else {
+                        "Downloading...".to_string()
+                    };
+                    emit("downloading", done_bytes, total_bytes, &msg);
                     last_emit = std::time::Instant::now();
                 }
             }
@@ -408,6 +632,18 @@ impl LocalModelStore {
             }
             if let Some(e) = stream_err {
                 last_err = e;
+                continue;
+            }
+
+            if expected_sha256.is_none()
+                && dest
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                && !has_gguf_magic(&part)
+            {
+                let _ = tokio::fs::remove_file(&part).await;
+                last_err = format!("Downloaded file from {url} is not a valid GGUF binary");
                 continue;
             }
 
@@ -480,11 +716,35 @@ fn assign_kill_on_close_job(pid: u32) {
     }
 }
 
+/// Verify that a file begins with the 4-byte `GGUF` magic header.
+pub fn has_gguf_magic(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+/// Infer quantization label (e.g. `Q4_K_M`, `Q8_0`, `BF16`) from a GGUF filename.
+pub fn infer_quant_from_filename(filename: &str) -> Option<String> {
+    let upper = filename.to_ascii_uppercase();
+    for tag in [
+        "Q2_K", "Q3_K_S", "Q3_K_M", "Q3_K_L", "Q4_0", "Q4_1", "Q4_K_S", "Q4_K_M", "Q5_0",
+        "Q5_1", "Q5_K_S", "Q5_K_M", "Q6_K", "Q8_0", "IQ3_XXS", "IQ3_XS", "IQ4_XS", "IQ4_NL",
+        "F16", "FP16", "BF16", "F32",
+    ] {
+        if upper.contains(tag) {
+            return Some(tag.to_string());
+        }
+    }
+    None
+}
+
 /// Resolve SeaVoice's bundled `runtime/` directory (next to `SeaVoice.exe` in Release builds).
 /// Search order:
 /// 1. Explicit `SEAVOICE_RUNTIME_DIR` environment override
 /// 2. `<exe_dir>/runtime` (official portable Release layout)
-/// 3. In debug builds only: `<workspace>/build-cache/runtime` near the binary or cwd
+/// 3. In debug/workspace builds: `<workspace>/build-cache/runtime` near the binary or cwd
 pub fn resolve_bundled_runtime_root() -> Option<PathBuf> {
     if let Ok(env_dir) = std::env::var("SEAVOICE_RUNTIME_DIR") {
         let p = PathBuf::from(env_dir.trim());
@@ -499,7 +759,9 @@ pub fn resolve_bundled_runtime_root() -> Option<PathBuf> {
                 return Some(bundled);
             }
             let mut cur = Some(exe_dir);
-            for _ in 0..4 {
+            // Walk up to 8 ancestors so cargo test binaries (`target/debug/build/<crate>/<hash>/out/*.exe`)
+            // also locate `<workspace>/build-cache/runtime` automatically.
+            for _ in 0..8 {
                 let Some(dir) = cur else { break };
                 let dev = dir.join("build-cache").join("runtime");
                 if dev.is_dir() && (cfg!(debug_assertions) || dir.join("Cargo.toml").is_file()) {
@@ -510,9 +772,14 @@ pub fn resolve_bundled_runtime_root() -> Option<PathBuf> {
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        let dev = cwd.join("build-cache").join("runtime");
-        if dev.is_dir() && (cfg!(debug_assertions) || cwd.join("Cargo.toml").is_file()) {
-            return Some(dev);
+        let mut cur = Some(cwd.as_path());
+        for _ in 0..4 {
+            let Some(dir) = cur else { break };
+            let dev = dir.join("build-cache").join("runtime");
+            if dev.is_dir() && (cfg!(debug_assertions) || dir.join("Cargo.toml").is_file()) {
+                return Some(dev);
+            }
+            cur = dir.parent();
         }
     }
     None
@@ -529,6 +796,7 @@ pub struct ManagedProcess {
     pub name: String,
     pub port: u16,
     child: Option<Child>,
+    stderr_tail: Arc<StdMutex<VecDeque<String>>>,
 }
 
 impl ManagedProcess {
@@ -548,21 +816,53 @@ impl ManagedProcess {
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
         for (k, v) in envs {
             cmd.env(k, v);
         }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
         }
-        let child = cmd.spawn()?;
+        let mut child = cmd.spawn()?;
         #[cfg(windows)]
         assign_kill_on_close_job(child.id());
+
+        let stderr_tail = Arc::new(StdMutex::new(VecDeque::with_capacity(40)));
+        if let Some(err_pipe) = child.stderr.take() {
+            let tail_bg = stderr_tail.clone();
+            let _ = std::thread::Builder::new()
+                .name("seavoice-proc-stderr".into())
+                .spawn(move || {
+                    let reader = BufReader::new(err_pipe);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        let mut g = tail_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        if g.len() >= 40 {
+                            g.pop_front();
+                        }
+                        g.push_back(trimmed.chars().take(240).collect());
+                    }
+                });
+        }
         Ok(Self {
             name: name.into(),
             port,
             child: Some(child),
+            stderr_tail,
         })
+    }
+
+    pub fn recent_stderr(&self) -> String {
+        let g = self.stderr_tail.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().cloned().collect::<Vec<_>>().join(" | ")
     }
 
     pub fn pid(&self) -> Option<u32> {

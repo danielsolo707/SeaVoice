@@ -4,7 +4,7 @@
 //!   LLM is holding the GPU; otherwise runs on CPU (~10-40ms in parallel with ASR) with instant fallback.
 
 use crate::cluster::l2_normalize;
-use crate::fbank::{compute_kaldi_fbank_cmn, NUM_MELS, SAMPLE_RATE};
+use crate::fbank::{compute_kaldi_fbank_cmn, trim_silence_for_embedding, NUM_MELS, SAMPLE_RATE};
 use ort::environment::Environment;
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
@@ -17,8 +17,16 @@ use std::time::Instant;
 
 const MIN_GPU_FREE_VRAM_MB: u64 = 1_536;
 const MIXED_CHECK_MIN_SEC: f32 = 4.5;
-const MIXED_WINDOW_SAMPLES: usize = (SAMPLE_RATE as f32 * 2.5) as usize;
-const MIXED_DIVERGENCE_THRESHOLD: f32 = 0.45;
+const MIXED_WINDOW_SAMPLES: usize = (SAMPLE_RATE as f32 * 2.2) as usize;
+const MIXED_DIVERGENCE_THRESHOLD: f32 = 0.34;
+
+#[derive(Debug, Clone)]
+pub struct EmbedResult {
+    pub embedding: Vec<f32>,
+    pub mixed: bool,
+    pub voiced_sec: f32,
+    pub elapsed_ms: u64,
+}
 
 static INIT_ORT_ONCE: Once = Once::new();
 static ORT_ENV: OnceLock<Environment> = OnceLock::new();
@@ -284,16 +292,27 @@ impl SpeakerEmbedder {
         }
     }
 
-    /// Compute an L2-normalized embedding for `pcm`, and for segments > 4.5s also detect
-    /// back-to-back mixed speakers via a cheap two-window divergence check.
-    pub fn embed_with_overlap_check(&self, pcm: &[f32]) -> Result<(Vec<f32>, bool, u64), String> {
+    /// Compute a silence-trimmed L2-normalized embedding for `pcm`, returning true voiced duration
+    /// and running a two-window speaker-change divergence check on long voiced segments (> 4.5s).
+    pub fn embed_trimmed(&self, pcm: &[f32]) -> Result<EmbedResult, String> {
         let t0 = Instant::now();
-        let emb = self.run_once(pcm)?;
+        let (voiced, voiced_sec) = trim_silence_for_embedding(pcm);
+        let active_pcm = if voiced_sec >= 0.45 {
+            voiced.as_slice()
+        } else {
+            // Very quiet/uniform synthetic audio: fall back to raw PCM so unit tests work cleanly.
+            pcm
+        };
+        let eff_voiced_sec = if voiced_sec >= 0.45 {
+            voiced_sec
+        } else {
+            pcm.len() as f32 / SAMPLE_RATE as f32
+        };
+        let emb = self.run_once(active_pcm)?;
         let mut mixed = false;
-        let dur_sec = pcm.len() as f32 / SAMPLE_RATE as f32;
-        if dur_sec > MIXED_CHECK_MIN_SEC && pcm.len() >= MIXED_WINDOW_SAMPLES * 2 {
-            let left = &pcm[..MIXED_WINDOW_SAMPLES];
-            let right = &pcm[pcm.len() - MIXED_WINDOW_SAMPLES..];
+        if eff_voiced_sec > MIXED_CHECK_MIN_SEC && active_pcm.len() >= MIXED_WINDOW_SAMPLES * 2 {
+            let left = &active_pcm[..MIXED_WINDOW_SAMPLES];
+            let right = &active_pcm[active_pcm.len() - MIXED_WINDOW_SAMPLES..];
             if let (Ok(el), Ok(er)) = (self.run_once(left), self.run_once(right)) {
                 let sim = crate::cluster::cosine_similarity(&el, &er);
                 if sim < MIXED_DIVERGENCE_THRESHOLD {
@@ -301,8 +320,20 @@ impl SpeakerEmbedder {
                 }
             }
         }
-        let elapsed = t0.elapsed().as_millis() as u64;
-        self.status.write().last_embed_ms = elapsed;
-        Ok((emb, mixed, elapsed))
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        self.status.write().last_embed_ms = elapsed_ms;
+        Ok(EmbedResult {
+            embedding: emb,
+            mixed,
+            voiced_sec: eff_voiced_sec,
+            elapsed_ms,
+        })
+    }
+
+    /// Compute an L2-normalized embedding for `pcm`, and for segments > 4.5s also detect
+    /// back-to-back mixed speakers via a cheap two-window divergence check.
+    pub fn embed_with_overlap_check(&self, pcm: &[f32]) -> Result<(Vec<f32>, bool, u64), String> {
+        let r = self.embed_trimmed(pcm)?;
+        Ok((r.embedding, r.mixed, r.elapsed_ms))
     }
 }

@@ -8,6 +8,7 @@
 //! - Per-utterance mean subtraction (CMN) returning flat `[T * 80]` row-major tensor data
 
 use std::f32::consts::PI;
+use std::sync::OnceLock;
 
 pub const SAMPLE_RATE: usize = 16_000;
 pub const FRAME_LEN: usize = 400; // 25 ms
@@ -21,47 +22,97 @@ fn hz_to_mel_htk(hz: f32) -> f32 {
     1127.0 * (1.0 + hz / 700.0).ln()
 }
 
-fn build_mel_bank() -> Vec<Vec<(usize, f32)>> {
-    let f_low = 20.0f32;
-    let f_high = 7600.0f32;
-    let mel_low = hz_to_mel_htk(f_low);
-    let mel_high = hz_to_mel_htk(f_high);
-    let mel_delta = (mel_high - mel_low) / (NUM_MELS + 1) as f32;
-    let fft_bin_width = SAMPLE_RATE as f32 / FFT_SIZE as f32;
-    let half_fft = FFT_SIZE / 2;
+/// WeSpeaker `voxceleb_resnet34_LM.onnx` uses `torchaudio.compliance.kaldi.fbank` defaults:
+/// `low_freq = 20.0`, `high_freq = 0.0` (Nyquist = 8000 Hz at 16 kHz) and Hamming window.
+fn mel_bank() -> &'static [Vec<(usize, f32)>] {
+    static BANK: OnceLock<Vec<Vec<(usize, f32)>>> = OnceLock::new();
+    BANK.get_or_init(|| {
+        let f_low = 20.0f32;
+        let f_high = (SAMPLE_RATE as f32) * 0.5; // 8000.0 Hz (Kaldi high_freq=0)
+        let mel_low = hz_to_mel_htk(f_low);
+        let mel_high = hz_to_mel_htk(f_high);
+        let mel_delta = (mel_high - mel_low) / (NUM_MELS + 1) as f32;
+        let fft_bin_width = SAMPLE_RATE as f32 / FFT_SIZE as f32;
+        let half_fft = FFT_SIZE / 2;
 
-    let mut bank = Vec::with_capacity(NUM_MELS);
-    for b in 0..NUM_MELS {
-        let left_mel = mel_low + b as f32 * mel_delta;
-        let center_mel = mel_low + (b + 1) as f32 * mel_delta;
-        let right_mel = mel_low + (b + 2) as f32 * mel_delta;
-        let mut weights = Vec::new();
-        for k in 0..=half_fft {
-            let mel = hz_to_mel_htk(k as f32 * fft_bin_width);
-            if mel > left_mel && mel < right_mel {
-                let w = if mel <= center_mel {
-                    (mel - left_mel) / (center_mel - left_mel)
-                } else {
-                    (right_mel - mel) / (right_mel - center_mel)
-                };
-                if w > 0.0 {
-                    weights.push((k, w));
+        let mut bank = Vec::with_capacity(NUM_MELS);
+        for b in 0..NUM_MELS {
+            let left_mel = mel_low + b as f32 * mel_delta;
+            let center_mel = mel_low + (b + 1) as f32 * mel_delta;
+            let right_mel = mel_low + (b + 2) as f32 * mel_delta;
+            let mut weights = Vec::new();
+            for k in 0..=half_fft {
+                let mel = hz_to_mel_htk(k as f32 * fft_bin_width);
+                if mel > left_mel && mel < right_mel {
+                    let w = if mel <= center_mel {
+                        (mel - left_mel) / (center_mel - left_mel)
+                    } else {
+                        (right_mel - mel) / (right_mel - center_mel)
+                    };
+                    if w > 0.0 {
+                        weights.push((k, w));
+                    }
                 }
             }
+            bank.push(weights);
         }
-        bank.push(weights);
-    }
-    bank
+        bank
+    })
 }
 
-fn build_povey_window() -> [f32; FRAME_LEN] {
-    let mut win = [0.0f32; FRAME_LEN];
-    let denom = (FRAME_LEN - 1) as f32;
-    for (i, slot) in win.iter_mut().enumerate() {
-        let h = 0.5 - 0.5 * (2.0 * PI * i as f32 / denom).cos();
-        *slot = h.max(0.0).powf(0.85);
+fn hamming_window() -> &'static [f32; FRAME_LEN] {
+    static WIN: OnceLock<[f32; FRAME_LEN]> = OnceLock::new();
+    WIN.get_or_init(|| {
+        let mut win = [0.0f32; FRAME_LEN];
+        let denom = (FRAME_LEN - 1) as f32;
+        for (i, slot) in win.iter_mut().enumerate() {
+            *slot = 0.54 - 0.46 * (2.0 * PI * i as f32 / denom).cos();
+        }
+        win
+    })
+}
+
+/// Remove leading, trailing, and long intra-utterance silence frames BEFORE Kaldi fbank + CMN.
+/// Without silence trimming, `ln(1e-7) ≈ -15.9` silent frames drag per-utterance CMN `bin_means`
+/// wildly negative and crush cosine similarity on the exact same speaker!
+/// Returns `(voiced_pcm, voiced_duration_sec)`.
+pub fn trim_silence_for_embedding(pcm: &[f32]) -> (Vec<f32>, f32) {
+    const WIN: usize = 320; // 20ms frames at 16kHz
+    if pcm.len() < WIN {
+        return (pcm.to_vec(), pcm.len() as f32 / SAMPLE_RATE as f32);
     }
-    win
+    let n_frames = pcm.len() / WIN;
+    let mut rms_list = Vec::with_capacity(n_frames);
+    for f in 0..n_frames {
+        let slice = &pcm[f * WIN..(f + 1) * WIN];
+        let sum_sq: f32 = slice.iter().map(|&s| s * s).sum();
+        rms_list.push((sum_sq / WIN as f32).sqrt());
+    }
+    let mut sorted = rms_list.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let p90 = sorted[((sorted.len() - 1) as f32 * 0.90) as usize];
+    if p90 < 0.0025 {
+        return (Vec::new(), 0.0);
+    }
+    let thresh = (p90 * 0.12).clamp(0.0035, 0.028);
+    let mut active = vec![false; n_frames];
+    for (i, &r) in rms_list.iter().enumerate() {
+        if r >= thresh {
+            let lo = i.saturating_sub(2);
+            let hi = (i + 2).min(n_frames - 1);
+            for slot in &mut active[lo..=hi] {
+                *slot = true;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(pcm.len());
+    for (i, &keep) in active.iter().enumerate() {
+        if keep {
+            out.extend_from_slice(&pcm[i * WIN..(i + 1) * WIN]);
+        }
+    }
+    let dur = out.len() as f32 / SAMPLE_RATE as f32;
+    (out, dur)
 }
 
 /// In-place iterative radix-2 Cooley-Tukey FFT (`n` must be a power of 2).
@@ -120,8 +171,8 @@ pub fn compute_kaldi_fbank_cmn(pcm: &[f32]) -> Option<(usize, Vec<f32>)> {
         return None;
     }
     let num_frames = 1 + (pcm.len() - FRAME_LEN) / FRAME_SHIFT;
-    let window = build_povey_window();
-    let mel_bank = build_mel_bank();
+    let window = hamming_window();
+    let mel_bank = mel_bank();
     let mut feats = vec![0.0f32; num_frames * NUM_MELS];
 
     let mut frame = [0.0f32; FRAME_LEN];

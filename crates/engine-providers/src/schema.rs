@@ -522,6 +522,10 @@ pub struct RouteSpec {
     pub service_tier: Option<String>,
     pub auth_header_mode: String, // "bearer" | "x-api-key" | "api-key" | "token" | "x-goog-api-key" | "aws-sigv4" | "none"
     pub extra_headers: BTreeMap<String, String>,
+    /// Extra top-level JSON fields merged into outbound text request bodies
+    /// (e.g. `{"reasoning": {"effort": "none"}}` for reasoning-capable relays).
+    #[serde(default)]
+    pub extra_body: BTreeMap<String, Value>,
     pub unresolved_vars: Vec<String>,
 }
 

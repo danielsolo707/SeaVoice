@@ -219,6 +219,9 @@ pub struct CustomProviderDef {
     pub auth_header_mode: String,
     #[serde(default)]
     pub extra_headers: BTreeMap<String, String>,
+    /// Extra JSON fields merged into outbound request bodies (e.g. `{"reasoning":{"effort":"none"}}`).
+    #[serde(default)]
+    pub extra_body: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     pub models: Vec<CustomModelDef>,
     #[serde(default)]
@@ -250,6 +253,8 @@ struct WireCustomProvider {
     extra_headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     extra_headers_enc_b64: Option<String>,
+    #[serde(default)]
+    extra_body: BTreeMap<String, serde_json::Value>,
     #[serde(default)]
     models: Vec<CustomModelDef>,
     #[serde(default)]
@@ -299,6 +304,7 @@ fn wire_from_custom(cp: &CustomProviderDef) -> Result<WireCustomProvider, String
         auth_header_mode: cp.auth_header_mode.clone(),
         extra_headers: plain,
         extra_headers_enc_b64: encrypt_map(&sensitive)?,
+        extra_body: cp.extra_body.clone(),
         models: cp.models.clone(),
         created_at: cp.created_at,
         updated_at: cp.updated_at,
@@ -323,6 +329,7 @@ fn custom_from_wire(w: WireCustomProvider) -> CustomProviderDef {
         base_url: w.base_url,
         auth_header_mode: w.auth_header_mode,
         extra_headers: headers,
+        extra_body: w.extra_body,
         models: w.models,
         created_at: w.created_at,
         updated_at: w.updated_at,
@@ -1405,6 +1412,10 @@ mod tests {
                     ("X-App".into(), "test".into()),
                     ("Authorization".into(), "Bearer leak".into()),
                 ]),
+                extra_body: BTreeMap::from([(
+                    "reasoning".into(),
+                    serde_json::json!({ "effort": "none" }),
+                )]),
                 models: vec![CustomModelDef {
                     id: "qwen3-8b".into(),
                     name: Some("Qwen3 8B".into()),
@@ -1420,6 +1431,8 @@ mod tests {
             })
             .unwrap();
         assert!(cp.id.starts_with("custom-my-vllm-"));
+        assert_eq!(cp.extra_body["reasoning"]["effort"], "none");
+        assert_eq!(VaultV2::open(&dir).get_custom_provider(&cp.id).unwrap().extra_body["reasoning"]["effort"], "none");
         let exp = serde_json::to_string(&vault.export_sanitized()).unwrap();
         assert!(!exp.contains("sk-backup-99999999"));
         let _ = std::fs::remove_dir_all(&dir);

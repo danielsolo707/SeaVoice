@@ -162,6 +162,7 @@ pub fn set_coreaudio_ducking(duck: bool) -> Result<(), NativeError> {
 /// Enumerate active Windows audio sessions (Chrome, VLC, MPV, Spotify, Games, etc.) via COM `IAudioSessionManager2`.
 pub fn list_coreaudio_app_sessions() -> Vec<crate::AudioAppSession> {
     use windows::Win32::Media::Audio::AudioSessionStateActive;
+    use windows::Win32::System::Com::CoUninitialize;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -170,77 +171,187 @@ pub fn list_coreaudio_app_sessions() -> Vec<crate::AudioAppSession> {
     let self_pid = std::process::id();
     let mut out: Vec<crate::AudioAppSession> = Vec::new();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return out;
-        };
-        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-            return out;
-        };
-        let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
-            return out;
-        };
-        let Ok(senum) = mgr.GetSessionEnumerator() else {
-            return out;
-        };
-        let count = senum.GetCount().unwrap_or(0);
-        for i in 0..count {
-            let Ok(ctl) = senum.GetSession(i) else {
-                continue;
-            };
-            let is_active = ctl
-                .GetState()
-                .map(|st| st == AudioSessionStateActive)
-                .unwrap_or(false);
-            let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
-                continue;
-            };
-            let pid = ctl2.GetProcessId().unwrap_or(0);
-            if pid == 0 || pid == self_pid {
-                continue;
-            }
-            let mut proc_name = String::new();
-            let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if !hproc.is_null() {
-                let mut pbuf = [0u16; 512];
-                let mut plen = pbuf.len() as u32;
-                if QueryFullProcessImageNameW(hproc, 0, pbuf.as_mut_ptr(), &mut plen) != 0 {
-                    let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
-                    proc_name = Path::new(&full)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&full)
-                        .to_string();
-                }
-                CloseHandle(hproc);
-            }
-            if proc_name.is_empty() {
-                continue;
-            }
-            let friendly = proc_name
-                .strip_suffix(".exe")
-                .or_else(|| proc_name.strip_suffix(".EXE"))
-                .unwrap_or(&proc_name)
-                .to_string();
-            if let Some(existing) = out
-                .iter_mut()
-                .find(|a| a.process_name.eq_ignore_ascii_case(&proc_name))
+        let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = com_hr.is_ok();
+        {
+            if let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
             {
-                existing.is_active = existing.is_active || is_active;
-            } else {
-                out.push(crate::AudioAppSession {
-                    pid,
-                    process_name: proc_name,
-                    display_name: friendly,
-                    is_active,
-                });
+                if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                    if let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+                        if let Ok(senum) = mgr.GetSessionEnumerator() {
+                            let count = senum.GetCount().unwrap_or(0);
+                            for i in 0..count {
+                                let Ok(ctl) = senum.GetSession(i) else {
+                                    continue;
+                                };
+                                let is_active = ctl
+                                    .GetState()
+                                    .map(|st| st == AudioSessionStateActive)
+                                    .unwrap_or(false);
+                                let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
+                                    continue;
+                                };
+                                let pid = ctl2.GetProcessId().unwrap_or(0);
+                                if pid == 0 || pid == self_pid {
+                                    continue;
+                                }
+                                let mut proc_name = String::new();
+                                let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                                if !hproc.is_null() {
+                                    let mut pbuf = [0u16; 512];
+                                    let mut plen = pbuf.len() as u32;
+                                    if QueryFullProcessImageNameW(
+                                        hproc,
+                                        0,
+                                        pbuf.as_mut_ptr(),
+                                        &mut plen,
+                                    ) != 0
+                                    {
+                                        let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
+                                        proc_name = Path::new(&full)
+                                            .file_name()
+                                            .and_then(|s| s.to_str())
+                                            .unwrap_or(&full)
+                                            .to_string();
+                                    }
+                                    CloseHandle(hproc);
+                                }
+                                if proc_name.is_empty() {
+                                    continue;
+                                }
+                                let friendly = proc_name
+                                    .strip_suffix(".exe")
+                                    .or_else(|| proc_name.strip_suffix(".EXE"))
+                                    .unwrap_or(&proc_name)
+                                    .to_string();
+                                if let Some(existing) = out
+                                    .iter_mut()
+                                    .find(|a| a.process_name.eq_ignore_ascii_case(&proc_name))
+                                {
+                                    // Prefer the actively-playing audio PID (critical for multi-process
+                                    // apps like Chrome/Edge/Discord where PID #1 may be silent!).
+                                    if is_active && !existing.is_active {
+                                        existing.pid = pid;
+                                    }
+                                    existing.is_active = existing.is_active || is_active;
+                                } else {
+                                    out.push(crate::AudioAppSession {
+                                        pid,
+                                        process_name: proc_name,
+                                        display_name: friendly,
+                                        is_active,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
+        if should_uninit {
+            CoUninitialize();
+        }
     }
-    out.sort_by(|a, b| b.is_active.cmp(&a.is_active).then_with(|| a.display_name.cmp(&b.display_name)));
+    out.sort_by(|a, b| {
+        b.is_active
+            .cmp(&a.is_active)
+            .then_with(|| a.display_name.cmp(&b.display_name))
+    });
     out
+}
+
+/// Return all PIDs belonging to audio sessions matching `needle`/`stem`, with active sessions first.
+pub fn list_coreaudio_app_pids(needle: &str, stem: &str) -> Vec<u32> {
+    use windows::Win32::Media::Audio::AudioSessionStateActive;
+    use windows::Win32::System::Com::CoUninitialize;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let self_pid = std::process::id();
+    let mut active_pids = Vec::new();
+    let mut idle_pids = Vec::new();
+    unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let should_uninit = com_hr.is_ok();
+        {
+            if let Ok(enumerator) =
+                CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            {
+                if let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                    if let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) {
+                        if let Ok(senum) = mgr.GetSessionEnumerator() {
+                            let count = senum.GetCount().unwrap_or(0);
+                            for i in 0..count {
+                                let Ok(ctl) = senum.GetSession(i) else {
+                                    continue;
+                                };
+                                let is_active = ctl
+                                    .GetState()
+                                    .map(|st| st == AudioSessionStateActive)
+                                    .unwrap_or(false);
+                                let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
+                                    continue;
+                                };
+                                let pid = ctl2.GetProcessId().unwrap_or(0);
+                                if pid == 0 || pid == self_pid {
+                                    continue;
+                                }
+                                let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                                if hproc.is_null() {
+                                    continue;
+                                }
+                                let mut pbuf = [0u16; 512];
+                                let mut plen = pbuf.len() as u32;
+                                let mut proc_name = String::new();
+                                if QueryFullProcessImageNameW(
+                                    hproc,
+                                    0,
+                                    pbuf.as_mut_ptr(),
+                                    &mut plen,
+                                ) != 0
+                                {
+                                    let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
+                                    proc_name = Path::new(&full)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(&full)
+                                        .to_ascii_lowercase();
+                                }
+                                CloseHandle(hproc);
+                                let p_stem = proc_name.strip_suffix(".exe").unwrap_or(&proc_name);
+                                if !proc_name.is_empty()
+                                    && (proc_name == needle
+                                        || p_stem == stem
+                                        || proc_name.contains(stem))
+                                {
+                                    let target = if is_active {
+                                        &mut active_pids
+                                    } else {
+                                        &mut idle_pids
+                                    };
+                                    if !target.contains(&pid) {
+                                        target.push(pid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if should_uninit {
+            CoUninitialize();
+        }
+    }
+    for pid in idle_pids {
+        if !active_pids.contains(&pid) {
+            active_pids.push(pid);
+        }
+    }
+    active_pids
 }
 
 /// Direct Win32 Registry Autostart (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\SeaVoice`).

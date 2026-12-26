@@ -378,6 +378,7 @@ export interface CustomProviderDef {
   base_url: string
   auth_header_mode: string
   extra_headers: Record<string, string>
+  extra_body?: Record<string, unknown>
   models: CustomModelDef[]
   created_at?: number
   updated_at?: number
@@ -514,6 +515,45 @@ export interface DownloadProgress {
   bytes_total: number
   percent: number
   message: string
+}
+
+export interface ModelManagerItem {
+  id: string
+  name: string
+  description: string
+  category: "asr" | "translation"
+  runtime: string
+  architecture?: string
+  quant: string
+  license: string
+  languages_label: string
+  vram_gb: number
+  expected_bytes: number
+  disk_bytes: number
+  status: "installed" | "downloading" | "incomplete" | "available"
+  source: "seavoice" | "hex_shared" | "custom" | "catalog" | "none"
+  local_path?: string | null
+  loaded: boolean
+  active: boolean
+  can_delete: boolean
+  is_custom: boolean
+  issues?: string[]
+}
+
+export interface ModelManagerResponse {
+  ok: boolean
+  models_dir: string
+  total_disk_bytes: number
+  partial_bytes: number
+  active_downloads: string[]
+  active_asr_model: string
+  loaded_asr_model?: string | null
+  asr_device?: string
+  active_llm_provider: string
+  active_llm_model: string
+  loaded_llm_model?: string | null
+  llm_device?: string | null
+  items: ModelManagerItem[]
 }
 
 
@@ -894,6 +934,8 @@ export const daemon = {
     loopback_device?: string
     mic_device?: string
     include_mic?: boolean
+    include_loopback?: boolean
+    energy_threshold?: number
     vad_mode?: string
     mode?: string
     target_app?: string
@@ -902,6 +944,9 @@ export const daemon = {
       running: boolean
       paused?: boolean
       resumed?: boolean
+      loopback_active?: boolean
+      mic_active?: boolean
+      capture_mode?: string
       warnings?: string[]
       session_id?: number
       target_app?: string | null
@@ -1098,8 +1143,27 @@ export const daemon = {
   pipelineSet: (cfg: PipelineConfig) => postJson<{ ok: boolean; config?: PipelineConfig; error?: string }>("/api/pipeline/config", cfg),
   modelsCatalog: () =>
     getJson<{ models: Array<{ id: string; installed: boolean; size_bytes: number }> }>("/api/models/catalog"),
+  modelsManager: () => getJson<ModelManagerResponse>("/api/models/manager"),
   modelDownload: (model_id: string) =>
     postJson<{ ok: boolean; started?: string; error?: string }>("/api/models/download", { model_id }),
+  modelDownloadUrl: (req: { url: string; name?: string; category?: "translation" | "asr"; quant?: string }) =>
+    postJson<{ ok: boolean; started?: string; category?: string; filename?: string; error?: string }>(
+      "/api/models/download-url",
+      req,
+    ),
+  modelImportLlm: (path?: string) =>
+    postJson<{ ok: boolean; cancelled?: boolean; model?: { id: string; file_path: string; quant: string; size_bytes: number }; error?: string }>(
+      "/api/models/import-llm",
+      path ? { path } : {},
+    ),
+  modelDeleteLocal: (id: string) =>
+    requestJson<{ ok: boolean; id?: string; freed_bytes?: number; error?: string }>(
+      "DELETE",
+      `/api/models/local/${encodeURIComponent(id)}`,
+    ),
+  modelsOpenFolder: () => postJson<{ ok: boolean; path?: string }>("/api/models/open-folder", {}),
+  modelsCleanPartials: () =>
+    postJson<{ ok: boolean; removed?: number; freed_bytes?: number }>("/api/models/clean-partials", {}),
   modelCancel: (model_id: string) =>
     postJson<{ ok: boolean; cancelled?: boolean }>(`/api/models/cancel/${encodeURIComponent(model_id)}`, {}),
   audioDuck: (duck: boolean) => postJson<{ ok: boolean; ducking?: boolean }>("/api/audio/duck", { duck }),
@@ -1111,20 +1175,32 @@ export const daemon = {
       ok: boolean
       running: boolean
       port?: number | null
+      base_url?: string | null
       model_id?: string | null
       ngl?: number | null
+      device?: string | null
       fallback_reason?: string | null
       llama_server_found: boolean
       llama_server_path?: string | null
     }>("/api/llm/status"),
-  llmStart: (model_id: string, gguf_path?: string) =>
-    postJson<{ ok: boolean; port?: number; ngl?: number | null; fallback_reason?: string | null; base_url?: string; error?: string }>(
-      "/api/llm/start",
-      {
-        model_id,
-        gguf_path,
-      },
-    ),
+  llmStart: (model_id: string, gguf_path?: string, activate = true) =>
+    postJson<{
+      ok: boolean
+      ready?: boolean
+      model_id?: string
+      port?: number
+      ngl?: number | null
+      device?: string | null
+      fallback_reason?: string | null
+      base_url?: string
+      activated?: boolean
+      config?: PipelineConfig | null
+      error?: string
+    }>("/api/llm/start", {
+      model_id,
+      gguf_path,
+      activate,
+    }),
   llmStop: () => postJson<{ ok: boolean; stopped?: boolean }>("/api/llm/stop", {}),
   systemPickFile: () =>
     postJson<{ ok: boolean; picked?: boolean; path?: string; error?: string }>("/api/system/pick-file", {}),
@@ -1182,8 +1258,10 @@ export const daemon = {
     postJson<{
       ok: boolean
       provider_id?: string
+      base_url?: string
       model?: string
       loaded?: boolean
+      device?: string | null
       warning?: string | null
       config?: PipelineConfig
       error?: string

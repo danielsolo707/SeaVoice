@@ -1659,7 +1659,7 @@ pub async fn process_captured_segment(
                 tracing::warn!("Diarizer load failed: {e}");
                 return None;
             }
-            match diarizer.embed_with_overlap_check(&pcm_d) {
+            match diarizer.embed_trimmed(&pcm_d) {
                 Ok(out) => Some(out),
                 Err(e) => {
                     tracing::warn!("Diarizer embed failed: {e}");
@@ -1676,13 +1676,14 @@ pub async fn process_captured_segment(
             return;
         }
         // Pure-Rust in-process transcribe.cpp + Silero VAD v6.2 (zero Python, zero WAV encode, zero HTTP!)
-        // Adaptive CPU partial gating: allow live partials on GPU or fast CPU models (<750ms last run),
-        // skipping only when a heavy CPU model is falling behind real time.
+        // Adaptive partial gating (both CPU and heavy 2B GPU models like Cohere Transcribe 2.0):
+        // skip live partials whenever the previous run exceeded 650ms so ASR never queues behind real-time.
         let status = state.transcribe.status();
         let last_ms = state
             .last_asr_elapsed_ms
             .load(std::sync::atomic::Ordering::Relaxed);
-        if seg.partial && !status.is_gpu && last_ms >= 750 {
+        let partial_cutoff_ms = if status.is_gpu { 650 } else { 550 };
+        if seg.partial && last_ms >= partial_cutoff_ms {
             return;
         }
         let eng = state.transcribe.clone();
@@ -1692,7 +1693,8 @@ pub async fn process_captured_segment(
         let vocab = cfg.vocabulary.clone();
         state.watchdog.record_asr_infer_start();
         let res = tokio::task::spawn_blocking(move || {
-            eng.transcribe_pcm(&pcm, lang_opt.as_deref(), &vocab, None)
+            // VAD was already verified above via `state.transcribe.contains_speech(&seg.samples)`.
+            eng.transcribe_pcm_vad_checked(&pcm, lang_opt.as_deref(), &vocab, None, true)
         })
         .await
         .unwrap_or_else(|e| Err(format!("ASR thread error: {e}")));
@@ -2121,13 +2123,13 @@ pub async fn process_captured_segment(
                         cl.reset(active_sid);
                     }
                 }
-                let (emb_ref, mixed) = match embed_res.as_ref() {
-                    Some((v, m, _ms)) => (Some(v.as_slice()), *m),
-                    None => (None, false),
+                let (emb_ref, mixed, eff_voiced_sec) = match embed_res.as_ref() {
+                    Some(res) => (Some(res.embedding.as_slice()), res.mixed, res.voiced_sec),
+                    None => (None, false, seg.duration_sec),
                 };
-                let dec = cl.assign(emb_ref, seg.duration_sec, now, mixed);
+                let dec = cl.assign(emb_ref, eff_voiced_sec, now, mixed);
                 let save_emb = if dec.updated_prototype && !cfg.privacy_mode && !cl.persist_suppressed() {
-                    embed_res.map(|(v, _, _)| v)
+                    embed_res.map(|r| r.embedding)
                 } else {
                     None
                 };

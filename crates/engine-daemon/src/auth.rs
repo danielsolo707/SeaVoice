@@ -201,6 +201,7 @@ fn is_sensitive_read_path(path: &str) -> bool {
             | "/api/pipeline/config"
             | "/api/pipeline/diagnostics"
             | "/api/models/found"
+            | "/api/models/manager"
             | "/api/catalog/providers"
             | "/api/catalog/models/search"
             | "/api/local/providers"

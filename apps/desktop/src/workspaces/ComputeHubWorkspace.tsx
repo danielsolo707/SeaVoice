@@ -1,6 +1,5 @@
-import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { glassClass } from "@seavoice/sea-glass-kit"
-import { LOCAL_MODEL_CATALOG } from "@seavoice/catalog"
 import type { ComputeTier } from "@seavoice/protocol"
 import {
   daemon,
@@ -10,11 +9,11 @@ import {
   type CatalogModelItem,
   type CatalogProviderItem,
   type CustomProviderDef,
-  type DownloadProgress,
   type PipelineConfig,
   type UsageSummary,
 } from "../lib/daemon.js"
 import { LocalProvidersPanel } from "../components/LocalProvidersPanel.js"
+import { ModelDownloadManager } from "../components/ModelDownloadManager.js"
 import { ProviderLogo } from "../components/providers/ProviderLogo.js"
 import { ProviderConnectDialog } from "../components/providers/ProviderConnectDialog.js"
 import { CustomProviderModal } from "../components/providers/CustomProviderModal.js"
@@ -25,6 +24,7 @@ interface Props {
   t: (k: string) => string
   activeTier: ComputeTier
   setActiveTier: (tier: ComputeTier) => void
+  initialLocalTab?: "engines" | "manager"
   pipeSummary?: PipelineConfig | null
   onPipelineChanged?: (cfg: PipelineConfig) => void
   onLocalStatusChanged?: (info: { online: boolean; starting: boolean }) => void
@@ -79,12 +79,12 @@ export function ComputeHubWorkspace(props: Props) {
   const [pickerRole, setPickerRole] = createSignal<"translation" | "asr" | "fallback" | null>(null)
   const [pickerInitialTab, setPickerInitialTab] = createSignal<"browse" | "manage">("browse")
 
-  // Local offline GGUF state
-  const [installedMap, setInstalledMap] = createSignal<Record<string, boolean>>({})
-  const [dlProgress, setDlProgress] = createSignal<Record<string, DownloadProgress>>({})
-  const [llmRunning, setLlmRunning] = createSignal(false)
-  const [llmActiveModelId, setLlmActiveModelId] = createSignal<string | null>(null)
-  const [showOfflineGguf, setShowOfflineGguf] = createSignal(false)
+  // Local sub-view: Engines vs ComfyUI-style Model Download Manager
+  const [localSubTab, setLocalSubTab] = createSignal<"engines" | "manager">(props.initialLocalTab ?? "engines")
+  const [activeDlCount, setActiveDlCount] = createSignal(0)
+  createEffect(() => {
+    if (props.initialLocalTab) setLocalSubTab(props.initialLocalTab)
+  })
 
   const refreshCloudState = async () => {
     setCloudLoading(true)
@@ -134,51 +134,20 @@ export function ComputeHubWorkspace(props: Props) {
   onMount(() => {
     let disposed = false
     let refreshTimer: number | undefined
-    let offProg: (() => void) | null = null
     let offProv: (() => void) | null = null
 
     onCleanup(() => {
       disposed = true
       if (refreshTimer) window.clearTimeout(refreshTimer)
       refreshTimer = undefined
-      offProg?.()
       offProv?.()
-      offProg = null
       offProv = null
     })
 
     void (async () => {
-      const [catRes, llm] = await Promise.all([
-        daemon.modelsCatalog(),
-        daemon.llmStatus(),
-        refreshCloudState(),
-      ])
+      await refreshCloudState()
       if (disposed) return
-      if (llm) {
-        setLlmRunning(llm.running)
-        setLlmActiveModelId(llm.running ? (llm.model_id ?? null) : null)
-      }
-      if (catRes?.models) {
-        const inst: Record<string, boolean> = {}
-        for (const m of catRes.models) inst[m.id] = m.installed
-        setInstalledMap(inst)
-      }
 
-      const subProg = subscribeDaemonEvent("progress", (raw) => {
-        if (disposed) return
-        let prog: DownloadProgress
-        try {
-          prog = JSON.parse(raw) as DownloadProgress
-        } catch {
-          return
-        }
-        if (prog.model_id === "vulkan-sdk" || prog.model_id === "silero-vad") return
-        setDlProgress((prev) => ({ ...prev, [prog.model_id]: prog }))
-        if (prog.stage === "installed") {
-          setInstalledMap((prev) => ({ ...prev, [prog.model_id]: true }))
-          props.onToast(`${prog.model_id} installed & SHA-256 verified!`)
-        }
-      })
       const subProv = subscribeDaemonEvent("provider", () => {
         if (disposed) return
         if (refreshTimer) window.clearTimeout(refreshTimer)
@@ -188,11 +157,9 @@ export function ComputeHubWorkspace(props: Props) {
         }, 250)
       })
       if (disposed) {
-        subProg()
         subProv()
         return
       }
-      offProg = subProg
       offProv = subProv
     })()
   })
@@ -232,10 +199,6 @@ export function ComputeHubWorkspace(props: Props) {
     filteredProviders().filter(
       (p) => !p.connected && !p.is_custom && p.featured_rank == null && !POPULAR_VOICE_IDS.has(p.id),
     ),
-  )
-
-  const offlineTranslators = createMemo(() =>
-    LOCAL_MODEL_CATALOG.filter((m) => m.category === "translation"),
   )
 
   const syncModelsDev = async () => {
@@ -432,15 +395,38 @@ export function ComputeHubWorkspace(props: Props) {
         </div>
       </section>
 
-      {/* TIER 1: LOCAL LIVE TRANSLATE STACK */}
+      {/* TIER 1: LOCAL LIVE TRANSLATE STACK & MODEL DOWNLOAD MANAGER */}
       <Show when={effectiveTier() === "local"}>
         <section class={`${glassClass("white")} sv-panel`}>
           <div class="sv-hex-stack">
-            <Show when={props.onOpenRuntimeSettings}>
-              <div class="sv-row sv-space" style={{ "padding-inline": "2px" }}>
-                <span class="sv-muted" style={{ "font-size": "12px" }}>
-                  {props.t("rt_llama_bundled_desc")}
-                </span>
+            <div class="sv-row sv-space" style={{ gap: "10px", "flex-wrap": "wrap" }}>
+              <div class="g-seg" role="tablist" aria-label={props.t("dm_subtabs_aria")}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={localSubTab() === "engines"}
+                  class={`g-seg__item ${glassClass(localSubTab() === "engines" ? "mint" : "gray", { button: true, ripple: true })} ${localSubTab() === "engines" ? "is-sel" : ""}`}
+                  onClick={() => setLocalSubTab("engines")}
+                >
+                  {props.t("dm_tab_engines")}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={localSubTab() === "manager"}
+                  class={`g-seg__item ${glassClass(localSubTab() === "manager" ? "teal" : "gray", { button: true, ripple: true })} ${localSubTab() === "manager" ? "is-sel" : ""}`}
+                  onClick={() => setLocalSubTab("manager")}
+                >
+                  <span>{props.t("dm_tab_manager")}</span>
+                  <Show when={activeDlCount() > 0}>
+                    <span class="sv-mini-tag is-amber" style={{ "margin-inline-start": "6px" }}>
+                      {activeDlCount()}
+                    </span>
+                  </Show>
+                </button>
+              </div>
+
+              <Show when={props.onOpenRuntimeSettings}>
                 <button
                   type="button"
                   class="sv-link-btn"
@@ -448,159 +434,35 @@ export function ComputeHubWorkspace(props: Props) {
                 >
                   {props.t("rt_manage_in_settings")} ›
                 </button>
-              </div>
-            </Show>
-
-            <LocalProvidersPanel
-              t={props.t}
-              onToast={props.onToast}
-              autoBootstrap={false}
-              onStateChange={(st) => {
-                props.onLocalStatusChanged?.({ online: st.online, starting: st.starting })
-                if (st.config) {
-                  setPipeCfg(st.config)
-                  props.onPipelineChanged?.(st.config)
-                }
-              }}
-            />
-
-            <div class="sv-hex-section">
-              <div class="sv-hex-section__head">
-                <span class="sv-hex-label">{props.t("hub_offline_sec")}</span>
-                <button
-                  type="button"
-                  class="sv-link-btn"
-                  onClick={() => setShowOfflineGguf((v) => !v)}
-                >
-                  {showOfflineGguf() ? props.t("hub_hide") : `${offlineTranslators().length} ${props.t("hub_models_count")}`}
-                </button>
-              </div>
-
-              <Show when={showOfflineGguf()}>
-                <div class="sv-group-card">
-                  <div class="sv-list-row">
-                    <div class="sv-list-row__main">
-                      <div class="sv-row" style={{ gap: "7px" }}>
-                        <strong>{props.t("hub_llama_title")}</strong>
-                        <span class="sv-mini-tag is-green">✓ {props.t("rt_bundled")}</span>
-                      </div>
-                      <span class="sv-muted">{props.t("rt_llama_bundled_desc")}</span>
-                    </div>
-                    <Show when={props.onOpenRuntimeSettings}>
-                      <div class="sv-list-row__action">
-                        <button
-                          type="button"
-                          class="sv-link-btn"
-                          onClick={() => props.onOpenRuntimeSettings?.()}
-                        >
-                          {props.t("rt_manage_in_settings")} ›
-                        </button>
-                      </div>
-                    </Show>
-                  </div>
-
-                  <For each={offlineTranslators()}>
-                    {(m) => {
-                      const prog = () => dlProgress()[m.id]
-                      const downloading = () => prog()?.stage === "downloading"
-                      const installed = () => Boolean(installedMap()[m.id])
-                      return (
-                        <div class="sv-list-row">
-                          <div class="sv-list-row__main">
-                            <div class="sv-row" style={{ gap: "7px" }}>
-                              <strong>{m.name}</strong>
-                              <span class="sv-mini-tag">{m.sizeGb} GB</span>
-                              <span class="sv-mini-tag is-green">{m.license}</span>
-                            </div>
-                            <span class="sv-muted">{m.summary}</span>
-                            <Show when={downloading()}>
-                              <div class="sv-meter sv-meter--slim" style={{ "margin-top": "4px" }}>
-                                <div class="sv-meter__fill" style={{ width: `${prog()!.percent}%` }} />
-                              </div>
-                            </Show>
-                          </div>
-                          <div class="sv-list-row__action">
-                            <Show when={installed()}>
-                              {(() => {
-                                const isThisRunning = () => llmRunning() && llmActiveModelId() === m.id
-                                return (
-                                  <button
-                                    type="button"
-                                    class={`${glassClass(isThisRunning() ? "coral" : "blue", { button: true, ripple: true })} g-btn g-btn--sm`}
-                                    onClick={async () => {
-                                      if (isThisRunning()) {
-                                        const sr = await daemon.llmStop()
-                                        if (sr?.ok) {
-                                          setLlmRunning(false)
-                                          setLlmActiveModelId(null)
-                                          props.onToast("llama-server stopped")
-                                        } else {
-                                          props.onToast("Failed to stop llama-server")
-                                        }
-                                      } else {
-                                        const r = await daemon.llmStart(m.id)
-                                        if (r.ok && r.data?.ok) {
-                                          setLlmRunning(true)
-                                          setLlmActiveModelId(m.id)
-                                          props.onToast(`llama-server running ${m.name}`)
-                                        } else {
-                                          props.onToast(r.data?.error ?? "Install llama-server first")
-                                        }
-                                      }
-                                    }}
-                                  >
-                                    {isThisRunning() ? props.t("hub_stop") : props.t("hub_launch")}
-                                  </button>
-                                )
-                              })()}
-                            </Show>
-                            <Show
-                              when={downloading()}
-                              fallback={
-                                <Show
-                                  when={!installed()}
-                                  fallback={
-                                    <span class="sv-mini-tag is-green" title="Model is installed and verified on disk">
-                                      {props.t("hub_installed")}
-                                    </span>
-                                  }
-                                >
-                                  <button
-                                    type="button"
-                                    class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
-                                    onClick={async () => {
-                                      const r = await daemon.modelDownload(m.id)
-                                      if (r.ok && r.data?.ok !== false) {
-                                        props.onToast(`Started SHA-256 download for ${m.name}`)
-                                      } else {
-                                        props.onToast(r.data?.error ?? "Daemon offline")
-                                      }
-                                    }}
-                                  >
-                                    {`${props.t("hub_download")} ${m.sizeGb} GB`}
-                                  </button>
-                                </Show>
-                              }
-                            >
-                              <button
-                                type="button"
-                                class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
-                                onClick={async () => {
-                                  const cr = await daemon.modelCancel(m.id)
-                                  if (!cr?.ok) props.onToast(`Failed to cancel ${m.name}`)
-                                }}
-                              >
-                                {props.t("hub_cancel")}
-                              </button>
-                            </Show>
-                          </div>
-                        </div>
-                      )
-                    }}
-                  </For>
-                </div>
               </Show>
             </div>
+
+            <Show when={localSubTab() === "engines"}>
+              <LocalProvidersPanel
+                t={props.t}
+                onToast={props.onToast}
+                autoBootstrap={false}
+                onStateChange={(st) => {
+                  props.onLocalStatusChanged?.({ online: st.online, starting: st.starting })
+                  if (st.config) {
+                    setPipeCfg(st.config)
+                    props.onPipelineChanged?.(st.config)
+                  }
+                }}
+              />
+            </Show>
+
+            <Show when={localSubTab() === "manager"}>
+              <ModelDownloadManager
+                t={props.t}
+                onToast={props.onToast}
+                onPipelineChanged={(cfg) => {
+                  setPipeCfg(cfg)
+                  props.onPipelineChanged?.(cfg)
+                }}
+                onActiveDownloadsChange={setActiveDlCount}
+              />
+            </Show>
           </div>
         </section>
       </Show>

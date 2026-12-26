@@ -123,6 +123,7 @@ pub async fn discover_remote_models(
         service_tier: None,
         auth_header_mode: auth_header_mode.to_string(),
         extra_headers,
+        extra_body: Default::default(),
         unresolved_vars: vec![],
     };
     let mut headers = BTreeMap::new();

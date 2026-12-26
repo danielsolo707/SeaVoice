@@ -7,10 +7,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const MAX_SPEAKERS_PER_SESSION: usize = 16;
-pub const MAX_PROTOTYPES_PER_SPEAKER: usize = 5;
-pub const MIN_UPDATE_SPEECH_SEC: f32 = 1.5;
+pub const MAX_PROTOTYPES_PER_SPEAKER: usize = 6;
+/// Minimum voiced speech duration to run embedding matching against existing clusters.
+pub const MIN_UPDATE_SPEECH_SEC: f32 = 1.0;
+/// Minimum voiced speech duration to update cluster centroids/prototypes or confirm a new speaker.
+pub const MIN_PROTOTYPE_SPEECH_SEC: f32 = 1.5;
 pub const MIN_NEW_CLUSTER_SPEECH_SEC: f32 = 1.8;
-pub const SHORT_CONTINUITY_GAP_SEC: f64 = 1.2;
+pub const SHORT_CONTINUITY_GAP_SEC: f64 = 1.4;
+const MAX_PENDING_CANDIDATES: usize = 6;
+const PENDING_TTL_SEC: f64 = 180.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -30,12 +35,13 @@ impl ClusterSensitivity {
         }
     }
 
-    /// Returns `(match_threshold, strong_update_threshold)`.
+    /// Returns `(match_threshold, strong_update_threshold)` calibrated for WeSpeaker
+    /// ResNet34-LM embeddings on real dialogue, video, and noisy/emotional speech.
     pub fn thresholds(self) -> (f32, f32) {
         match self {
-            Self::Low => (0.48, 0.66),
-            Self::Balanced => (0.56, 0.72),
-            Self::High => (0.64, 0.78),
+            Self::Low => (0.36, 0.52),
+            Self::Balanced => (0.42, 0.58),
+            Self::High => (0.50, 0.66),
         }
     }
 }
@@ -86,11 +92,21 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     (dot / (na.sqrt() * nb.sqrt())).clamp(-1.0, 1.0)
 }
 
+#[derive(Debug, Clone)]
+struct PendingCandidate {
+    embedding: Vec<f32>,
+    duration_sec: f32,
+    last_ts: f64,
+}
+
 #[derive(Debug, Default)]
 pub struct SessionClusterer {
     session_id: Option<i64>,
     sensitivity: ClusterSensitivity,
     clusters: BTreeMap<i64, Vec<SpeakerPrototype>>,
+    /// Borderline unconfirmed speaker candidates: requires a second matching utterance
+    /// before minting a permanent speaker ID, stopping 1-utterance phantom speaker explosion!
+    pending: Vec<PendingCandidate>,
     next_speaker_id: i64,
     last_speaker_id: Option<i64>,
     last_ts: f64,
@@ -106,6 +122,7 @@ impl SessionClusterer {
             session_id,
             sensitivity,
             clusters: BTreeMap::new(),
+            pending: Vec::new(),
             next_speaker_id: 1,
             last_speaker_id: None,
             last_ts: 0.0,
@@ -126,6 +143,7 @@ impl SessionClusterer {
     /// new prototypes until `reset(...)` starts a fresh session.
     pub fn clear_prototypes_keep_ids(&mut self) {
         self.clusters.clear();
+        self.pending.clear();
         self.last_speaker_id = None;
         self.last_ts = 0.0;
         self.persist_suppressed = true;
@@ -142,6 +160,7 @@ impl SessionClusterer {
     pub fn reset(&mut self, session_id: Option<i64>) {
         self.session_id = session_id;
         self.clusters.clear();
+        self.pending.clear();
         self.next_speaker_id = 1;
         self.last_speaker_id = None;
         self.last_ts = 0.0;
@@ -183,26 +202,56 @@ impl SessionClusterer {
         }
     }
 
-    /// Multi-prototype similarity: blends max (robust to shouting/whispering shifts) with top-2 mean.
+    /// Blended centroid + multi-prototype similarity:
+    /// - Duration-weighted L2-normalized centroid suppresses single-utterance BGM/emotion variance.
+    /// - Max prototype preserves recall across whispering/shouting pitch shifts.
     fn cluster_similarity(protos: &[SpeakerPrototype], emb: &[f32]) -> f32 {
         if protos.is_empty() {
             return 0.0;
         }
+        let dim = emb.len();
+        let mut centroid = vec![0.0f32; dim];
         let mut best = f32::NEG_INFINITY;
-        let mut second = f32::NEG_INFINITY;
         for p in protos {
             let s = cosine_similarity(&p.embedding, emb);
             if s > best {
-                second = best;
                 best = s;
-            } else if s > second {
-                second = s;
+            }
+            if p.embedding.len() == dim {
+                let w = p.duration_sec.clamp(1.0, 6.0) * p.quality_score.clamp(0.2, 1.5);
+                for (c, &v) in centroid.iter_mut().zip(p.embedding.iter()) {
+                    *c += v * w;
+                }
             }
         }
-        if second.is_finite() {
-            0.65 * best + 0.35 * ((best + second) * 0.5)
+        if protos.len() > 1 && l2_normalize(&mut centroid) {
+            let c_sim = cosine_similarity(&centroid, emb);
+            0.55 * c_sim + 0.45 * best
         } else {
             best
+        }
+    }
+
+    fn create_cluster(&mut self, emb: Vec<f32>, speech_sec: f32, ts: f64, sim: f32) -> ClusterDecision {
+        let id = self.next_speaker_id;
+        self.next_speaker_id += 1;
+        let quality = Self::quality_of(speech_sec, 1.0);
+        self.clusters.insert(
+            id,
+            vec![SpeakerPrototype {
+                embedding: emb,
+                duration_sec: speech_sec,
+                quality_score: quality,
+            }],
+        );
+        self.last_speaker_id = Some(id);
+        self.last_ts = ts;
+        ClusterDecision {
+            speaker_id: Some(id),
+            similarity: sim,
+            created_new: true,
+            updated_prototype: true,
+            mixed_overlap: false,
         }
     }
 
@@ -214,7 +263,12 @@ impl SessionClusterer {
         ts: f64,
         mixed_overlap: bool,
     ) -> ClusterDecision {
-        // Short utterance gate: never spawn clusters or pollute centroids.
+        // Expire stale pending candidates so old noise never causes delayed false promotions.
+        if ts > 0.0 {
+            self.pending.retain(|p| ts - p.last_ts <= PENDING_TTL_SEC);
+        }
+
+        // Very short utterance gate (<1.0s voiced): inherit continuity without spawning clusters.
         let Some(raw_emb) = embedding.filter(|e| !e.is_empty()) else {
             return self.assign_short(ts, speech_sec, mixed_overlap);
         };
@@ -227,7 +281,15 @@ impl SessionClusterer {
             return self.assign_short(ts, speech_sec, mixed_overlap);
         }
 
-        let (match_th, strong_th) = self.sensitivity.thresholds();
+        let (base_match_th, strong_th) = self.sensitivity.thresholds();
+        // Shorter voiced segments (1.0..1.8s) have noisier embeddings: slightly relax matching
+        // against existing speakers while refusing to update prototypes or spawn new speakers.
+        let match_th = if speech_sec < MIN_NEW_CLUSTER_SPEECH_SEC {
+            (base_match_th - 0.04).max(0.28)
+        } else {
+            base_match_th
+        };
+
         let best = self
             .clusters
             .iter()
@@ -236,33 +298,14 @@ impl SessionClusterer {
 
         match best {
             None => {
-                if mixed_overlap || speech_sec < MIN_NEW_CLUSTER_SPEECH_SEC {
+                if mixed_overlap || speech_sec < MIN_PROTOTYPE_SPEECH_SEC {
                     return self.assign_short(ts, speech_sec, mixed_overlap);
                 }
-                let id = self.next_speaker_id;
-                self.next_speaker_id += 1;
-                let quality = Self::quality_of(speech_sec, 1.0);
-                self.clusters.insert(
-                    id,
-                    vec![SpeakerPrototype {
-                        embedding: emb,
-                        duration_sec: speech_sec,
-                        quality_score: quality,
-                    }],
-                );
-                self.last_speaker_id = Some(id);
-                self.last_ts = ts;
-                ClusterDecision {
-                    speaker_id: Some(id),
-                    similarity: 1.0,
-                    created_new: true,
-                    updated_prototype: true,
-                    mixed_overlap: false,
-                }
+                self.create_cluster(emb, speech_sec, ts, 1.0)
             }
             Some((best_id, sim)) if sim >= strong_th => {
                 let mut updated = false;
-                if !mixed_overlap {
+                if !mixed_overlap && speech_sec >= MIN_PROTOTYPE_SPEECH_SEC {
                     let quality = Self::quality_of(speech_sec, sim);
                     if let Some(list) = self.clusters.get_mut(&best_id) {
                         let min_existing = list
@@ -302,43 +345,102 @@ impl SessionClusterer {
                     mixed_overlap,
                 }
             }
-            Some((_best_id, sim)) => {
+            Some((best_id, sim)) => {
                 // Distinct speaker candidate.
-                if !mixed_overlap
-                    && speech_sec >= MIN_NEW_CLUSTER_SPEECH_SEC
-                    && self.clusters.len() < MAX_SPEAKERS_PER_SESSION
-                {
-                    let id = self.next_speaker_id;
-                    self.next_speaker_id += 1;
-                    let quality = Self::quality_of(speech_sec, 1.0);
-                    self.clusters.insert(
-                        id,
-                        vec![SpeakerPrototype {
-                            embedding: emb,
-                            duration_sec: speech_sec,
-                            quality_score: quality,
-                        }],
-                    );
-                    self.last_speaker_id = Some(id);
-                    self.last_ts = ts;
-                    ClusterDecision {
-                        speaker_id: Some(id),
-                        similarity: sim,
-                        created_new: true,
-                        updated_prototype: true,
-                        mixed_overlap: false,
-                    }
-                } else {
-                    // Below match threshold and unable to create a new cluster (overlap,
-                    // short segment, or max speaker cap reached): report explicit unknown
-                    // instead of force-assigning to an unrelated known speaker.
-                    ClusterDecision {
+                if mixed_overlap || speech_sec < MIN_NEW_CLUSTER_SPEECH_SEC {
+                    return ClusterDecision {
                         speaker_id: None,
                         similarity: sim,
                         created_new: false,
                         updated_prototype: false,
                         mixed_overlap,
+                    };
+                }
+
+                // Cap reached: assign cleanly to best match if reasonably plausible instead of dropping all lines.
+                if self.clusters.len() >= MAX_SPEAKERS_PER_SESSION {
+                    let fallback_id = (sim >= base_match_th - 0.12).then_some(best_id);
+                    if let Some(id) = fallback_id {
+                        self.last_speaker_id = Some(id);
+                        self.last_ts = ts;
                     }
+                    return ClusterDecision {
+                        speaker_id: fallback_id,
+                        similarity: sim,
+                        created_new: false,
+                        updated_prototype: false,
+                        mixed_overlap,
+                    };
+                }
+
+                // Soft continuity band just below `base_match_th` (e.g. shouting/reverb/BGM dip):
+                // assign gently to `best_id` without polluting prototypes and WITHOUT queuing a
+                // duplicate speaker candidate (otherwise shouting twice spawns a phantom speaker!).
+                if sim >= base_match_th - 0.06 {
+                    self.last_speaker_id = Some(best_id);
+                    self.last_ts = ts;
+                    return ClusterDecision {
+                        speaker_id: Some(best_id),
+                        similarity: sim,
+                        created_new: false,
+                        updated_prototype: false,
+                        mixed_overlap,
+                    };
+                }
+
+                // Clearly distinct, clean, sufficiently long utterance (far below match_th):
+                // promote immediately so real 2-speaker conversations separate on turn 1.
+                let clearly_distinct =
+                    speech_sec >= 2.2 && sim < (base_match_th - 0.14);
+                if clearly_distinct {
+                    return self.create_cluster(emb, speech_sec, ts, sim);
+                }
+
+                // Borderline miss (between `base_match_th - 0.14` and `base_match_th - 0.06`,
+                // or shorter 1.8..2.2s utterance): require a second consistent utterance matching
+                // a pending candidate before creating a new speaker.
+                let pending_match = self
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (i, cosine_similarity(&p.embedding, &emb)))
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+
+                if let Some((idx, p_sim)) = pending_match {
+                    if p_sim >= base_match_th {
+                        let prev = self.pending.remove(idx);
+                        let mut dec = self.create_cluster(emb, speech_sec, ts, sim);
+                        if let Some(id) = dec.speaker_id {
+                            if let Some(list) = self.clusters.get_mut(&id) {
+                                list.push(SpeakerPrototype {
+                                    embedding: prev.embedding,
+                                    duration_sec: prev.duration_sec,
+                                    quality_score: Self::quality_of(prev.duration_sec, p_sim),
+                                });
+                                Self::trim_prototypes(list);
+                            }
+                        }
+                        dec.updated_prototype = true;
+                        return dec;
+                    }
+                }
+
+                // Record as pending candidate (bounded LRU) instead of immediately spawning a speaker.
+                if self.pending.len() >= MAX_PENDING_CANDIDATES {
+                    self.pending.remove(0);
+                }
+                self.pending.push(PendingCandidate {
+                    embedding: emb,
+                    duration_sec: speech_sec,
+                    last_ts: ts,
+                });
+
+                ClusterDecision {
+                    speaker_id: None,
+                    similarity: sim,
+                    created_new: false,
+                    updated_prototype: false,
+                    mixed_overlap,
                 }
             }
         }
@@ -419,8 +521,8 @@ mod tests {
         assert_eq!(d2.speaker_id, Some(2));
         assert!(d2.created_new);
 
-        // Borderline vector (~0.62 sim to A) assigns to 1 WITHOUT updating prototypes.
-        let borderline = vec![0.62, 0.25, 0.74, 0.0];
+        // Borderline vector (~0.49 sim to A, between 0.42 match and 0.58 strong) assigns to 1 WITHOUT updating prototypes.
+        let borderline = vec![0.49, 0.20, 0.848, 0.0];
         let d3 = c.assign(Some(&borderline), 2.2, 108.0, false);
         assert_eq!(d3.speaker_id, Some(1));
         assert!(!d3.updated_prototype);
@@ -468,5 +570,39 @@ mod tests {
         assert_eq!(after_clear.speaker_id, Some(3));
         c.reset(Some(43));
         assert!(!c.persist_suppressed());
+    }
+
+    #[test]
+    fn noisy_borderline_outliers_do_not_explode_speaker_count() {
+        let mut c = SessionClusterer::new(Some(99), ClusterSensitivity::Balanced);
+        let spk1 = vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let spk2 = vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(c.assign(Some(&spk1), 2.6, 10.0, false).speaker_id, Some(1));
+        assert_eq!(c.assign(Some(&spk2), 2.6, 14.0, false).speaker_id, Some(2));
+
+        // 1) Repeated shouting / BGM-shifted utterances of Speaker 1 (sim ~0.38):
+        // must softly assign to Speaker 1 without spawning any phantom speakers!
+        for i in 0..8 {
+            let mut v = vec![0.39, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            v[2 + (i % 4)] = 0.92;
+            let dec = c.assign(Some(&v), 2.0, 20.0 + i as f64 * 3.0, false);
+            assert_eq!(dec.speaker_id, Some(1));
+        }
+        assert_eq!(c.speaker_count(), 2);
+
+        // 2) Single-occurrence unconfirmed outliers (1.9s, sim ~0.32): stay pending, never explode.
+        for j in 0..4 {
+            let mut v = vec![0.32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            v[2 + j] = 0.94;
+            let _ = c.assign(Some(&v), 1.9, 50.0 + j as f64 * 3.0, false);
+        }
+        assert_eq!(c.speaker_count(), 2);
+
+        // 3) Genuine 3rd speaker (two consistent utterances) cleanly confirms as Speaker 3!
+        let spk3 = vec![0.31, 0.0, 0.0, 0.0, 0.0, 0.0, 0.95, 0.0];
+        let _ = c.assign(Some(&spk3), 2.0, 70.0, false);
+        let d3 = c.assign(Some(&spk3), 2.0, 74.0, false);
+        assert_eq!(d3.speaker_id, Some(3));
+        assert_eq!(c.speaker_count(), 3);
     }
 }

@@ -145,6 +145,7 @@ fn parse_host_port(url: &str) -> Result<(bool, String, u16), String> {
 }
 
 /// Shared TLS connector for Deepgram & Soniox WebSocket streaming.
+#[allow(deprecated)]
 fn build_tls_connector() -> Result<TlsConnector, String> {
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls_cfg = ClientConfig::builder_with_provider(Arc::new(

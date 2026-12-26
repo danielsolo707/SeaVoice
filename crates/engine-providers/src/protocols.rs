@@ -123,7 +123,7 @@ pub fn build_text_request(
     let mut headers = BTreeMap::new();
     apply_auth_headers(&mut headers, route, api_key);
 
-    match route.protocol.as_str() {
+    let build_result: Result<BuiltHttpRequest, String> = match route.protocol.as_str() {
         "messages" => {
             headers.entry("anthropic-version".into()).or_insert_with(|| "2023-06-01".into());
             let mut body = json!({
@@ -346,6 +346,30 @@ pub fn build_text_request(
             let url = format!("{base}{path}");
             Ok(BuiltHttpRequest { url, headers, body })
         }
+    };
+    let mut built = build_result?;
+
+    if !route.extra_body.is_empty() {
+        let overlay = Value::Object(serde_json::Map::from_iter(route.extra_body.clone()));
+        merge_json_values(&mut built.body, &overlay);
+    }
+    Ok(built)
+}
+
+/// Deep-merge JSON objects so custom `extra_body` can add keys or override nested
+/// defaults (e.g. `{"reasoning": {"effort": "none"}}`) without dropping sibling fields.
+fn merge_json_values(dst: &mut Value, src: &Value) {
+    match (dst.as_object_mut(), src.as_object()) {
+        (Some(d), Some(s)) => {
+            for (k, v) in s {
+                if let Some(existing) = d.get_mut(k) {
+                    merge_json_values(existing, v);
+                } else {
+                    d.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        _ => *dst = src.clone(),
     }
 }
 
@@ -635,6 +659,7 @@ mod tests {
             service_tier: Some("fast".into()),
             auth_header_mode: "bearer".into(),
             extra_headers: BTreeMap::new(),
+            extra_body: BTreeMap::new(),
             unresolved_vars: vec![],
         };
         let req = build_text_request(
@@ -679,6 +704,7 @@ mod tests {
             service_tier: Some("priority".into()),
             auth_header_mode: "bearer".into(),
             extra_headers: BTreeMap::new(),
+            extra_body: BTreeMap::new(),
             unresolved_vars: vec![],
         };
         let req = build_text_request(
@@ -713,5 +739,48 @@ mod tests {
 
         let err_sse = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"Unsupported model\"}}}\n\n";
         assert!(parse_sse_text_response("responses", err_sse).unwrap_err().contains("Unsupported model"));
+    }
+
+    #[test]
+    fn custom_extra_body_deep_merges_into_chat_completions() {
+        let route = RouteSpec {
+            provider_id: "custom-freeai".into(),
+            model_id: "auto/coding:free".into(),
+            protocol: "chat-completions".into(),
+            base_url: "https://www.freeai.com/api/v1".into(),
+            path: None,
+            compat: ApiCompat::default(),
+            temperature_allowed: true,
+            reasoning: ReasoningSpec::default(),
+            variant: None,
+            service_tier: None,
+            auth_header_mode: "bearer".into(),
+            extra_headers: BTreeMap::new(),
+            extra_body: BTreeMap::from([(
+                "reasoning".into(),
+                json!({ "effort": "none" }),
+            )]),
+            unresolved_vars: vec![],
+        };
+        let req = build_text_request(
+            &route,
+            "fai_test",
+            &BTreeMap::new(),
+            &TextRequestPayload {
+                system: "Translate".into(),
+                messages: vec![ChatMessage { role: "user".into(), content: "Hi".into() }],
+                max_tokens: 160,
+                temperature: Some(0.22),
+                stream: true,
+                variant: None,
+                prompt_cache_key: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(req.headers["Authorization"], "Bearer fai_test");
+        assert_eq!(req.body["model"], "auto/coding:free");
+        assert_eq!(req.body["max_tokens"], 160);
+        assert_eq!(req.body["reasoning"]["effort"], "none");
+        assert_eq!(req.body["stream"], true);
     }
 }

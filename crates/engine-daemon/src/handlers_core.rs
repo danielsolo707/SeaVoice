@@ -239,16 +239,33 @@ pub(crate) async fn api_room_translate(
         )
             .into_response();
     }
-    let line = st
-        .recent
-        .lock()
-        .iter()
-        .find(|l| l.id == q.id)
-        .cloned()
-        .or_else(|| {
-            st.active_session_entries()
-                .into_iter()
-                .find(|e| e.id as u64 == q.id)
+    // IMPORTANT: release `st.recent` lock BEFORE falling back to SQLite/session lookup.
+    // Holding `st.recent.lock()` across `.or_else(|| st.active_session_entries())` causes a
+    // self-deadlock on the non-reentrant parking_lot Mutex whenever `active_session_id` is None!
+    let line_from_recent = {
+        st.recent
+            .lock()
+            .iter()
+            .find(|l| l.id == q.id)
+            .cloned()
+    };
+    let line = if let Some(found) = line_from_recent {
+        Some(found)
+    } else if !st.pipeline_cfg.lock().privacy_mode {
+        let active_sid = st.capture.lock().active_session_id;
+        let store = st.store.lock();
+        let allowed_sid = active_sid.or_else(|| {
+            store
+                .list_sessions(1)
+                .ok()
+                .and_then(|v| v.into_iter().next().map(|s| s.id))
+        });
+        if let Some(sid) = allowed_sid {
+            store
+                .get_entry_by_id(q.id as i64)
+                .ok()
+                .flatten()
+                .filter(|e| e.session_id == sid)
                 .map(|e| LiveSubtitleLine {
                     id: e.id as u64,
                     speaker: e.speaker,
@@ -257,7 +274,12 @@ pub(crate) async fn api_room_translate(
                     lang: e.lang,
                     partial: false,
                 })
-        });
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let Some(item) = line else {
         return (
             StatusCode::NOT_FOUND,
@@ -322,6 +344,7 @@ pub(crate) struct LiveStartReq {
     pub(crate) loopback_device: Option<String>,
     pub(crate) mic_device: Option<String>,
     pub(crate) include_mic: Option<bool>,
+    pub(crate) include_loopback: Option<bool>,
     pub(crate) energy_threshold: Option<f32>,
     pub(crate) vad_mode: Option<String>,
     pub(crate) mode: Option<String>,
@@ -410,11 +433,12 @@ struct OpenedCaptureStreams {
 }
 
 pub(crate) async fn reopen_capture_from_saved(st: &Arc<DaemonState>) -> bool {
-    let (lb_dev, mic_dev, include_mic, thresh, vad_mode_str, target_app_clean) = {
+    let (lb_dev, mic_dev, include_loopback, include_mic, thresh, vad_mode_str, target_app_clean) = {
         let cap = st.capture.lock();
         (
             cap.last_loopback_device.clone(),
             cap.last_mic_device.clone(),
+            cap.last_include_loopback,
             cap.last_include_mic,
             cap.last_energy_threshold,
             cap.last_vad_mode.clone(),
@@ -431,6 +455,7 @@ pub(crate) async fn reopen_capture_from_saved(st: &Arc<DaemonState>) -> bool {
         st,
         lb_dev,
         mic_dev,
+        include_loopback,
         include_mic,
         thresh,
         vad_mode,
@@ -475,6 +500,7 @@ async fn open_capture_streams(
     st: &Arc<DaemonState>,
     loopback_device: Option<String>,
     mic_device: Option<String>,
+    include_loopback: bool,
     include_mic: bool,
     thresh: f32,
     vad_mode: MaxSpeechMode,
@@ -488,7 +514,13 @@ async fn open_capture_streams(
     let target_c = target_app_clean.clone();
 
     tokio::task::spawn_blocking(move || {
-        let mut capture_mode = "wasapi-loopback".to_string();
+        let mut capture_mode = if include_loopback {
+            "wasapi-loopback".to_string()
+        } else if include_mic {
+            "mic-only".to_string()
+        } else {
+            "idle".to_string()
+        };
         let mut lb_out: Option<CaptureSession> = None;
         let mut mic_out: Option<CaptureSession> = None;
         let mut local_warnings = Vec::new();
@@ -497,26 +529,54 @@ async fn open_capture_streams(
         let mut pl_out: Option<engine_native_win::ProcessLoopbackSession> = None;
 
         #[cfg(windows)]
-        if let Some(ref app_name) = target_c {
-            if let Some(pid) = engine_native_win::find_audio_app_pid(app_name) {
-                let mut seg =
-                    engine_audio::SpeechSegmenter::new(SpeakerChannel::Them, thresh, vad_mode);
-                seg.device_name = format!("{app_name} (PID {pid})");
-                let tel_tx_p = tel_tx.clone();
-                let seg_tx_p = seg_tx.clone();
-                match engine_native_win::ProcessLoopbackSession::start(pid, move |pcm16k| {
-                    let (tel, maybe_seg) = seg.push_16k(pcm16k);
-                    let _ = tel_tx_p.send(tel);
-                    if let Some(captured) = maybe_seg {
-                        let _ = seg_tx_p.send(captured);
+        if include_loopback {
+            if let Some(ref app_name) = target_c {
+                let candidate_pids = engine_native_win::find_audio_app_pids(app_name);
+                if candidate_pids.is_empty() {
+                    local_warnings.push(format!(
+                        "No active audio process found for '{app_name}' — using gated system loopback"
+                    ));
+                } else {
+                    let mut last_pl_err = None;
+                    for pid in candidate_pids {
+                        let mut seg = engine_audio::SpeechSegmenter::new(
+                            SpeakerChannel::Them,
+                            thresh,
+                            vad_mode,
+                        );
+                        seg.device_name = format!("{app_name} (PID {pid})");
+                        let tel_tx_p = tel_tx.clone();
+                        let seg_tx_p = seg_tx.clone();
+                        match engine_native_win::ProcessLoopbackSession::start(
+                            pid,
+                            move |pcm16k| {
+                                if pcm16k.is_empty() {
+                                    if let Some(captured) = seg.flush_tail() {
+                                        let _ = seg_tx_p.send(captured);
+                                    }
+                                    return;
+                                }
+                                let (tel, maybe_seg) = seg.push_16k(pcm16k);
+                                let _ = tel_tx_p.send(tel);
+                                if let Some(captured) = maybe_seg {
+                                    let _ = seg_tx_p.send(captured);
+                                }
+                            },
+                        ) {
+                            Ok(sess) => {
+                                pl_out = Some(sess);
+                                capture_mode = "process-loopback".into();
+                                last_pl_err = None;
+                                break;
+                            }
+                            Err(e) => {
+                                last_pl_err = Some(format!("{e} (PID {pid})"));
+                            }
+                        }
                     }
-                }) {
-                    Ok(sess) => {
-                        pl_out = Some(sess);
-                        capture_mode = "process-loopback".into();
-                    }
-                    Err(e) => {
-                        local_warnings.push(format!("process-loopback fallback ({app_name}): {e}"));
+                    if let Some(err_msg) = last_pl_err {
+                        local_warnings
+                            .push(format!("process-loopback fallback ({app_name}): {err_msg}"));
                     }
                 }
             }
@@ -532,7 +592,7 @@ async fn open_capture_streams(
                 false
             }
         };
-        if !has_pl {
+        if include_loopback && !has_pl {
             match CaptureSession::start(
                 lb_dev,
                 SpeakerChannel::Them,
@@ -552,15 +612,23 @@ async fn open_capture_streams(
         }
 
         if include_mic {
+            // Laptop built-in microphone arrays typically run quieter than WASAPI loopback;
+            // cap the mic energy threshold at 0.0045 (adaptive noise floor still protects against hiss).
+            let mic_thresh = thresh.min(0.0045);
             match CaptureSession::start(
                 mic_dev,
                 SpeakerChannel::You,
-                thresh,
+                mic_thresh,
                 vad_mode,
                 tel_tx,
                 seg_tx,
             ) {
-                Ok(sess) => mic_out = Some(sess),
+                Ok(sess) => {
+                    mic_out = Some(sess);
+                    if !include_loopback {
+                        capture_mode = "mic-only".into();
+                    }
+                }
                 Err(e) => local_warnings.push(format!("mic: {e}")),
             }
         }
@@ -617,6 +685,12 @@ pub(crate) async fn api_live_start(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && s != "all");
     let include_mic = req.include_mic.unwrap_or(false);
+    let include_loopback = req.include_loopback.unwrap_or(true);
+    let (include_loopback, include_mic) = if !include_loopback && !include_mic {
+        (true, false)
+    } else {
+        (include_loopback, include_mic)
+    };
 
     // Fast path: if a warm session is already open & paused with matching target/device, resume in <1ms!
     {
@@ -624,6 +698,8 @@ pub(crate) async fn api_live_start(
         if capture_has_streams(&cap)
             && cap.target_app == target_app_clean
             && cap.last_loopback_device == req.loopback_device
+            && cap.last_mic_device == req.mic_device
+            && cap.last_include_loopback == include_loopback
             && cap.last_include_mic == include_mic
         {
             if cap.paused {
@@ -679,6 +755,7 @@ pub(crate) async fn api_live_start(
         &st,
         req.loopback_device.clone(),
         req.mic_device.clone(),
+        include_loopback,
         include_mic,
         thresh,
         vad_mode,
@@ -730,6 +807,7 @@ pub(crate) async fn api_live_start(
         };
         cap.last_loopback_device = req.loopback_device;
         cap.last_mic_device = req.mic_device;
+        cap.last_include_loopback = include_loopback;
         cap.last_include_mic = include_mic;
         cap.last_vad_mode = vad_mode_str;
         cap.last_mode = mode;
@@ -737,8 +815,14 @@ pub(crate) async fn api_live_start(
         let seq = st.live_state_seq.fetch_add(1, Ordering::SeqCst) + 1;
         (cap.active_session_id, seq)
     };
-    if running {
+    if lb_active {
         st.watchdog.heartbeat("audio_loopback", "healthy");
+    }
+    if mic_active {
+        st.watchdog.heartbeat("audio_mic", "healthy");
+    }
+    for w in &warnings {
+        st.log_event("warn", "audio", w.clone(), None, None);
     }
 
     Json(json!({
@@ -813,6 +897,7 @@ pub(crate) async fn api_live_resume(
             .as_ref()
             .map(|s| !s.is_alive())
             .unwrap_or(false))
+            || (cap.mic.as_ref().map(|s| !s.is_alive()).unwrap_or(false))
             || ({
                 #[cfg(windows)]
                 {
@@ -1721,9 +1806,13 @@ pub(crate) async fn execute_translation_with_context(
         .or_else(|| stored.as_ref().and_then(|c| c.default_model.clone()))
         .unwrap_or_default();
     let eff_key = explicit_key.or_else(|| stored.as_ref().map(|c| c.api_key.clone()));
-    let eff_base = override_base
-        .or(local_llm_url)
-        .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()));
+    let eff_base = if pid == "local-gguf" {
+        override_base.or(local_llm_url)
+    } else {
+        override_base
+            .or(local_llm_url)
+            .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()))
+    };
 
     let mref = engine_providers::ModelRef::new(&pid, eff_model).with_variant(tr_variant);
     let outcome = crate::providers_api::execute_routed_text(
@@ -1864,10 +1953,14 @@ pub(crate) async fn execute_translation_guarded(
         } else {
             None
         };
-        let eff_base = override_base
-            .clone()
-            .or(local_llm_url)
-            .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()));
+        let eff_base = if pid == "local-gguf" {
+            override_base.clone().or(local_llm_url)
+        } else {
+            override_base
+                .clone()
+                .or(local_llm_url)
+                .or_else(|| stored.as_ref().and_then(|c| c.base_url.clone()))
+        };
         if let Ok(o) = crate::providers_api::execute_routed_text(
             st,
             "translate",

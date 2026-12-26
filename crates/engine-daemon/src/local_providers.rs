@@ -796,6 +796,179 @@ pub(crate) struct LocalProvidersQuery {
     pub(crate) force: Option<bool>,
 }
 
+/// List all installed local GGUF translation/LLM models (from `manifest.json` + disk scan under `models/gguf/`).
+pub(crate) fn list_installed_local_gguf_llms(st: &DaemonState) -> Vec<InstalledModelRecord> {
+    let asr_files: Vec<&'static str> = engine_transcribe::CATALOG_MODELS
+        .iter()
+        .map(|m| m.artifact.filename)
+        .collect();
+    st.models.list_local_llm_models(&asr_files)
+}
+
+/// Resolve a requested `local-gguf` model identifier (exact ID, case-insensitive ID, filename stem,
+/// or fallback to first downloaded local LLM GGUF when empty/"default").
+pub(crate) fn resolve_local_gguf_model(
+    st: &DaemonState,
+    requested: &str,
+) -> Option<InstalledModelRecord> {
+    let list = list_installed_local_gguf_llms(st);
+    let needle = requested.trim();
+    if needle.is_empty() || needle.eq_ignore_ascii_case("default") {
+        return list.into_iter().next();
+    }
+    // 1. Exact ID match
+    if let Some(m) = list.iter().find(|r| r.id == needle) {
+        return Some(m.clone());
+    }
+    // 2. Case-insensitive ID or filename/stem match
+    let low = needle.to_ascii_lowercase();
+    if let Some(m) = list.iter().find(|r| {
+        r.id.eq_ignore_ascii_case(&low)
+            || std::path::Path::new(&r.file_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|f| f.eq_ignore_ascii_case(&low))
+            || std::path::Path::new(&r.file_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|f| f.eq_ignore_ascii_case(&low))
+    }) {
+        return Some(m.clone());
+    }
+    // 3. Direct path match if caller passed the full file path (e.g. legacy llama-server /v1/models id)
+    if let Some(m) = list
+        .iter()
+        .find(|r| r.file_path.eq_ignore_ascii_case(needle))
+    {
+        return Some(m.clone());
+    }
+    None
+}
+
+/// Ensure bundled `llama-server` is running and has `requested_model` loaded and passing `/health`.
+/// Serialized via `st.llm_op_lock` so concurrent clicks or parallel live translation lines never race.
+/// Returns `(base_url, resolved_model_id, active_device, fallback_reason)`.
+pub(crate) async fn ensure_local_gguf_ready_and_loaded(
+    st: &DaemonState,
+    requested_model: &str,
+) -> Result<(String, String, Option<String>, Option<String>), String> {
+    let _op_guard = st.llm_op_lock.lock().await;
+    let rec = resolve_local_gguf_model(st, requested_model).ok_or_else(|| {
+        if requested_model.trim().is_empty() {
+            "No local GGUF translation model is installed yet. Download one in Local Models → Download Manager.".to_string()
+        } else {
+            format!(
+                "Local GGUF model '{}' was not found on disk. Download or import it in Local Models → Download Manager.",
+                requested_model.trim()
+            )
+        }
+    })?;
+
+    // Fast path: already running this exact model and answering /health!
+    let already = {
+        let mut mgr = st.llm_mgr.lock();
+        if mgr.is_running()
+            && (mgr.model_id.as_deref() == Some(rec.id.as_str())
+                || mgr
+                    .model_path
+                    .as_ref()
+                    .is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&rec.file_path)))
+        {
+            mgr.base_url()
+                .map(|url| (url, mgr.active_device.clone(), mgr.fallback_reason.clone()))
+        } else {
+            None
+        }
+    };
+    if let Some((url, dev, fb)) = already {
+        let origin = origin_from_base_url(&url);
+        let healthy = st
+            .local_http
+            .get(format!("{origin}/health"))
+            .timeout(Duration::from_millis(900))
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false);
+        if healthy {
+            return Ok((url, rec.id, dev, fb));
+        }
+    }
+
+    st.log_event(
+        "info",
+        "llama-server",
+        format!("Starting built-in llama-server for '{}'...", rec.id),
+        Some(rec.file_path.clone()),
+        None,
+    );
+    let device_mode = st.pipeline_cfg.lock().compute_device_mode.clone();
+    let hw = st
+        .hardware_cache
+        .lock()
+        .as_ref()
+        .map(|(_, h)| h.clone())
+        .unwrap_or_else(probe_local_hardware);
+    let data_dir = st.data_dir.clone();
+    let model_id = rec.id.clone();
+    let gguf_path = PathBuf::from(&rec.file_path);
+    let t0 = Instant::now();
+
+    // Note: keep `llm_mgr` lock only during the blocking spawn/health wait while `llm_op_lock`
+    // serializes callers; `start_with_mode` stops any previous server cleanly before spawning.
+    let res = tokio::task::spawn_blocking(move || {
+        let mut tmp_mgr = LocalLlmServerManager::default();
+        let port = tmp_mgr.start_with_mode(
+            &data_dir,
+            &model_id,
+            &gguf_path,
+            &device_mode,
+            hw.has_vulkan,
+            hw.vram_free_mb,
+        )?;
+        Ok::<(LocalLlmServerManager, u16), String>((tmp_mgr, port))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("llama-server launch task failed: {e}")));
+
+    match res {
+        Ok((new_mgr, port)) => {
+            let dev = new_mgr.active_device.clone();
+            let fb = new_mgr.fallback_reason.clone();
+            let ngl = new_mgr.active_ngl;
+            {
+                let mut guard = st.llm_mgr.lock();
+                guard.stop();
+                *guard = new_mgr;
+            }
+            let base_url = format!("http://127.0.0.1:{port}/v1");
+            let elapsed_ms = t0.elapsed().as_millis();
+            st.log_event(
+                "info",
+                "llama-server",
+                format!(
+                    "Built-in llama-server ready for '{}' on {} ({elapsed_ms}ms)",
+                    rec.id,
+                    dev.as_deref().unwrap_or("local")
+                ),
+                Some(format!("Port: {port} · ngl: {:?} · {base_url}", ngl)),
+                fb.clone(),
+            );
+            Ok((base_url, rec.id, dev, fb))
+        }
+        Err(err) => {
+            st.log_event(
+                "error",
+                "llama-server",
+                format!("Failed to start built-in llama-server for '{}'", rec.id),
+                Some(err.clone()),
+                Some("Check free GPU VRAM or switch Compute Device to Auto / CPU in Settings → Local AI.".into()),
+            );
+            Err(err)
+        }
+    }
+}
+
 pub(crate) async fn api_local_providers(
     State(st): State<Arc<DaemonState>>,
     headers: HeaderMap,
@@ -819,18 +992,52 @@ pub(crate) async fn api_local_providers(
         .filter(|s| !s.trim().is_empty())
         .or_else(|| ol_cred.as_ref().and_then(|c| c.base_url.clone()))
         .unwrap_or_else(|| "http://127.0.0.1:11434/v1".into());
-    let llama_url = st
-        .llm_mgr
-        .lock()
-        .base_url()
-        .unwrap_or_else(|| "http://127.0.0.1:8080/v1".into());
+    let (llama_url, llama_running_model, llama_device) = {
+        let mut mgr = st.llm_mgr.lock();
+        let url = mgr
+            .base_url()
+            .unwrap_or_else(|| "http://127.0.0.1:8080/v1".into());
+        let running_id = if mgr.is_running() {
+            mgr.model_id.clone()
+        } else {
+            None
+        };
+        let dev = mgr.active_device.clone();
+        (url, running_id, dev)
+    };
     let custom_url_opt = q
         .custom_url
         .filter(|s| !s.trim().is_empty())
         .or_else(|| custom_cred.as_ref().and_then(|c| c.base_url.clone()));
 
+    let local_gguf_records = list_installed_local_gguf_llms(&st);
+    let catalog_names: HashMap<String, String> = builtin_downloadable_catalog()
+        .into_iter()
+        .map(|c| (c.id, c.name))
+        .collect();
+    let local_gguf_models: Vec<DiscoveredLocalModel> = local_gguf_records
+        .iter()
+        .map(|rec| {
+            let is_loaded = llama_running_model
+                .as_deref()
+                .is_some_and(|rid| rid.eq_ignore_ascii_case(&rec.id));
+            DiscoveredLocalModel {
+                id: rec.id.clone(),
+                display_name: catalog_names.get(&rec.id).cloned(),
+                owned_by: Some("local-gguf".into()),
+                loaded: Some(is_loaded),
+                downloaded: Some(true),
+                quantization: (!rec.quant.is_empty()).then(|| rec.quant.clone()),
+                params: None,
+                size_bytes: Some(rec.size_bytes),
+                max_context_length: Some(4096),
+            }
+        })
+        .collect();
+    let llama_bin_found = discover_llama_server(&st.data_dir).is_some();
+
     // Probe disk models & live HTTP endpoints concurrently so discovery finishes in max(t) instead of sum(t).
-    let (disk_models, p_ol, p_llama) = tokio::join!(
+    let (disk_models, p_ol, mut p_llama) = tokio::join!(
         get_cached_lms_disk_models(&st, q.force.unwrap_or(false)),
         probe_local_provider(
             &st.local_http,
@@ -846,15 +1053,40 @@ pub(crate) async fn api_local_providers(
         probe_local_provider(
             &st.local_http,
             "local-gguf",
-            "llama-server (Built-in)",
+            "Built-in Local GGUF (llama-server)",
             &llama_url,
             None,
-            "Launch supervised GGUF llama-server from Local Models",
+            "Runs downloaded GGUF translation models directly on Vulkan GPU or CPU — no external app needed",
             &pipe.translation_provider_id,
             &pipe.translation_model,
             None,
         ),
     );
+    p_llama.cli_available = llama_bin_found;
+    if let Some(dev) = llama_device {
+        if p_llama.online {
+            p_llama.hint = format!("Running on {dev} · {}", p_llama.base_url);
+        }
+    }
+    // Replace raw Windows path ids reported by older llama-server instances with our clean manifest IDs,
+    // and merge all downloaded local GGUF translation models so users can 1-click Load & Use them!
+    if !local_gguf_models.is_empty() {
+        p_llama.models.retain(|m| {
+            !m.id.contains('\\')
+                && !m.id.contains('/')
+                && !local_gguf_models
+                    .iter()
+                    .any(|dm| dm.id.eq_ignore_ascii_case(&m.id))
+        });
+        for dm in local_gguf_models {
+            p_llama.models.push(dm);
+        }
+        p_llama.models.sort_by(|a, b| {
+            let la = a.loaded.unwrap_or(false);
+            let lb = b.loaded.unwrap_or(false);
+            lb.cmp(&la).then_with(|| a.id.cmp(&b.id))
+        });
+    }
     let p_lm = probe_local_provider(
         &st.local_http,
         "lmstudio",
@@ -1242,10 +1474,11 @@ pub(crate) async fn api_local_provider_connect(
         )
             .into_response();
     }
-    let base_url = req
+    let mut base_url = req
         .base_url
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| default_base_url(&pid).to_string());
+    let mut resolved_model = model.clone();
     let key = req
         .api_key
         .filter(|s| !s.trim().is_empty())
@@ -1257,18 +1490,42 @@ pub(crate) async fn api_local_provider_connect(
 
     let mut lm_warning: Option<String> = None;
     let mut loaded_now = false;
+    let mut active_device: Option<String> = None;
     if pid == "lmstudio" && req.auto_load.unwrap_or(true) {
-        match ensure_lmstudio_ready_and_loaded(&st, &base_url, &model).await {
+        match ensure_lmstudio_ready_and_loaded(&st, &base_url, &resolved_model).await {
             Ok(loaded) => loaded_now = loaded,
             Err(e) => lm_warning = Some(e),
         }
+    } else if pid == "local-gguf" && req.auto_load.unwrap_or(true) {
+        match ensure_local_gguf_ready_and_loaded(&st, &resolved_model).await {
+            Ok((live_url, clean_id, dev, fb)) => {
+                base_url = live_url;
+                resolved_model = clean_id;
+                loaded_now = true;
+                active_device = dev;
+                lm_warning = fb;
+            }
+            Err(e) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "ok": false, "error": e })),
+                )
+                    .into_response();
+            }
+        }
     }
 
+    // For `local-gguf`, never persist an ephemeral random port as a static base_url in vault.json!
+    let vault_base = if pid == "local-gguf" {
+        None
+    } else {
+        Some(base_url.clone())
+    };
     let _ = st.vault.set_provider(&ProviderCredential {
         provider_id: pid.clone(),
         api_key: key,
-        base_url: Some(base_url.clone()),
-        default_model: Some(model.clone()),
+        base_url: vault_base,
+        default_model: Some(resolved_model.clone()),
     });
 
     let (prev_key, prev_tier, updated_cfg) = {
@@ -1281,7 +1538,7 @@ pub(crate) async fn api_local_provider_connect(
         let prev_tier = cfg.translation_tier.clone();
         cfg.translation_tier = "local".into();
         cfg.translation_provider_id = pid.clone();
-        cfg.translation_model = model.clone();
+        cfg.translation_model = resolved_model.clone();
         cfg.translation_variant = None;
         cfg.fallback_chain = crate::pipeline::normalize_fallback_chain(&cfg);
         cfg.fallback_provider_id = cfg.fallback_chain.first().map(|h| h.provider_id.clone());
@@ -1290,7 +1547,7 @@ pub(crate) async fn api_local_provider_connect(
     };
     *st.last_pipeline_error.lock() = None;
     save_persisted_settings(&st);
-    let new_key = crate::pipeline::route_key_of(&pid, &model, None);
+    let new_key = crate::pipeline::route_key_of(&pid, &resolved_model, None);
     st.record_route_success(&new_key);
     if prev_key != new_key || prev_tier != "local" {
         // Switching the primary to this local route mid-session: abort/re-dispatch
@@ -1300,7 +1557,7 @@ pub(crate) async fn api_local_provider_connect(
             "route.config_switched",
             json!({
                 "provider_id": pid,
-                "model": model,
+                "model": resolved_model,
                 "variant": Value::Null,
             }),
         );
@@ -1311,8 +1568,9 @@ pub(crate) async fn api_local_provider_connect(
         "ok": true,
         "provider_id": pid,
         "base_url": base_url,
-        "model": model,
+        "model": resolved_model,
         "loaded": loaded_now,
+        "device": active_device,
         "warning": lm_warning,
         "config": updated_cfg,
     }))
@@ -1363,19 +1621,25 @@ pub(crate) async fn api_local_bootstrap(
     }
     let _guard = BootstrapGuard(&st.bootstrap_in_progress);
     let req = body.map(|b| b.0).unwrap_or_default();
-    let (asr_is_local, llm_is_lmstudio, current_lm_model) = {
+    let (asr_is_local, llm_is_lmstudio, llm_is_local_gguf, current_local_model) = {
         let pipe = st.pipeline_cfg.lock();
         let asr_loc = pipe.asr_tier == "local";
         let lm_loc = pipe.translation_tier == "local" && pipe.translation_provider_id == "lmstudio";
-        let m = if lm_loc && !pipe.translation_model.is_empty() && pipe.translation_model != "deepseek-flash" {
+        let gguf_loc =
+            pipe.translation_tier == "local" && pipe.translation_provider_id == "local-gguf";
+        let m = if (lm_loc || gguf_loc)
+            && !pipe.translation_model.is_empty()
+            && pipe.translation_model != "deepseek-flash"
+        {
             pipe.translation_model.clone()
         } else {
             String::new()
         };
-        (asr_loc, lm_loc, m)
+        (asr_loc, lm_loc, gguf_loc, m)
     };
     let want_worker = req.start_gpu_worker.unwrap_or(asr_is_local);
     let want_lm = req.start_lmstudio.unwrap_or(llm_is_lmstudio);
+    let want_gguf = llm_is_local_gguf && !want_lm;
     let mut warnings: Vec<String> = Vec::new();
 
     // Run ASR + Silero VAD load and LM Studio server/model startup IN PARALLEL for near-2x faster boot!
@@ -1490,7 +1754,24 @@ pub(crate) async fn api_local_bootstrap(
             .llm_model
             .clone()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| current_lm_model.clone());
+            .unwrap_or_else(|| current_local_model.clone());
+        if want_gguf {
+            return match ensure_local_gguf_ready_and_loaded(&st, &lm_model_used).await {
+                Ok((_, resolved_id, _, fb)) => {
+                    let mut pipe = st.pipeline_cfg.lock();
+                    pipe.translation_tier = "local".into();
+                    pipe.translation_provider_id = "local-gguf".into();
+                    pipe.translation_model = resolved_id.clone();
+                    (true, resolved_id, None, fb)
+                }
+                Err(e) => (
+                    false,
+                    lm_model_used,
+                    None,
+                    Some(format!("Built-in llama-server: {e}")),
+                ),
+            };
+        }
         if !want_lm {
             return (false, lm_model_used, None, None);
         }

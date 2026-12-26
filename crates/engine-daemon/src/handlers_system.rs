@@ -78,17 +78,22 @@ pub(crate) async fn api_llm_status(
         return code.into_response();
     }
     let llama_path = discover_llama_server(&st.data_dir);
+    let installed_models = list_installed_local_gguf_llms(&st);
     let mut mgr = st.llm_mgr.lock();
     let running = mgr.is_running();
+    let base_url = mgr.base_url();
     Json(json!({
         "ok": true,
         "running": running,
         "port": mgr.port(),
+        "base_url": base_url,
         "model_id": mgr.model_id,
         "ngl": mgr.active_ngl,
+        "device": mgr.active_device,
         "fallback_reason": mgr.fallback_reason,
         "llama_server_found": llama_path.is_some(),
         "llama_server_path": llama_path.map(|p| p.to_string_lossy().into_owned()),
+        "installed_models": installed_models,
     }))
     .into_response()
 }
@@ -97,6 +102,8 @@ pub(crate) async fn api_llm_status(
 pub(crate) struct LlmStartReq {
     pub(crate) model_id: String,
     pub(crate) gguf_path: Option<String>,
+    #[serde(default)]
+    pub(crate) activate: Option<bool>,
 }
 
 pub(crate) async fn api_llm_start(
@@ -107,60 +114,116 @@ pub(crate) async fn api_llm_start(
     if let Err(code) = check_host(&headers, st.allow_lan) {
         return code.into_response();
     }
-    let path = match req.gguf_path.filter(|s| !s.trim().is_empty()) {
-        Some(p) => PathBuf::from(p),
-        None => {
-            let manifest = st.models.load_manifest().unwrap_or_default();
-            match manifest.models.get(&req.model_id) {
-                Some(rec) => PathBuf::from(&rec.file_path),
-                None => {
-                    return (
-                        StatusCode::NOT_FOUND,
-                        Json(json!({ "ok": false, "error": format!("Model '{}' is not downloaded yet", req.model_id) })),
-                    )
-                        .into_response()
+    let activate = req.activate.unwrap_or(true);
+    let explicit_path = req.gguf_path.filter(|s| !s.trim().is_empty());
+
+    let started = if let Some(p_str) = explicit_path {
+        let _op_guard = st.llm_op_lock.lock().await;
+        let path = PathBuf::from(p_str);
+        let device_mode = st.pipeline_cfg.lock().compute_device_mode.clone();
+        let hw = st
+            .hardware_cache
+            .lock()
+            .as_ref()
+            .map(|(_, h)| h.clone())
+            .unwrap_or_else(probe_local_hardware);
+        let data_dir = st.data_dir.clone();
+        let model_id = req.model_id.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let mut tmp_mgr = LocalLlmServerManager::default();
+            let port = tmp_mgr.start_with_mode(
+                &data_dir,
+                &model_id,
+                &path,
+                &device_mode,
+                hw.has_vulkan,
+                hw.vram_free_mb,
+            )?;
+            Ok::<(LocalLlmServerManager, u16), String>((tmp_mgr, port))
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("llama-server start task failed: {e}")));
+        match res {
+            Ok((new_mgr, port)) => {
+                let dev = new_mgr.active_device.clone();
+                let fb = new_mgr.fallback_reason.clone();
+                {
+                    let mut guard = st.llm_mgr.lock();
+                    guard.stop();
+                    *guard = new_mgr;
                 }
+                Ok((format!("http://127.0.0.1:{port}/v1"), req.model_id.clone(), dev, fb))
             }
+            Err(e) => Err(e),
         }
+    } else {
+        ensure_local_gguf_ready_and_loaded(&st, &req.model_id).await
     };
-    let device_mode = st.pipeline_cfg.lock().compute_device_mode.clone();
-    let hw = st
-        .hardware_cache
-        .lock()
-        .as_ref()
-        .map(|(_, h)| h.clone())
-        .unwrap_or_else(probe_local_hardware);
-    let data_dir = st.data_dir.clone();
-    let model_id = req.model_id.clone();
-    let st_bg = st.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        let mut mgr = st_bg.llm_mgr.lock();
-        let port = mgr.start_with_mode(
-            &data_dir,
-            &model_id,
-            &path,
-            &device_mode,
-            hw.has_vulkan,
-            hw.vram_free_mb,
-        )?;
-        Ok::<(u16, Option<i32>, Option<String>), String>((
-            port,
-            mgr.active_ngl,
-            mgr.fallback_reason.clone(),
-        ))
-    })
-    .await
-    .unwrap_or_else(|e| Err(format!("llama-server start task failed: {e}")));
-    match res {
-        Ok((port, ngl, fallback_reason)) => Json(json!({
-            "ok": true,
-            "model_id": req.model_id,
-            "port": port,
-            "ngl": ngl,
-            "fallback_reason": fallback_reason,
-            "base_url": format!("http://127.0.0.1:{port}/v1"),
-        }))
-        .into_response(),
+
+    match started {
+        Ok((base_url, resolved_id, device, fallback_reason)) => {
+            let (port, ngl) = {
+                let mgr = st.llm_mgr.lock();
+                (mgr.port(), mgr.active_ngl)
+            };
+            let mut updated_cfg = None;
+            if activate {
+                let _ = st.vault.set_provider(&ProviderCredential {
+                    provider_id: "local-gguf".into(),
+                    api_key: "local".into(),
+                    base_url: None,
+                    default_model: Some(resolved_id.clone()),
+                });
+                let (prev_key, prev_tier, cfg_snap) = {
+                    let mut cfg = st.pipeline_cfg.lock();
+                    let prev_key = crate::pipeline::route_key_of(
+                        &cfg.translation_provider_id,
+                        &cfg.translation_model,
+                        cfg.translation_variant.as_deref(),
+                    );
+                    let prev_tier = cfg.translation_tier.clone();
+                    cfg.translation_tier = "local".into();
+                    cfg.translation_provider_id = "local-gguf".into();
+                    cfg.translation_model = resolved_id.clone();
+                    cfg.translation_variant = None;
+                    cfg.fallback_chain = crate::pipeline::normalize_fallback_chain(&cfg);
+                    cfg.fallback_provider_id =
+                        cfg.fallback_chain.first().map(|h| h.provider_id.clone());
+                    cfg.fallback_model = cfg.fallback_chain.first().map(|h| h.model.clone());
+                    (prev_key, prev_tier, cfg.clone())
+                };
+                *st.last_pipeline_error.lock() = None;
+                save_persisted_settings(&st);
+                let new_key = crate::pipeline::route_key_of("local-gguf", &resolved_id, None);
+                st.record_route_success(&new_key);
+                if prev_key != new_key || prev_tier != "local" {
+                    st.bump_config_gen();
+                    st.emit_provider_event(
+                        "route.config_switched",
+                        json!({
+                            "provider_id": "local-gguf",
+                            "model": resolved_id,
+                            "variant": Value::Null,
+                        }),
+                    );
+                }
+                crate::pipeline::reconcile_pending_translations(st.clone());
+                updated_cfg = Some(cfg_snap);
+            }
+            Json(json!({
+                "ok": true,
+                "ready": true,
+                "model_id": resolved_id,
+                "port": port,
+                "ngl": ngl,
+                "device": device,
+                "fallback_reason": fallback_reason,
+                "base_url": base_url,
+                "activated": activate,
+                "config": updated_cfg,
+            }))
+            .into_response()
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": e })),
@@ -360,7 +423,7 @@ pub(crate) async fn api_pipeline_diagnostics(
         has_prov_auth(&cfg.asr_provider_id)
     };
     let mt_ready = if cfg.translation_provider_id == "local-gguf" {
-        llm_running
+        llm_running || !list_installed_local_gguf_llms(&st).is_empty()
     } else if matches!(cfg.translation_provider_id.as_str(), "lmstudio" | "ollama")
         || st
             .vault_v2

@@ -1247,6 +1247,7 @@ impl CatalogStore {
             service_tier,
             auth_header_mode,
             extra_headers,
+            extra_body: Default::default(),
             unresolved_vars,
         })
     }

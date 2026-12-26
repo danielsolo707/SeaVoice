@@ -170,6 +170,27 @@ pub fn available_devices() -> Vec<String> {
         .collect()
 }
 
+/// Prefer discrete GPU (`DeviceType::Gpu`) over integrated GPU (`DeviceType::Igpu`) over CPU
+/// so dual-GPU laptops (Intel iGPU + NVIDIA/AMD dGPU) always accelerate ASR on the fast dGPU.
+fn pick_preferred_device() -> Option<transcribe_cpp::Device> {
+    ensure_backends_init();
+    let devs = catch_unwind(devices).ok()?;
+    let rank = |t: DeviceType| match t {
+        DeviceType::Gpu => 0u8,
+        DeviceType::Igpu => 1,
+        DeviceType::Accel => 2,
+        DeviceType::Cpu => 3,
+        _ => 4,
+    };
+    devs.into_iter().min_by_key(|d| rank(d.device_type))
+}
+
+fn pick_discrete_gpu_device() -> Option<transcribe_cpp::Device> {
+    ensure_backends_init();
+    let devs = catch_unwind(devices).ok()?;
+    devs.into_iter().find(|d| d.device_type == DeviceType::Gpu)
+}
+
 fn optimal_session_options(device_type: DeviceType) -> SessionOptions {
     match device_type {
         DeviceType::Gpu | DeviceType::Igpu => SessionOptions {
@@ -470,10 +491,8 @@ pub struct TranscribeEngine {
 impl Default for TranscribeEngine {
     fn default() -> Self {
         ensure_backends_init();
-        let first_dev = catch_unwind(|| devices().into_iter().next())
-            .ok()
-            .flatten();
-        let is_gpu = first_dev
+        let best_dev = pick_preferred_device();
+        let is_gpu = best_dev
             .as_ref()
             .map(|d| matches!(d.device_type, DeviceType::Gpu | DeviceType::Igpu))
             .unwrap_or(false);
@@ -485,7 +504,7 @@ impl Default for TranscribeEngine {
             backend: if is_gpu { "vulkan" } else { "cpu" }.into(),
             backend_requested: "auto".into(),
             fallback_reason: None,
-            device_name: first_dev
+            device_name: best_dev
                 .map(|d| d.name)
                 .unwrap_or_else(|| "CPU (native transcribe.cpp)".into()),
             is_gpu,
@@ -726,12 +745,14 @@ impl TranscribeEngine {
         self.reaper.flush_sync();
 
         let try_backend = |backend: Backend,
+                           explicit_device: Option<transcribe_cpp::Device>,
                            fallback_reason: Option<String>|
          -> Result<LoadedModel, String> {
             let t0 = Instant::now();
             let res = catch_unwind(AssertUnwindSafe(|| -> Result<LoadedModel, String> {
                 let mopts = ModelOptions {
                     backend,
+                    device: explicit_device,
                     ..Default::default()
                 };
                 let model = Model::load_with(&path, &mopts).map_err(|e| {
@@ -793,29 +814,40 @@ impl TranscribeEngine {
         };
 
         let loaded_res = match pref {
-            BackendPreference::Cpu => try_backend(Backend::Cpu, None),
+            BackendPreference::Cpu => try_backend(Backend::Cpu, None, None),
             BackendPreference::Gpu => {
                 if !is_vulkan_compiled() {
                     Err("This binary was not built with Vulkan GPU support.".into())
                 } else if !is_vulkan_runtime_available() {
                     Err("Vulkan loader (vulkan-1.dll) is not installed on this system. Install a GPU driver or switch Compute Device to Auto / CPU.".into())
+                } else if let Some(dgpu) = pick_discrete_gpu_device() {
+                    try_backend(Backend::Vulkan, Some(dgpu), None)
+                        .or_else(|_| try_backend(Backend::Vulkan, None, None))
                 } else {
-                    try_backend(Backend::Vulkan, None)
+                    try_backend(Backend::Vulkan, None, None)
                 }
             }
             BackendPreference::Auto => {
                 if !is_vulkan_compiled() {
                     try_backend(
                         Backend::Cpu,
+                        None,
                         Some("Binary built without Vulkan GPU support".into()),
                     )
                 } else if !is_vulkan_runtime_available() {
                     try_backend(
                         Backend::Cpu,
+                        None,
                         Some("vulkan-1.dll not found (no GPU driver) — running on CPU".into()),
                     )
                 } else {
-                    match try_backend(Backend::Auto, None) {
+                    let gpu_try = if let Some(dgpu) = pick_discrete_gpu_device() {
+                        try_backend(Backend::Vulkan, Some(dgpu), None)
+                            .or_else(|_| try_backend(Backend::Auto, None, None))
+                    } else {
+                        try_backend(Backend::Auto, None, None)
+                    };
+                    match gpu_try {
                         Ok(m) => Ok(m),
                         Err(gpu_err) => {
                             tracing::warn!(
@@ -823,6 +855,7 @@ impl TranscribeEngine {
                             );
                             try_backend(
                                 Backend::Cpu,
+                                None,
                                 Some(format!("Fell back to CPU: {gpu_err}")),
                             )
                         }
@@ -859,8 +892,21 @@ impl TranscribeEngine {
         vocabulary: &str,
         cancel: Option<&CancelToken>,
     ) -> Result<TranscribeOutput, String> {
+        self.transcribe_pcm_vad_checked(pcm, language_hint, vocabulary, cancel, false)
+    }
+
+    /// Transcribe 16 kHz mono PCM; pass `skip_vad = true` when the caller already ran
+    /// `contains_speech(pcm)` so Silero VAD v6.2 is not executed twice on the same audio.
+    pub fn transcribe_pcm_vad_checked(
+        &self,
+        pcm: &[f32],
+        language_hint: Option<&str>,
+        vocabulary: &str,
+        cancel: Option<&CancelToken>,
+        skip_vad: bool,
+    ) -> Result<TranscribeOutput, String> {
         // Silero VAD v6.2 gate — drop pure silence/music before calling ASR!
-        if !self.vad.contains_speech(pcm) {
+        if !skip_vad && !self.vad.contains_speech(pcm) {
             return Ok(TranscribeOutput {
                 text: String::new(),
                 language: language_hint.unwrap_or("auto").to_string(),

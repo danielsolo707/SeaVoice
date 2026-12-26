@@ -217,7 +217,8 @@ function FloatingOverlay() {
           cur.original !== srv.original ||
           cur.translation !== srv.translation ||
           cur.partial !== srv.partial ||
-          cur.lang !== srv.lang
+          cur.lang !== srv.lang ||
+          cur.speaker !== srv.speaker
         ) {
           changed = true
           return { ...srv, updated_at: now }
@@ -540,9 +541,13 @@ function FloatingOverlay() {
       setListening(Boolean(r.data?.running ?? true))
       setPaused(Boolean(r.data?.paused ?? false))
     } else {
+      const capMode = localStorage.getItem("seavoice_capture_mode") || "system"
       const r = await daemon.liveStart({
         mode: "live",
         loopback_device: localStorage.getItem("seavoice_audio_device") || "default",
+        mic_device: localStorage.getItem("seavoice_mic_device") || "default",
+        include_loopback: capMode !== "mic",
+        include_mic: capMode === "mic" || capMode === "both",
         vad_mode: localStorage.getItem("seavoice_vad_mode") || "auto",
       })
       if (r.data?.state_seq !== undefined) lastStateSeq = Math.max(lastStateSeq, r.data.state_seq)

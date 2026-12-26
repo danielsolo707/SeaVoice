@@ -808,3 +808,617 @@ pub(crate) async fn api_worker_restart(
     }))
     .into_response()
 }
+
+// ── ComfyUI-Style Unified Local Model Download Manager Endpoints ──
+
+fn sanitize_model_slug(raw: &str) -> String {
+    let slug: String = raw
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches(['-', '.']);
+    if trimmed.is_empty() {
+        format!("custom-gguf-{}", unix_now() as u64)
+    } else {
+        trimmed.chars().take(64).collect()
+    }
+}
+
+fn llm_catalog_meta(id: &str) -> (&'static str, &'static str, &'static str, f32) {
+    match id {
+        "hy-mt3-1.8b" => (
+            "Fast 1.8B multilingual translator (33+ languages, ultra-low VRAM).",
+            "Apache-2.0",
+            "33+ languages",
+            1.8,
+        ),
+        "hy-mt3-7b" => (
+            "High-accuracy 7B multilingual translator — ideal for movies, Persian & technical nuance.",
+            "Apache-2.0",
+            "33+ languages",
+            5.4,
+        ),
+        "galtransl-v4-4b" => (
+            "Specialized 4B model tuned for anime, visual novels, and Japanese/Chinese dialogue.",
+            "MIT",
+            "JA / ZH / EN",
+            3.2,
+        ),
+        _ => (
+            "Local GGUF model running directly on bundled llama-server (Vulkan GPU / CPU).",
+            "GGUF",
+            "Multilingual",
+            4.0,
+        ),
+    }
+}
+
+/// Unified Download Manager snapshot (`GET /api/models/manager`):
+/// Combines all Speech (ASR) GGUFs + custom ASR + Hex shared models + all Local Translation LLM GGUFs
+/// + active downloads + disk usage & partial byte totals.
+pub(crate) async fn api_models_manager(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let data_dir = st.data_dir.clone();
+    let models_root = st.models.root().to_path_buf();
+    let active_dls: Vec<String> = st.download_cancels.lock().keys().cloned().collect();
+    let pipe = st.pipeline_cfg.lock().clone();
+    let asr_status = st.transcribe.status();
+    let (llm_running, loaded_llm_model, llm_device) = {
+        let mut mgr = st.llm_mgr.lock();
+        let running = mgr.is_running();
+        (
+            running,
+            if running { mgr.model_id.clone() } else { None },
+            if running { mgr.active_device.clone() } else { None },
+        )
+    };
+
+    let installed_llms = list_installed_local_gguf_llms(&st);
+    let active_dls_c = active_dls.clone();
+    let ddir_c = data_dir.clone();
+    let mroot_c = models_root.clone();
+    let asr_models = tokio::task::spawn_blocking(move || live_pro::verify_asr_models(&ddir_c))
+        .await
+        .unwrap_or_default();
+
+    let mut items: Vec<Value> = Vec::new();
+    let mut total_disk_bytes: u64 = 0;
+    let mut partial_bytes: u64 = 0;
+    let mut seen_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. Built-in Translation LLM GGUF catalog entries
+    let mut seen_llm_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for entry in builtin_downloadable_catalog() {
+        if entry.category != "translation" {
+            continue;
+        }
+        seen_llm_ids.insert(entry.id.clone());
+        let installed_rec = installed_llms.iter().find(|r| r.id == entry.id);
+        let dest = mroot_c.join(&entry.filename);
+        let part = dest.with_extension("part");
+        let part_sz = if part.is_file() {
+            std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let is_downloading = active_dls_c.iter().any(|d| d == &entry.id);
+        let (status, disk_bytes, local_path, source) = if is_downloading {
+            partial_bytes += part_sz;
+            ("downloading", part_sz, None, "catalog")
+        } else if let Some(rec) = installed_rec {
+            if seen_paths.insert(rec.file_path.to_ascii_lowercase()) {
+                total_disk_bytes += rec.size_bytes;
+            }
+            (
+                "installed",
+                rec.size_bytes,
+                Some(rec.file_path.clone()),
+                "seavoice",
+            )
+        } else if part_sz > 0 {
+            partial_bytes += part_sz;
+            total_disk_bytes += part_sz;
+            ("incomplete", part_sz, Some(part.to_string_lossy().into_owned()), "seavoice")
+        } else {
+            ("available", 0, None, "catalog")
+        };
+
+        let (desc, license, langs, vram_gb) = llm_catalog_meta(&entry.id);
+        let is_loaded = llm_running
+            && loaded_llm_model
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&entry.id));
+        let is_active = pipe.translation_provider_id == "local-gguf"
+            && pipe.translation_model.eq_ignore_ascii_case(&entry.id);
+        items.push(json!({
+            "id": entry.id,
+            "name": entry.name,
+            "description": desc,
+            "category": "translation",
+            "runtime": "llama-server",
+            "quant": entry.quant,
+            "license": license,
+            "languages_label": langs,
+            "vram_gb": vram_gb,
+            "expected_bytes": entry.size_bytes,
+            "disk_bytes": disk_bytes,
+            "status": status,
+            "source": source,
+            "local_path": local_path,
+            "loaded": is_loaded,
+            "active": is_active,
+            "can_delete": status == "installed" || status == "incomplete",
+            "is_custom": false,
+        }));
+    }
+
+    // 2. Any custom/URL-downloaded/manually-placed Local LLM GGUFs on disk
+    for rec in &installed_llms {
+        if seen_llm_ids.contains(&rec.id) {
+            continue;
+        }
+        if seen_paths.insert(rec.file_path.to_ascii_lowercase()) {
+            total_disk_bytes += rec.size_bytes;
+        }
+        let is_loaded = llm_running
+            && loaded_llm_model
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&rec.id));
+        let is_active = pipe.translation_provider_id == "local-gguf"
+            && pipe.translation_model.eq_ignore_ascii_case(&rec.id);
+        let display = std::path::Path::new(&rec.file_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&rec.id)
+            .to_string();
+        items.push(json!({
+            "id": rec.id,
+            "name": display,
+            "description": "Custom local GGUF translation model (llama-server)",
+            "category": "translation",
+            "runtime": "llama-server",
+            "quant": if rec.quant.is_empty() { "GGUF" } else { &rec.quant },
+            "license": "Local",
+            "languages_label": "Multilingual",
+            "vram_gb": ((rec.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)) * 1.15 * 10.0).round() / 10.0,
+            "expected_bytes": rec.size_bytes,
+            "disk_bytes": rec.size_bytes,
+            "status": "installed",
+            "source": "custom",
+            "local_path": rec.file_path,
+            "loaded": is_loaded,
+            "active": is_active,
+            "can_delete": true,
+            "is_custom": true,
+        }));
+    }
+
+    // 3. All Speech (ASR) models (21 pinned catalog + custom imported + Hex shared)
+    for m in asr_models {
+        let is_downloading = active_dls_c.iter().any(|d| d == &m.id);
+        let status = if is_downloading {
+            "downloading"
+        } else if m.status == "verified" {
+            "installed"
+        } else if m.status == "incomplete" {
+            "incomplete"
+        } else {
+            "available"
+        };
+        if m.status == "incomplete" {
+            partial_bytes += m.size_bytes_on_disk;
+        }
+        if m.source == "seavoice" || m.source == "custom" {
+            if let Some(ref lp) = m.local_path {
+                if seen_paths.insert(lp.to_ascii_lowercase()) {
+                    total_disk_bytes += m.size_bytes_on_disk;
+                }
+            } else if m.size_bytes_on_disk > 0 {
+                total_disk_bytes += m.size_bytes_on_disk;
+            }
+        }
+        let is_loaded = asr_status.loaded
+            && asr_status
+                .model_id
+                .as_deref()
+                .is_some_and(|id| id == m.id);
+        let is_active = pipe.asr_tier == "local" && pipe.asr_model == m.id;
+        let quant = engine_local_models::infer_quant_from_filename(&m.filename)
+            .unwrap_or_else(|| "GGUF".into());
+        items.push(json!({
+            "id": m.id,
+            "name": m.name,
+            "description": m.description,
+            "category": "asr",
+            "runtime": "transcribe-cpp",
+            "architecture": m.architecture,
+            "quant": quant,
+            "license": m.license,
+            "languages_label": m.languages_label,
+            "vram_gb": m.vram_gb,
+            "expected_bytes": m.expected_bytes,
+            "disk_bytes": m.size_bytes_on_disk,
+            "status": status,
+            "source": m.source,
+            "local_path": m.local_path,
+            "loaded": is_loaded,
+            "active": is_active,
+            "can_delete": (m.source == "seavoice" || m.source == "custom" || m.status == "incomplete"),
+            "is_custom": m.is_custom,
+            "issues": m.issues,
+        }));
+    }
+
+    Json(json!({
+        "ok": true,
+        "models_dir": models_root.to_string_lossy(),
+        "total_disk_bytes": total_disk_bytes,
+        "partial_bytes": partial_bytes,
+        "active_downloads": active_dls,
+        "active_asr_model": pipe.asr_model,
+        "loaded_asr_model": if asr_status.loaded { asr_status.model_id } else { None },
+        "asr_device": asr_status.device_name,
+        "active_llm_provider": pipe.translation_provider_id,
+        "active_llm_model": pipe.translation_model,
+        "loaded_llm_model": loaded_llm_model,
+        "llm_device": llm_device,
+        "items": items,
+    }))
+    .into_response()
+}
+
+/// Delete a downloaded local translation LLM GGUF (`DELETE /api/models/local/{id}`).
+pub(crate) async fn api_models_delete_local(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let clean_id = id.trim().to_string();
+    if clean_id.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "model id is required" })),
+        )
+            .into_response();
+    }
+    if let Some(flag) = st.download_cancels.lock().remove(&clean_id) {
+        flag.store(true, Ordering::SeqCst);
+    }
+    // Stop llama-server first if this exact model is currently mapped in memory.
+    {
+        let mut mgr = st.llm_mgr.lock();
+        if mgr
+            .model_id
+            .as_deref()
+            .is_some_and(|mid| mid.eq_ignore_ascii_case(&clean_id))
+        {
+            mgr.stop();
+        }
+    }
+    let root = st.models.root().to_path_buf();
+    let id_bg = clean_id.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        engine_local_models::LocalModelStore::new(root).delete_installed_model(&id_bg)
+    })
+    .await
+    .unwrap_or_else(|e| Err(engine_local_models::ModelError::Server(e.to_string())));
+
+    match res {
+        Ok(freed) => {
+            st.log_event(
+                "info",
+                "models",
+                format!(
+                    "Deleted local model '{clean_id}' ({:.1} MB freed)",
+                    freed as f64 / (1024.0 * 1024.0)
+                ),
+                None,
+                None,
+            );
+            Json(json!({ "ok": true, "id": clean_id, "freed_bytes": freed })).into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct DownloadUrlReq {
+    pub(crate) url: String,
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    #[serde(default)]
+    pub(crate) category: Option<String>, // "translation" | "asr"
+    #[serde(default)]
+    pub(crate) quant: Option<String>,
+}
+
+/// Download any custom HuggingFace / direct HTTPS `.gguf` URL with SSRF protection,
+/// resumable streaming, live MB/s progress, GGUF magic check, and automatic registration.
+pub(crate) async fn api_models_download_url(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<DownloadUrlReq>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let url = req.url.trim().to_string();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "URL must start with https:// or http://" })),
+        )
+            .into_response();
+    }
+    if engine_providers::is_ssrf_blocked_url(&url) || is_loopback_url(&url) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "ssrf_blocked: Blocked unsafe or loopback URL" })),
+        )
+            .into_response();
+    }
+    let Ok(parsed) = reqwest::Url::parse(&url) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Invalid download URL" })),
+        )
+            .into_response();
+    };
+    let category = match req.category.as_deref().unwrap_or("translation").trim() {
+        "asr" => "asr".to_string(),
+        _ => "translation".to_string(),
+    };
+    let url_fname = parsed
+        .path_segments()
+        .and_then(|mut s| s.next_back())
+        .unwrap_or("")
+        .trim();
+    let raw_stem = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| url_fname.strip_suffix(".gguf"))
+        .or_else(|| url_fname.strip_suffix(".GGUF"))
+        .unwrap_or("custom-model");
+    let slug = sanitize_model_slug(raw_stem);
+    let safe_fname = format!("{slug}.gguf");
+    let dest_rel = if category == "asr" {
+        format!("custom-downloads/{safe_fname}")
+    } else {
+        format!("gguf/{slug}/{safe_fname}")
+    };
+    let quant = req
+        .quant
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| engine_local_models::infer_quant_from_filename(&safe_fname))
+        .unwrap_or_else(|| "GGUF".into());
+
+    if let Some(prev) = st.download_cancels.lock().remove(&slug) {
+        prev.store(true, Ordering::SeqCst);
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.download_cancels
+        .lock()
+        .insert(slug.clone(), cancel.clone());
+    let st_bg = st.clone();
+    let slug_bg = slug.clone();
+    let cat_bg = category.clone();
+
+    tokio::spawn(async move {
+        let res = st_bg
+            .models
+            .download_verified(
+                &slug_bg,
+                &[url.clone()],
+                &dest_rel,
+                None,
+                None,
+                Some(&st_bg.download_tx),
+                Some(&cancel),
+            )
+            .await;
+        match res {
+            Ok((path, digest, size)) => {
+                if cat_bg == "asr" {
+                    let ddir = st_bg.data_dir.clone();
+                    let p_clone = path.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        engine_transcribe::import_custom_model_file(&ddir, &p_clone)
+                    })
+                    .await;
+                } else {
+                    let _ = st_bg.models.record_installed(InstalledModelRecord {
+                        id: slug_bg.clone(),
+                        category: "translation".into(),
+                        runtime: "llama-server".into(),
+                        quant,
+                        file_path: path.to_string_lossy().into_owned(),
+                        sha256: digest,
+                        size_bytes: size,
+                    });
+                }
+                st_bg.log_event(
+                    "info",
+                    "models",
+                    format!("Downloaded custom GGUF '{slug_bg}' ({:.1} MB)", size as f64 / (1024.0 * 1024.0)),
+                    Some(path.to_string_lossy().into_owned()),
+                    None,
+                );
+            }
+            Err(e) => {
+                st_bg.log_event(
+                    "warn",
+                    "models",
+                    format!("Custom URL download '{slug_bg}' did not finish: {e}"),
+                    Some(url),
+                    None,
+                );
+            }
+        }
+        st_bg.download_cancels.lock().remove(&slug_bg);
+    });
+
+    Json(json!({
+        "ok": true,
+        "started": slug,
+        "category": category,
+        "filename": safe_fname,
+    }))
+    .into_response()
+}
+
+/// Import any local `.gguf` LLM file from disk into `manifest.json` (`POST /api/models/import-llm`)
+/// so it appears immediately in the Download Manager & Built-in Local GGUF (`llama-server`).
+pub(crate) async fn api_models_import_llm(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    body: Option<Json<AddModelFileReq>>,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let chosen_path = match body.and_then(|b| b.0.path).filter(|s| !s.trim().is_empty()) {
+        Some(p) => p,
+        None => {
+            match tokio::task::spawn_blocking(engine_native_win::pick_gguf_file_interactive)
+                .await
+                .unwrap_or_else(|e| Err(engine_native_win::NativeError::Os(e.to_string())))
+            {
+                Ok(Some(p)) => p,
+                Ok(None) => return Json(json!({ "ok": true, "cancelled": true })).into_response(),
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "ok": false, "error": e.to_string() })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    };
+    let pbuf = PathBuf::from(&chosen_path);
+    if !pbuf.is_file() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": format!("File not found: {chosen_path}") })),
+        )
+            .into_response();
+    }
+    if !engine_local_models::has_gguf_magic(&pbuf) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "Selected file does not have a valid GGUF header" })),
+        )
+            .into_response();
+    }
+    let size_bytes = std::fs::metadata(&pbuf).map(|m| m.len()).unwrap_or(0);
+    let fname = pbuf
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("local-model.gguf")
+        .to_string();
+    let stem = pbuf
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("local-model");
+    let id = sanitize_model_slug(stem);
+    let quant = engine_local_models::infer_quant_from_filename(&fname).unwrap_or_else(|| "GGUF".into());
+    let rec = InstalledModelRecord {
+        id: id.clone(),
+        category: "translation".into(),
+        runtime: "llama-server".into(),
+        quant,
+        file_path: pbuf.to_string_lossy().into_owned(),
+        sha256: String::new(),
+        size_bytes,
+    };
+    match st.models.record_installed(rec.clone()) {
+        Ok(()) => {
+            st.log_event(
+                "info",
+                "models",
+                format!("Registered local GGUF LLM '{id}'"),
+                Some(rec.file_path.clone()),
+                None,
+            );
+            Json(json!({ "ok": true, "model": rec })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Open `<data_dir>/models` in Windows Explorer (`POST /api/models/open-folder`).
+pub(crate) async fn api_models_open_folder(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let dir = st.models.root().to_path_buf();
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+    }
+    Json(json!({ "ok": true, "path": dir.to_string_lossy() })).into_response()
+}
+
+/// Remove all orphaned `.part` and `.partial` files in `<data_dir>/models` (`POST /api/models/clean-partials`).
+pub(crate) async fn api_models_clean_partials(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(code) = check_host(&headers, st.allow_lan) {
+        return code.into_response();
+    }
+    let root = st.models.root().to_path_buf();
+    let (removed, freed_bytes) = tokio::task::spawn_blocking(move || {
+        engine_local_models::LocalModelStore::new(root).clean_partial_files()
+    })
+    .await
+    .unwrap_or((0, 0));
+    if removed > 0 {
+        st.log_event(
+            "info",
+            "models",
+            format!(
+                "Cleaned {removed} partial download file(s), freed {:.1} MB",
+                freed_bytes as f64 / (1024.0 * 1024.0)
+            ),
+            None,
+            None,
+        );
+    }
+    Json(json!({
+        "ok": true,
+        "removed": removed,
+        "freed_bytes": freed_bytes,
+    }))
+    .into_response()
+}

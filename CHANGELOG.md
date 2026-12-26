@@ -2,6 +2,35 @@
 
 All notable changes to **SeaVoice** are documented in this file.
 
+## [0.3.3] - 2026-12-26 — Built-in GGUF Vulkan Loading, Per-App Crash & Mic Fixes, Diarization Overhaul, ComfyUI-Style Model Download Manager & Settings/About Redesign
+
+### Direct Local Models (`local-gguf` / `llama-server`) & Discrete Vulkan GPU Selection
+- **Fixed built-in local GGUF loading & connection (`worker_supervisor.rs`, `local_providers.rs`, `providers_api.rs`, `handlers_core.rs`)**: `llama-server` now probes `--list-devices` to pick the discrete Vulkan GPU (e.g., `Vulkan1` / RTX laptop GPU over integrated graphics) via `--device`, passes `--alias <model_id>`, `-c 4096`, `--parallel 2`, and `-fa on` (with safe fallback), polls `/health` (`200 OK`) up to 60s before reporting ready, captures a 40-line stderr ring buffer (`CREATE_NO_WINDOW`) for actionable diagnostics, and exposes `active_device`.
+- **Automatic local GGUF discovery & auto-load**: installed GGUFs under `%LOCALAPPDATA%\SeaVoice\models\gguf\` (e.g., `Hy-MT3-7B-Q4_K_M.gguf`) are merged directly into `local-gguf` on `/api/local/providers`, serialized via `llm_op_lock`, and auto-loaded seamlessly on `POST /api/local/providers/connect`, `POST /api/local/bootstrap`, `POST /api/providers/test`, and `POST /api/translate` without persisting stale ephemeral ports to the vault.
+- **First-class Built-in Local Models UI (`LocalProvidersPanel.tsx`)**: promoted `Built-in Local Models (GGUF · llama-server)` above LM Studio so downloaded local GGUFs show live `In VRAM` status, `Load & Use`, `Test Translation`, and `Unload` controls directly.
+
+### Per-App Audio Capture Crash, Laptop Microphone & Built-in ASR Latency Fixes
+- **Fixed per-app audio capture heap corruption crash (`engine-native-win/process_loopback.rs`)**: wrapped the stack-backed `VT_BLOB` `PROPVARIANT` in `ManuallyDrop` and ensured all COM objects drop before `CoUninitialize()`, eliminating `STATUS_HEAP_CORRUPTION` on capture start/stop. Added active-session-first multi-PID resolution (`find_audio_app_pids`), multi-format `IAudioClient` fallback, idle silence-flush ticks, and `flush_flag` support.
+- **Overhauled laptop microphone capture (`engine-audio`, `handlers_core.rs`, `LiveWorkspace.tsx`, `SettingsModal.tsx`, `overlay.tsx`)**: added full `cpal::SampleFormat` support (`F32`, `F64`, `I8`, `I16`, `I32`, `U8`, `U16`, `U32`), `supported_input_configs()` fallback, exact-before-substring device selection (`in:N:`/`out:N:` prefix stripping), quiet laptop mic gain normalization (`normalize_mic_segment`), `include_loopback` mode supporting **System Audio**, **Microphone Only**, and **System + Mic**, quick **Mic** toggle pill in Live, Microphone selector in Settings, watchdog/resume awareness, and Windows Microphone privacy guidance.
+- **Accelerated built-in `transcribe.cpp` ASR (`engine-audio`, `engine-transcribe`, `handlers_core.rs`, `pipeline.rs`)**:
+  - Replaced per-sample trig resampling with a `OnceLock`-cached polyphase Blackman-sinc filter bank (exact 3:1 for 48k→16k and 64-phase for 44.1k→16k).
+  - Prioritized discrete Vulkan GPUs (`pick_preferred_device` / `pick_discrete_gpu_device`) over integrated GPUs on dual-GPU laptops.
+  - Eliminated double Silero VAD execution (`skip_vad`), coalesced superseded queued partial segments in `run_live_pipeline_inner` to eliminate multi-second ASR backlog, and added GPU partial gating (`>= 650ms`) for large 2B models.
+
+### Speaker Diarization Accuracy Overhaul (`engine-diarize`)
+- **Fixed severe speaker over-counting**: aligned `fbank.rs` with WeSpeaker ResNet34-LM (`OnceLock`-cached 8000Hz Nyquist HTK mel filterbank + Hamming window), added `trim_silence_for_embedding` + `embed_trimmed()` so leading/trailing silence never corrupts CMN or inflates speech duration, and upgraded `SessionClusterer` with duration-weighted L2-normalized centroid + prototype blending (`0.55*centroid + 0.45*best`), calibrated thresholds, soft continuity band without phantom queuing, and pending-candidate confirmation requiring a 2nd consistent utterance for borderline new speakers.
+- **Verified on real bundled `WeSpeaker ResNet34-LM` + real speech**: same-speaker cosine similarity `~0.86–0.92`, cross-speaker `~0.19–0.27`, 100% accuracy (`total_speakers = 2`) on interleaved 8-turn 2-speaker tests.
+
+### ComfyUI-Style Local Model Download Manager
+- **New Backend API (`handlers_extra.rs`, `engine-local-models`, `auth.rs`)**: added token-gated `GET /api/models/manager`, `POST /api/models/download-url` (SSRF + loopback blocked, resumable, live `MB/s` speed, GGUF magic validation, auto-registration), `POST /api/models/import-llm` (Win32 picker or path with GGUF magic validation), `DELETE /api/models/local/{id}` (cancels active download, unloads `llama-server` if loaded, removes file & manifest entry), `POST /api/models/open-folder`, and `POST /api/models/clean-partials`.
+- **New UI (`ModelDownloadManager.tsx`, `ComputeHubWorkspace.tsx`)**: unified ComfyUI-style manager tab inside **Compute & Models** (with live active-download count badge, stats strip, download queue with speed/progress/cancel, custom URL download drawer, Import LLM/ASR GGUF, Open Models Folder, Clean Partials, search & filter pills, Load & Use / Unload / Resume, and 2-step delete confirmation).
+
+### Settings Reorganization, About Tab, i18n & Sea Glass Quality Audit
+- **Reorganized Settings into 8 logical tabs (`SettingsModal.tsx`)**: `Audio & Pipeline` (new default) → `Local AI & LM Studio` (with 1-click jump to Model Download Manager) → `Fallback Models` → `Movie Glass Overlay` → `Appearance` → `Sessions` → `System & Tools` → `About`.
+- **New About SeaVoice section (`AboutSection.tsx`)**: live app version, Vulkan/GPU & build diagnostics, creator profile (`Daniel / @danielsolo707`), GitHub/Releases/Issues links, one-click **Copy System Info**, and open-source credits.
+- **UI, Overlay & i18n fixes**: fixed missing `speaker` change detection in `overlay.tsx` (`syncStateFromDaemon`), resolved 5 pre-existing missing overlay i18n keys (`live_pause`, `live_resume`, `live_start`, `hub_done`, `hub_edit`), achieved **100% EN / FA / ZH i18n parity** (`0` missing keys), and verified **10/10 Sea Glass compliance** (zero hardcoded hex colors in `app.css`).
+- **Fixed critical `api_room_translate` self-deadlock & mutex nesting (`handlers_core.rs`, `providers_api.rs`, `engine-storage`)**: released `st.recent` mutex before falling back to SQLite (previously holding the non-reentrant `parking_lot::Mutex` across `active_session_entries()` caused an instant self-deadlock whenever a QR companion queried an evicted subtitle after stopping a session or in Privacy Mode), added O(log N) `get_entry_by_id()` lookup, and decoupled nested `st.capture` → `st.store` locks in budget evaluation.
+
 ## [0.3.2] - 2026-12-25 — Smart Startup, Merged Models Modal, Source-Leak Guard, Batch API & Auto-Sync
 
 ### Translation Reliability & Speed

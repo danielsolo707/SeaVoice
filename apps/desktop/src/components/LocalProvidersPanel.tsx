@@ -379,7 +379,8 @@ export function LocalProvidersPanel(props: Props) {
   }
 
   const lmProvider = () => providers().find((p) => p.id === "lmstudio")
-  const otherProviders = () => providers().filter((p) => p.id !== "lmstudio")
+  const localGgufProvider = () => providers().find((p) => p.id === "local-gguf")
+  const otherProviders = () => providers().filter((p) => p.id !== "lmstudio" && p.id !== "local-gguf")
 
   const activeAsrId = () => pipeCfg()?.asr_model || "qwen3_asr06_b"
   const activeAsrMeta = createMemo(() => verifiedAsr().find((v) => v.id === activeAsrId()))
@@ -389,6 +390,8 @@ export function LocalProvidersPanel(props: Props) {
   const gpuReady = () => Boolean(workerStat()?.reachable)
   const vadLoaded = () => Boolean(workerStat()?.health?.vad_loaded || workerStat()?.vad_loaded)
   const lmReady = () => Boolean(lmProvider()?.online)
+  const localGgufReady = () => Boolean(localGgufProvider()?.online)
+  const anyLocalLlmReady = () => lmReady() || localGgufReady() || otherProviders().some((p) => p.online)
   const loadedAsrList = () => workerStat()?.health?.loaded_models ?? []
   const activeAsrLoaded = () => loadedAsrList().some((x) => x.includes(activeAsrId()))
 
@@ -429,9 +432,9 @@ export function LocalProvidersPanel(props: Props) {
                   class={`sv-status-dot ${
                     bootstrapping()
                       ? "is-booting"
-                      : gpuReady() && lmReady()
+                      : gpuReady() && anyLocalLlmReady()
                         ? "is-live"
-                        : gpuReady() || lmReady()
+                        : gpuReady() || anyLocalLlmReady()
                           ? "is-ready"
                           : ""
                   }`}
@@ -439,9 +442,9 @@ export function LocalProvidersPanel(props: Props) {
                 <strong>
                   {bootstrapping()
                     ? props.t("loc_starting")
-                    : gpuReady() && lmReady()
+                    : gpuReady() && anyLocalLlmReady()
                       ? props.t("loc_ready")
-                      : gpuReady() || lmReady()
+                      : gpuReady() || anyLocalLlmReady()
                         ? props.t("loc_partial")
                         : props.t("loc_idle")}
                 </strong>
@@ -450,7 +453,11 @@ export function LocalProvidersPanel(props: Props) {
                 Native Rust · transcribe.cpp
                 {workerStat()?.health?.backend ? ` (${workerStat()?.health?.backend.toUpperCase()})` : ""}
                 {vadLoaded() ? " · Silero VAD v6.2" : ""}
-                {lmReady() ? ` · ${props.t("loc_lm_online")}` : ` · ${props.t("loc_lm_standby")}`}
+                {localGgufReady()
+                  ? ` · llama-server (${localGgufProvider()?.active_model || props.t("status_online")})`
+                  : lmReady()
+                    ? ` · ${props.t("loc_lm_online")}`
+                    : ` · ${props.t("loc_lm_standby")}`}
               </span>
             </div>
             <div class="sv-list-row__action">
@@ -572,6 +579,100 @@ export function LocalProvidersPanel(props: Props) {
           </Show>
         </div>
       </div>
+
+      {/* 2.5 BUILT-IN LOCAL GGUF MODELS (llama-server — direct Vulkan/CPU, no external app!) */}
+      <Show when={(localGgufProvider()?.models.length ?? 0) > 0 || localGgufReady()}>
+        <div class="sv-hex-section">
+          <div class="sv-hex-section__head">
+            <span class="sv-hex-label">{props.t("loc_sec_builtin_gguf")}</span>
+            <span class="sv-muted sv-mono" style={{ "font-size": "11px" }}>
+              {localGgufReady()
+                ? `${props.t("status_online")} · ${localGgufProvider()?.latency_ms ?? 1}ms`
+                : localGgufProvider()?.cli_available
+                  ? props.t("rt_bundled")
+                  : "llama-server"}
+            </span>
+          </div>
+
+          <div class="sv-group-card">
+            <For each={localGgufProvider()?.models ?? []}>
+              {(m) => {
+                const prov = () => localGgufProvider()!
+                const isSelected = () =>
+                  pipeCfg()?.translation_provider_id === "local-gguf" &&
+                  pipeCfg()?.translation_model.toLowerCase() === m.id.toLowerCase()
+                const isLoaded = () => prov().online && Boolean(m.loaded)
+                const isLiveInUse = () => isSelected() && isLoaded()
+                const isLoading = () => busyKey() === `llm-load:local-gguf:${m.id}`
+                const isUnloading = () => busyKey() === `llm-unload:local-gguf:${m.id}`
+                const isTesting = () => testingId() === `local-gguf:${m.id}`
+                const metaParts = [m.quantization, formatBytes(m.size_bytes)].filter(Boolean)
+
+                return (
+                  <div class="sv-list-row">
+                    <div class="sv-list-row__main">
+                      <div class="sv-row" style={{ gap: "7px", "flex-wrap": "wrap" }}>
+                        <strong>{m.display_name || m.id}</strong>
+                        <Show when={isLoaded()}>
+                          <span class="sv-mini-tag is-green">● {props.t("loc_in_vram")}</span>
+                        </Show>
+                        <Show when={!isLoaded()}>
+                          <span class="sv-mini-tag is-teal">GGUF</span>
+                        </Show>
+                      </div>
+                      <span class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11px" }}>
+                        {m.id}
+                        {metaParts.length > 0 ? ` · ${metaParts.join(" · ")}` : ""}
+                        {isLoaded() && prov().hint ? ` · ${prov().hint}` : ""}
+                      </span>
+                    </div>
+                    <div class="sv-list-row__action">
+                      <Show when={isLoaded()}>
+                        <button
+                          type="button"
+                          disabled={isTesting()}
+                          class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={() => void testTranslation(prov(), m.id)}
+                        >
+                          {isTesting() ? props.t("loc_testing") : props.t("local_test")}
+                        </button>
+                      </Show>
+                      <Show
+                        when={isLiveInUse()}
+                        fallback={
+                          <button
+                            type="button"
+                            disabled={Boolean(busyKey())}
+                            class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                            onClick={() => void loadLocalLlm(prov(), m)}
+                          >
+                            {isLoading() ? props.t("loc_loading") : isLoaded() ? props.t("loc_use") : props.t("loc_load_use")}
+                          </button>
+                        }
+                      >
+                        <span class="sv-in-use">
+                          <span class="sv-status-dot is-live" />
+                          {props.t("loc_in_use")}
+                        </span>
+                      </Show>
+                      <Show when={isLoaded()}>
+                        <button
+                          type="button"
+                          disabled={Boolean(busyKey())}
+                          class={`${glassClass("coral", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={() => void unloadLocalLlm(prov(), m.id)}
+                        >
+                          {isUnloading() ? "..." : props.t("loc_unload")}
+                        </button>
+                      </Show>
+                    </div>
+                  </div>
+                )
+              }}
+            </For>
+          </div>
+        </div>
+      </Show>
 
       {/* 3. TRANSLATION MODELS FOUND ON THIS COMPUTER (LM STUDIO) */}
       <div class="sv-hex-section">

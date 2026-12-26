@@ -909,6 +909,30 @@ impl SeaVoiceStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    pub fn get_entry_by_id(&self, entry_id: i64) -> Result<Option<TranscriptEntry>, StorageError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, ts, dur, speaker, speaker_id, lang, original, translation
+             FROM entries WHERE id = ?1 LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![entry_id], |r| {
+            Ok(TranscriptEntry {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                ts: r.get(2)?,
+                dur: r.get(3)?,
+                speaker: r.get(4)?,
+                speaker_id: r.get(5)?,
+                lang: r.get(6)?,
+                original: r.get(7)?,
+                translation: r.get(8)?,
+            })
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_chapters(&self, session_id: i64) -> Result<Vec<MeetingChapter>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT id, session_id, start_ts, title, summary

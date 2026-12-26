@@ -37,13 +37,14 @@ Most live subtitle apps either force you into slow Python/Electron bundles eatin
 
 **SeaVoice focuses 100% on Live Translate** with a pure-Rust engine (`crates/engine-transcribe`) and a calm, tactile **Sea Glass UI**:
 
-| Capability | SeaVoice (`v0.3.2` Zero-Prerequisite Release) | Typical Electron / Python Tools |
+| Capability | SeaVoice (`v0.3.3` Zero-Prerequisite Release) | Typical Electron / Python Tools |
 |---|---|---|
-| **Speech Recognition Engine** | **In-process Rust `transcribe.cpp` (Vulkan GPU → CPU auto-fallback) + bundled `Silero VAD v6.2`** *(zero Python!)* | External Python / PyTorch subprocess |
-| **Speaker Separation** | **Bundled `WeSpeaker ResNet34-LM` (`engine-diarize`, DirectML GPU → CPU)** · strictly **per-session** (`Speaker 1/2/3`, no names, no global memory) · `Merge` + optional `Auto/Female/Male` pronoun hint | Heavy Python `pyannote` or none |
-| **Model Integrity & Catalog** | **21 pinned Hex GGUF models** + SHA-256 receipts + resumable `.gguf.partial` | Unverified HF snapshots |
-| **Local Cache Interop** | **Read-only reuse of `%LOCALAPPDATA%\hex\models\`** + HF cache scan + `Add model file...` | Duplicate multi-GB downloads |
-| **Local LLM Translation** | **Pre-bundled `llama-server` (`b13710`, Vulkan + CPU)** for direct local GGUFs + headless LM Studio (`lms`) / Ollama | Manual server setup or in-app runtime downloaders |
+| **Speech Recognition Engine** | **In-process Rust `transcribe.cpp` (Discrete Vulkan GPU → CPU auto-fallback) + bundled `Silero VAD v6.2`** *(zero Python!)* | External Python / PyTorch subprocess |
+| **Audio Capture** | **System Loopback, Per-App CoreAudio Capture, Laptop/USB Microphone Only, or System + Mic** · polyphase anti-aliasing resampler · quiet mic normalization | Fragile system-only capture or crashes |
+| **Speaker Separation** | **Bundled `WeSpeaker ResNet34-LM` (`engine-diarize`, DirectML GPU → CPU)** · silence-trimmed embeddings + pending-candidate clustering · strictly **per-session** (`Speaker 1/2/3`) | Heavy Python `pyannote` or none |
+| **Local Model Download Manager** | **ComfyUI-style unified ASR + LLM GGUF manager** · custom URL downloads (SSRF + GGUF verified), live MB/s queue, local GGUF import, partial cleanup & 1-click Load & Use | Fragmented CLI / manual folder juggling |
+| **Local Cache Interop** | **Read-only reuse of `%LOCALAPPDATA%\hex\models\`** + HF cache scan + `Add model file...` / `Import Local LLM` | Duplicate multi-GB downloads |
+| **Local LLM Translation** | **Pre-bundled `llama-server` (`b13710`, discrete Vulkan GPU + CPU)** with auto-discovery & 1-click load for local GGUFs + headless LM Studio (`lms`) / Ollama | Manual server setup or broken local loading |
 | **Cloud Translation / ASR** | **341 providers / 11,957 models** (embedded models.dev v2 catalog) · multi-account **DPAPI Vault v2** · OAuth presets · custom endpoints | Single vendor lock-in |
 | **Right-to-Left (Persian/Arabic)** | **First-class native RTL + BiDi** (`Vazirmatn` + `dir="auto"`) | Broken punctuation / LTR only |
 | **GPU & Runtime UX** | **Pre-bundled in the Release zip** — zero in-app SDK/runtime downloads, managed solely under **Settings → Local AI (`Runtime & Hardware`)** | Cryptic SDK installers / broken runtime downloads |
@@ -66,7 +67,7 @@ Inspired by and directly matching [**Hex**](https://github.com/anomalyco/hex)'s 
 
 ## 🎬 Movie Glass Overlay & Live Pipeline
 
-- **Per-App Windows Audio Gate (`CoreAudio`)**: Target a specific app (`vlc.exe`, `chrome.exe`, etc.) alongside WASAPI loopback capture, progressive/adaptive silence splitting, backtrack valley splitting, hot-swap watchdog, and dBFS + Peak-Hold metering.
+- **Per-App & Microphone Audio Capture (`CoreAudio` + `WASAPI`)**: Target a specific app (`vlc.exe`, `chrome.exe`, etc. via active-session-first multi-PID process loopback), capture **System Audio**, **Microphone Only (Laptop / USB)**, or **System + Mic** (with full WASAPI sample-format support and quiet laptop mic normalization), backed by a cached polyphase Blackman-sinc 16 kHz resampler, progressive/adaptive silence splitting, backtrack valley splitting, stale partial coalescing, hot-swap watchdog, and dBFS + Peak-Hold metering.
 - **Non-Blocking Streaming Translation**: Parallel async dispatcher (semaphore 3) with SSE token-by-token streaming, dialogue `context_turns`, LRU translation cache, `detect_repetition_loop` protection, source-script/echo leak guard (`translation_looks_untranslated`, catching CJK leaks, pure-Chinese echoes in Japanese, and verbatim echoes with strict retry + automatic fallback), `POST /api/translate/batch` concurrent endpoint, 4 prompt presets (`Anime/Movies`, `Daily`, `Esports`, `Technical`) + custom system prompt, and a streaming fallback provider chain with per-route cooldowns — temporary failover first, and auto-promotion of the working fallback to primary after 4 consecutive primary failures (the old primary is demoted to the end of the chain). Switching models mid-session re-dispatches queued/in-flight lines under the new config, and pronoun-gender fidelity repairs ASR `tā` (他/她) errors so women are not translated as "him".
 - **Floating Movie Glass Overlay**: Translucent frosted glass synced live with `Sea` / `Dune` / `Mineral` rooms and `Day` / `Dusk` mode, click-through lock, `Swap Order`, custom colors, geometry persistence, `Reset Position`, and global Windows hotkeys (`Ctrl+Alt+P/L/H/M/C`).
 - **Per-Session Speaker Separation (`crates/engine-diarize`)**: Runs bundled `WeSpeaker ResNet34-LM` (`onnxruntime.dll` DirectML 1.24.4, ~15 ms steady-state on GPU with VRAM-aware CPU fallback) in parallel with ASR on finalized **Them**-channel utterances ≥1.5s (overlap detection uses a two-window divergence check on segments >4.5s). Clusters are strictly **per-session** (in-memory only in Privacy Mode; voiceprint prototypes are deleted when a session ends by default unless retention is explicitly opted in, never raw audio), reset on every new session, and require zero character naming. Click any `Speaker N` badge in **Live** to **Merge** split clusters or set an optional session-only **Pronoun hint (`Auto / Female / Male`)**; the **Movie Glass Overlay** shows a subtle color bar + label per speaker and the **OBS Browser Source** shows a colored side bar.
@@ -80,7 +81,7 @@ Inspired by and directly matching [**Hex**](https://github.com/anomalyco/hex)'s 
 ```mermaid
 flowchart TB
     subgraph UI["Layer 1: Tauri v2 + SolidJS + Authentic Sea Glass UI"]
-        MAIN["Focused Studio Window\n(Live · Compute & Models · 7-Tab Settings incl. Sessions)"]
+        MAIN["Focused Studio Window\n(Live · Compute & Models + Download Manager · 8-Tab Settings incl. Sessions & About)"]
         PICKER["Hex-Style 21-Model Picker (Portal)\n(3-Col Compare · All 21 Models · Add model file... · Integrity)"]
         OVL["Movie Glass Overlay\n(Draggable · Click-Through · Speaker Color Bar · BiDi RTL)"]
         WEB["OBS Browser Source (SSE) & LAN Mobile QR Companion"]

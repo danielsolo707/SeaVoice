@@ -60,7 +60,32 @@ export function LiveWorkspace(props: Props) {
   const [onlyFavorites, setOnlyFavorites] = createSignal(false)
   const [favorites, setFavorites] = createSignal<Record<number, boolean>>({})
   const [audioApps, setAudioApps] = createSignal<AudioAppSession[]>([])
-  const [targetApp, setTargetApp] = createSignal<string>("all")
+  const savedCapMode = (): "system" | "mic" | "both" => {
+    const v = localStorage.getItem("seavoice_capture_mode")
+    return v === "mic" || v === "both" ? v : "system"
+  }
+  const [targetApp, setTargetApp] = createSignal<string>(
+    savedCapMode() === "mic" ? "__mic__" : savedCapMode() === "both" ? "__both__" : "all",
+  )
+  const [micActive, setMicActive] = createSignal<boolean>(savedCapMode() !== "system")
+
+  const buildLiveStartOpts = (sourceVal: string, micOverride?: boolean) => {
+    const isMicOnly = sourceVal === "__mic__"
+    const isBoth = sourceVal === "__both__"
+    const includeLoopback = !isMicOnly
+    const includeMic = micOverride !== undefined ? micOverride : isMicOnly || isBoth || micActive()
+    const targetAppParam =
+      sourceVal !== "all" && sourceVal !== "__mic__" && sourceVal !== "__both__" ? sourceVal : undefined
+    return {
+      loopback_device: localStorage.getItem("seavoice_audio_device") || "default",
+      mic_device: localStorage.getItem("seavoice_mic_device") || "default",
+      include_loopback: includeLoopback,
+      include_mic: includeMic,
+      vad_mode: localStorage.getItem("seavoice_vad_mode") || "auto",
+      mode: "live",
+      target_app: targetAppParam,
+    }
+  }
   const [summaryOpen, setSummaryOpen] = createSignal(false)
   const [summaryBusy, setSummaryBusy] = createSignal(false)
   const [summaryText, setSummaryText] = createSignal("")
@@ -339,6 +364,21 @@ export function LiveWorkspace(props: Props) {
     }
     window.addEventListener("keydown", onKey)
 
+    const onCapModeEvent = (ev: Event) => {
+      const m = (ev as CustomEvent<string>).detail
+      if (m === "mic") {
+        setTargetApp("__mic__")
+        setMicActive(true)
+      } else if (m === "both") {
+        setTargetApp("__both__")
+        setMicActive(true)
+      } else if (m === "system") {
+        if (targetApp() === "__mic__" || targetApp() === "__both__") setTargetApp("all")
+        setMicActive(false)
+      }
+    }
+    window.addEventListener("seavoice-capture-mode-changed", onCapModeEvent)
+
     onCleanup(() => {
       disposed = true
       if (diagTimer) clearInterval(diagTimer)
@@ -350,6 +390,7 @@ export function LiveWorkspace(props: Props) {
       offProv?.()
       document.removeEventListener("visibilitychange", onVisibility)
       window.removeEventListener("keydown", onKey)
+      window.removeEventListener("seavoice-capture-mode-changed", onCapModeEvent)
     })
 
     // Fire state + diagnostics + single multiplexed SSE IMMEDIATELY (never blocked behind audioApps/health!).
@@ -376,7 +417,16 @@ export function LiveWorkspace(props: Props) {
         cachedPaused = Boolean(stRes.paused)
         setListening(stRes.running)
         setPaused(Boolean(stRes.paused))
-        if (stRes.target_app) setTargetApp(stRes.target_app)
+        if (stRes.target_app) {
+          setTargetApp(stRes.target_app)
+          setMicActive(Boolean(stRes.mic_active))
+        } else if (stRes.running && !stRes.loopback_active && stRes.mic_active) {
+          setTargetApp("__mic__")
+          setMicActive(true)
+        } else if (stRes.running && stRes.loopback_active && stRes.mic_active) {
+          setTargetApp("__both__")
+          setMicActive(true)
+        }
       }
     })
     void daemon.usageSummary({ range: "today" }).then((u) => {
@@ -592,24 +642,30 @@ export function LiveWorkspace(props: Props) {
         props.onToast(props.t("toast_resumed"))
       } else {
         const appVal = targetApp()
-        const res = await daemon.liveStart({
-          loopback_device: localStorage.getItem("seavoice_audio_device") || "default",
-          vad_mode: localStorage.getItem("seavoice_vad_mode") || "auto",
-          mode: "live",
-          target_app: appVal !== "all" ? appVal : undefined,
-        })
+        const opts = buildLiveStartOpts(appVal)
+        const res = await daemon.liveStart(opts)
         if (res.data?.state_seq !== undefined) lastStateSeq = Math.max(lastStateSeq, res.data.state_seq)
         setListening(Boolean(res.data?.running))
         setPaused(Boolean(res.data?.paused))
-        props.onToast(
-          res.data?.running
-            ? appVal !== "all"
-              ? tf("toast_listening_app", { app: appVal })
-              : props.t("toast_listening_all")
-            : tf("toast_capture_failed", {
-                reason: (res.data?.warnings ?? [props.t("toast_no_audio_device")]).join(", "),
-              }),
-        )
+        if (res.data?.running) {
+          const warnTail =
+            res.data.warnings && res.data.warnings.length > 0 ? ` (${res.data.warnings[0]})` : ""
+          const msg =
+            appVal === "__mic__"
+              ? props.t("toast_listening_mic")
+              : appVal === "__both__"
+                ? props.t("toast_listening_both")
+                : appVal !== "all"
+                  ? tf("toast_listening_app", { app: appVal })
+                  : props.t("toast_listening_all")
+          props.onToast(`${msg}${warnTail}`)
+        } else {
+          props.onToast(
+            tf("toast_capture_failed", {
+              reason: (res.data?.warnings ?? [props.t("toast_no_audio_device")]).join(", "),
+            }),
+          )
+        }
       }
     } finally {
       setToggleBusy(false)
@@ -636,6 +692,8 @@ export function LiveWorkspace(props: Props) {
 
   const audioSourceOptions = (): GlassSelectOption[] => [
     { value: "all", label: props.t("live_all_system_audio"), dot: "ready" },
+    { value: "__mic__", label: props.t("live_mic_only"), dot: "live" },
+    { value: "__both__", label: props.t("live_system_and_mic"), dot: "live" },
     ...audioApps().map((a) => ({
       value: a.process_name,
       label: a.display_name,
@@ -1006,31 +1064,90 @@ export function LiveWorkspace(props: Props) {
               emptyLabel={props.t("live_no_options")}
               onOpen={() => void refreshAudioApps()}
               onChange={(val) => {
+                const prevVal = targetApp()
                 targetAppDirty = true
                 setTargetApp(val)
+                let nextMic = micActive()
+                if (val === "__mic__") {
+                  nextMic = true
+                  setMicActive(true)
+                  localStorage.setItem("seavoice_capture_mode", "mic")
+                } else if (val === "__both__") {
+                  nextMic = true
+                  setMicActive(true)
+                  localStorage.setItem("seavoice_capture_mode", "both")
+                } else if (val === "all") {
+                  nextMic = false
+                  setMicActive(false)
+                  localStorage.setItem("seavoice_capture_mode", "system")
+                } else if (prevVal === "__mic__") {
+                  nextMic = false
+                  setMicActive(false)
+                  localStorage.setItem("seavoice_capture_mode", "system")
+                }
                 if (listening() && daemonOnline()) {
-                  void daemon
-                    .liveStart({
-                      loopback_device: localStorage.getItem("seavoice_audio_device") || "default",
-                      vad_mode: localStorage.getItem("seavoice_vad_mode") || "auto",
-                      mode: "live",
-                      target_app: val !== "all" ? val : undefined,
-                    })
-                    .then((r) => {
-                      if (r.ok && r.data?.running) {
-                        targetAppDirty = false
-                        props.onToast(
-                          val !== "all"
-                            ? tf("toast_listening_app", { app: val })
-                            : props.t("toast_listening_all"),
-                        )
-                      } else {
-                        props.onToast("Failed to switch audio source during live session.")
-                      }
-                    })
+                  void daemon.liveStart(buildLiveStartOpts(val, nextMic)).then((r) => {
+                    if (r.ok && r.data?.running) {
+                      targetAppDirty = false
+                      const msg =
+                        val === "__mic__"
+                          ? props.t("toast_listening_mic")
+                          : val === "__both__"
+                            ? props.t("toast_listening_both")
+                            : val !== "all"
+                              ? tf("toast_listening_app", { app: val })
+                              : props.t("toast_listening_all")
+                      props.onToast(msg)
+                    } else {
+                      props.onToast(
+                        tf("toast_capture_failed", {
+                          reason: (r.data?.warnings ?? ["audio switch failed"]).join(", "),
+                        }),
+                      )
+                    }
+                  })
                 }
               }}
             />
+
+            {/* Quick Microphone Toggle Pill (works alongside All System Audio or any App!) */}
+            <button
+              type="button"
+              aria-pressed={micActive()}
+              title={props.t("live_mic_toggle_hint")}
+              class={`${glassClass(micActive() ? "mint" : "white", { button: true, ripple: true })} g-btn g-btn--sm`}
+              onClick={() => {
+                const nextMic = !micActive()
+                setMicActive(nextMic)
+                if (targetApp() === "__mic__" && !nextMic) {
+                  setTargetApp("all")
+                  localStorage.setItem("seavoice_capture_mode", "system")
+                } else if (targetApp() === "all" && nextMic) {
+                  setTargetApp("__both__")
+                  localStorage.setItem("seavoice_capture_mode", "both")
+                } else if (targetApp() === "__both__" && !nextMic) {
+                  setTargetApp("all")
+                  localStorage.setItem("seavoice_capture_mode", "system")
+                } else {
+                  localStorage.setItem("seavoice_capture_mode", nextMic ? "both" : "system")
+                }
+                if (listening() && daemonOnline()) {
+                  void daemon.liveStart(buildLiveStartOpts(targetApp(), nextMic)).then((r) => {
+                    if (r.ok && r.data?.running) {
+                      props.onToast(nextMic ? props.t("toast_mic_on") : props.t("toast_mic_off"))
+                    } else {
+                      props.onToast(
+                        tf("toast_capture_failed", {
+                          reason: (r.data?.warnings ?? ["microphone unavailable"]).join(", "),
+                        }),
+                      )
+                    }
+                  })
+                }
+              }}
+            >
+              {micActive() ? `● ${props.t("live_mic_btn")}` : props.t("live_mic_btn")}
+            </button>
 
             {/* Source → Target Language Pair Pill */}
             <div class="sv-lang-pair" role="group" aria-label={props.t("live_lang_pair")}>

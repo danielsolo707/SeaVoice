@@ -68,8 +68,9 @@ export function App() {
   const [soundOn, setSoundOn] = createSignal(foley.isEnabled())
   const [workspace, setWorkspace] = createSignal<WorkspaceId>(initWs)
   const [activeTier, setActiveTier] = createSignal<ComputeTier>(initTier)
+  const [hubLocalTab, setHubLocalTab] = createSignal<"engines" | "manager">("engines")
   const [settingsOpen, setSettingsOpen] = createSignal(false)
-  const [settingsTab, setSettingsTab] = createSignal<SettingsTab>("appearance")
+  const [settingsTab, setSettingsTab] = createSignal<SettingsTab>("pipeline")
   const [pipeSummary, setPipeSummary] = createSignal<PipelineConfig | null>(null)
   const [localOnline, setLocalOnline] = createSignal(false)
   const [localStarting, setLocalStarting] = createSignal(false)
@@ -114,7 +115,7 @@ export function App() {
     }
   }
 
-  const openSettings = (initial: SettingsTab = "appearance") => {
+  const openSettings = (initial: SettingsTab = "pipeline") => {
     setSettingsTab(initial)
     setSettingsOpen(true)
     foley.glassTap()
@@ -168,9 +169,10 @@ export function App() {
     const transTier = cfg?.translation_tier ?? "local"
     const transPid = cfg?.translation_provider_id ?? "lmstudio"
     const needLocalLm = transTier === "local" && transPid === "lmstudio"
-    const nonLmLocalTrans = transTier === "local" && transPid !== "lmstudio"
+    const needLocalGguf = transTier === "local" && transPid === "local-gguf"
+    const nonLmLocalTrans = transTier === "local" && transPid !== "lmstudio" && transPid !== "local-gguf"
 
-    if (!needLocalAsr && !needLocalLm) {
+    if (!needLocalAsr && !needLocalLm && !needLocalGguf) {
       setStep("asr", { state: "done", detail: `Cloud ASR (${cfg?.asr_provider_id ?? "cloud"})` })
       setStep("llm", {
         state: "done",
@@ -184,10 +186,14 @@ export function App() {
     }
 
     const lm = provRes?.providers?.find((p) => p.id === "lmstudio")
+    const lg = provRes?.providers?.find((p) => p.id === "local-gguf")
     const asrAlreadyLoaded = !needLocalAsr || (wRes?.health?.loaded_models?.length ?? 0) > 0
-    const lmAlreadyLoaded = !needLocalLm || Boolean(lm?.online && lm.models.some((m) => m.loaded))
+    const lmAlreadyLoaded =
+      (!needLocalLm && !needLocalGguf) ||
+      (needLocalLm && Boolean(lm?.online && lm.models.some((m) => m.loaded))) ||
+      (needLocalGguf && Boolean(lg?.online && lg.models.some((m) => m.loaded)))
 
-    if (!needLocalLm) {
+    if (!needLocalLm && !needLocalGguf) {
       setLocalOnline(false)
     }
 
@@ -348,6 +354,10 @@ export function App() {
     if (localStarting() && !localOnline() && cfg?.translation_tier !== "cloud-api") {
       return `${t("tier_local")} · ${t("status_starting")}`
     }
+    if (cfg?.translation_provider_id === "local-gguf") {
+      if (!localOnline()) return `GGUF · ${cfg.translation_model || t("status_offline")}`
+      return `GGUF · ${cfg.translation_model || "llama-server"}`
+    }
     if (cfg?.translation_provider_id === "lmstudio") {
       if (!localOnline()) return `LM Studio · ${t("status_offline")}`
       return `LM Studio${cfg.translation_model ? ` · ${cfg.translation_model}` : ""}`
@@ -435,7 +445,7 @@ export function App() {
             class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
             aria-label={t("settings")}
             title={t("settings")}
-            onClick={() => openSettings("appearance")}
+            onClick={() => openSettings("pipeline")}
           >
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="12" r="3" />
@@ -466,6 +476,7 @@ export function App() {
             t={t}
             activeTier={activeTier()}
             setActiveTier={setActiveTier}
+            initialLocalTab={hubLocalTab()}
             pipeSummary={pipeSummary()}
             onPipelineChanged={applyPipelineConfig}
             onLocalStatusChanged={(st) => {
@@ -495,8 +506,9 @@ export function App() {
           setSoundOn={setSoundOn}
           activeTier={activeTier()}
           setActiveTier={setActiveTier}
-          onOpenHub={(tier) => {
+          onOpenHub={(tier, localTab) => {
             setActiveTier(tier === "cloud-api" ? "cloud-api" : "local")
+            setHubLocalTab(localTab ?? "engines")
             setWorkspace("hub")
           }}
           onPipelineChanged={applyPipelineConfig}

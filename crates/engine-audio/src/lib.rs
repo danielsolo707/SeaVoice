@@ -6,9 +6,10 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use engine_core::{AdaptiveMaxSpeech, MaxSpeechMode, SpeakerChannel};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex, OnceLock,
 };
 use thiserror::Error;
 use tokio::sync::broadcast;
@@ -100,23 +101,112 @@ pub fn list_audio_devices() -> Vec<AudioDeviceInfo> {
     out
 }
 
+/// Precomputed polyphase Blackman-windowed sinc filter bank for fast anti-aliasing
+/// downsampling to 16 kHz without calling `sin()`/`cos()` inside the real-time audio callback.
+struct DownsampleKernel {
+    half_taps: usize,
+    phases: usize,
+    /// Flattened `[phases][2 * half_taps + 1]` normalized FIR weights.
+    table: Vec<f32>,
+}
+
+impl DownsampleKernel {
+    fn build(src_rate: u32) -> Self {
+        let ratio = src_rate as f64 / TARGET_SAMPLE_RATE as f64;
+        // Cutoff slightly below output Nyquist (7.0 kHz for 16 kHz output).
+        let fc = 0.43 / ratio;
+        let half_taps = (12.0 * ratio).ceil().clamp(16.0, 48.0) as usize;
+        let width = 2 * half_taps + 1;
+        // Exact integer ratios (48k->16k, 32k->16k, 96k->16k) only need phase 0!
+        let is_exact_int = src_rate % TARGET_SAMPLE_RATE == 0;
+        let phases = if is_exact_int { 1 } else { 64 };
+        let pi = std::f64::consts::PI;
+        let two_pi = 2.0 * pi;
+        let inv_half = 1.0 / half_taps as f64;
+
+        let mut table = vec![0.0f32; phases * width];
+        for p in 0..phases {
+            let frac = p as f64 / phases as f64;
+            let mut w_sum = 0.0f64;
+            let row = &mut table[p * width..(p + 1) * width];
+            for idx in 0..width {
+                let k = idx as isize - half_taps as isize;
+                let d = k as f64 - frac;
+                let w = if d.abs() > half_taps as f64 {
+                    0.0
+                } else {
+                    let x = two_pi * fc * d;
+                    let sinc = if x.abs() < 1e-8 { 1.0 } else { x.sin() / x };
+                    let u = 0.5 * (d * inv_half + 1.0);
+                    let win = 0.42 - 0.5 * (two_pi * u).cos() + 0.08 * (2.0 * two_pi * u).cos();
+                    sinc * win
+                };
+                row[idx] = w as f32;
+                w_sum += w;
+            }
+            if w_sum > 1e-12 {
+                let inv = (1.0 / w_sum) as f32;
+                for w in row.iter_mut() {
+                    *w *= inv;
+                }
+            }
+        }
+        Self {
+            half_taps,
+            phases,
+            table,
+        }
+    }
+}
+
+fn cached_downsample_kernel(src_rate: u32) -> Arc<DownsampleKernel> {
+    if src_rate == 48_000 {
+        static K48: OnceLock<Arc<DownsampleKernel>> = OnceLock::new();
+        return K48
+            .get_or_init(|| Arc::new(DownsampleKernel::build(48_000)))
+            .clone();
+    }
+    if src_rate == 44_100 {
+        static K44: OnceLock<Arc<DownsampleKernel>> = OnceLock::new();
+        return K44
+            .get_or_init(|| Arc::new(DownsampleKernel::build(44_100)))
+            .clone();
+    }
+    static CACHE: OnceLock<Mutex<HashMap<u32, Arc<DownsampleKernel>>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    g.entry(src_rate)
+        .or_insert_with(|| Arc::new(DownsampleKernel::build(src_rate)))
+        .clone()
+}
+
 /// Downmix interleaved PCM to mono and resample to 16kHz.
-/// Uses a Blackman-windowed sinc anti-aliasing low-pass filter when downsampling
-/// so high-frequency energy (e.g. >8 kHz on 48 kHz media) does not alias into speech.
+/// Uses a cached polyphase Blackman-windowed sinc anti-aliasing low-pass filter when downsampling
+/// so high-frequency energy (e.g. >8 kHz on 48 kHz media) does not alias into speech while keeping
+/// zero trig overhead on the real-time OS audio thread.
 pub fn downmix_and_resample_16k(interleaved: &[f32], channels: usize, src_rate: u32) -> Vec<f32> {
     if interleaved.is_empty() || channels == 0 || src_rate == 0 {
         return Vec::new();
     }
     let frames = interleaved.len() / channels;
     let mut mono = Vec::with_capacity(frames);
-    for f in 0..frames {
-        let mut sum = 0.0f32;
-        for c in 0..channels {
-            sum += interleaved[f * channels + c];
+    if channels == 1 {
+        mono.extend_from_slice(&interleaved[..frames]);
+    } else if channels == 2 {
+        for f in 0..frames {
+            mono.push(0.5 * (interleaved[f * 2] + interleaved[f * 2 + 1]));
         }
-        mono.push(sum / channels as f32);
+    } else {
+        let inv_ch = 1.0 / channels as f32;
+        for f in 0..frames {
+            let mut sum = 0.0f32;
+            for c in 0..channels {
+                sum += interleaved[f * channels + c];
+            }
+            mono.push(sum * inv_ch);
+        }
     }
-    if src_rate == TARGET_SAMPLE_RATE {
+    if src_rate == TARGET_SAMPLE_RATE || mono.is_empty() {
         return mono;
     }
     let ratio = src_rate as f64 / TARGET_SAMPLE_RATE as f64;
@@ -133,36 +223,79 @@ pub fn downmix_and_resample_16k(interleaved: &[f32], channels: usize, src_rate: 
         }
         return resampled;
     }
-    // Cutoff slightly below output Nyquist (7.0 kHz for 16 kHz output).
-    let fc = 0.43 / ratio;
-    let half_taps = (12.0 * ratio).ceil().clamp(16.0, 48.0) as isize;
+
+    let kernel = cached_downsample_kernel(src_rate);
+    let half = kernel.half_taps as isize;
+    let width = 2 * kernel.half_taps + 1;
     let max_idx = (mono.len() - 1) as isize;
-    let pi = std::f64::consts::PI;
-    let two_pi = 2.0 * pi;
-    let inv_half = 1.0 / half_taps as f64;
+
+    if kernel.phases == 1 {
+        let step = (src_rate / TARGET_SAMPLE_RATE) as usize;
+        let weights = &kernel.table[..width];
+        for i in 0..out_len {
+            let base = (i * step) as isize;
+            let mut acc = 0.0f32;
+            if base >= half && base + half <= max_idx {
+                let start = (base - half) as usize;
+                let slice = &mono[start..start + width];
+                for (&s, &w) in slice.iter().zip(weights.iter()) {
+                    acc += s * w;
+                }
+            } else {
+                for (j, &w) in weights.iter().enumerate() {
+                    let s_idx = (base + j as isize - half).clamp(0, max_idx) as usize;
+                    acc += mono[s_idx] * w;
+                }
+            }
+            resampled.push(acc);
+        }
+        return resampled;
+    }
+
+    let phases_f = kernel.phases as f64;
     for i in 0..out_len {
         let center = i as f64 * ratio;
         let base = center.floor() as isize;
-        let mut acc = 0.0f64;
-        let mut w_sum = 0.0f64;
-        for k in (base - half_taps)..=(base + half_taps) {
-            let d = k as f64 - center;
-            if d.abs() > half_taps as f64 {
-                continue;
+        let frac = center - base as f64;
+        let phase = ((frac * phases_f).round() as usize).min(kernel.phases - 1);
+        let weights = &kernel.table[phase * width..(phase + 1) * width];
+        let mut acc = 0.0f32;
+        if base >= half && base + half <= max_idx {
+            let start = (base - half) as usize;
+            let slice = &mono[start..start + width];
+            for (&s, &w) in slice.iter().zip(weights.iter()) {
+                acc += s * w;
             }
-            let x = two_pi * fc * d;
-            let sinc = if x.abs() < 1e-8 { 1.0 } else { x.sin() / x };
-            // Blackman window over [-half_taps, +half_taps]
-            let u = 0.5 * (d * inv_half + 1.0);
-            let win = 0.42 - 0.5 * (two_pi * u).cos() + 0.08 * (2.0 * two_pi * u).cos();
-            let w = sinc * win;
-            let s_idx = k.clamp(0, max_idx) as usize;
-            acc += mono[s_idx] as f64 * w;
-            w_sum += w;
+        } else {
+            for (j, &w) in weights.iter().enumerate() {
+                let s_idx = (base + j as isize - half).clamp(0, max_idx) as usize;
+                acc += mono[s_idx] * w;
+            }
         }
-        resampled.push(if w_sum > 1e-12 { (acc / w_sum) as f32 } else { 0.0 });
+        resampled.push(acc);
     }
     resampled
+}
+
+/// Gently normalize quiet laptop microphone speech segments to a clean ASR level
+/// without amplifying room hiss/silence or clipping peaks.
+pub fn normalize_mic_segment(samples: &mut [f32]) {
+    if samples.is_empty() {
+        return;
+    }
+    let (rms, peak) = compute_rms_peak(samples);
+    // Ignore near-silence or very low hiss so we never turn room noise into speech.
+    if peak < 0.012 || rms < 0.0015 || rms >= 0.085 {
+        return;
+    }
+    let desired_gain = (0.09 / rms).min(6.0);
+    let safe_gain = desired_gain.min(0.90 / peak);
+    if safe_gain <= 1.05 {
+        return;
+    }
+    for s in samples.iter_mut() {
+        *s = (*s * safe_gain).clamp(-0.98, 0.98);
+    }
 }
 
 pub fn compute_rms_peak(samples: &[f32]) -> (f32, f32) {
@@ -704,13 +837,33 @@ impl CaptureSession {
                     }
                     let cfg_res = match channel {
                         SpeakerChannel::Them => dev.default_output_config(),
-                        SpeakerChannel::You => dev.default_input_config(),
+                        SpeakerChannel::You => dev.default_input_config().or_else(|orig_err| {
+                            // Some laptop mic arrays (Intel SST / Bluetooth HFP) report no default config
+                            // or fail on default query, but expose valid supported input configs.
+                            dev.supported_input_configs()
+                                .ok()
+                                .and_then(|mut it| {
+                                    it.find(|r| {
+                                        r.min_sample_rate().0 <= 48_000
+                                            && r.max_sample_rate().0 >= 16_000
+                                    })
+                                    .map(|r| r.with_max_sample_rate())
+                                })
+                                .ok_or(orig_err)
+                        }),
                     };
                     let cfg = match cfg_res {
                         Ok(c) => c,
                         Err(e) => {
                             if let Some(tx) = first_notify.take() {
-                                let _ = tx.send(Err(e.to_string()));
+                                let hint = if channel == SpeakerChannel::You {
+                                    format!(
+                                        "Could not open microphone '{current_dev_name}': {e}. Check Windows Settings → Privacy & security → Microphone."
+                                    )
+                                } else {
+                                    e.to_string()
+                                };
+                                let _ = tx.send(Err(hint));
                                 return;
                             }
                             for _ in 0..80 {
@@ -768,10 +921,42 @@ impl CaptureSession {
                             err_fn,
                             None,
                         ),
+                        cpal::SampleFormat::F64 => dev.build_input_stream(
+                            &stream_cfg,
+                            move |data: &[f64], _: &cpal::InputCallbackInfo| {
+                                let converted: Vec<f32> = data.iter().map(|&s| s as f32).collect();
+                                handle_f32(&converted);
+                            },
+                            err_fn,
+                            None,
+                        ),
                         cpal::SampleFormat::I16 => dev.build_input_stream(
                             &stream_cfg,
                             move |data: &[i16], _: &cpal::InputCallbackInfo| {
-                                let converted: Vec<f32> = data.iter().map(|&s| s as f32 / 32768.0).collect();
+                                let converted: Vec<f32> =
+                                    data.iter().map(|&s| s as f32 / 32768.0).collect();
+                                handle_f32(&converted);
+                            },
+                            err_fn,
+                            None,
+                        ),
+                        cpal::SampleFormat::I32 => dev.build_input_stream(
+                            &stream_cfg,
+                            move |data: &[i32], _: &cpal::InputCallbackInfo| {
+                                let converted: Vec<f32> = data
+                                    .iter()
+                                    .map(|&s| (s as f64 / 2_147_483_648.0) as f32)
+                                    .collect();
+                                handle_f32(&converted);
+                            },
+                            err_fn,
+                            None,
+                        ),
+                        cpal::SampleFormat::I8 => dev.build_input_stream(
+                            &stream_cfg,
+                            move |data: &[i8], _: &cpal::InputCallbackInfo| {
+                                let converted: Vec<f32> =
+                                    data.iter().map(|&s| s as f32 / 128.0).collect();
                                 handle_f32(&converted);
                             },
                             err_fn,
@@ -780,8 +965,34 @@ impl CaptureSession {
                         cpal::SampleFormat::U16 => dev.build_input_stream(
                             &stream_cfg,
                             move |data: &[u16], _: &cpal::InputCallbackInfo| {
+                                let converted: Vec<f32> = data
+                                    .iter()
+                                    .map(|&s| (s as f32 - 32768.0) / 32768.0)
+                                    .collect();
+                                handle_f32(&converted);
+                            },
+                            err_fn,
+                            None,
+                        ),
+                        cpal::SampleFormat::U32 => dev.build_input_stream(
+                            &stream_cfg,
+                            move |data: &[u32], _: &cpal::InputCallbackInfo| {
+                                let converted: Vec<f32> = data
+                                    .iter()
+                                    .map(|&s| {
+                                        ((s as f64 - 2_147_483_648.0) / 2_147_483_648.0) as f32
+                                    })
+                                    .collect();
+                                handle_f32(&converted);
+                            },
+                            err_fn,
+                            None,
+                        ),
+                        cpal::SampleFormat::U8 => dev.build_input_stream(
+                            &stream_cfg,
+                            move |data: &[u8], _: &cpal::InputCallbackInfo| {
                                 let converted: Vec<f32> =
-                                    data.iter().map(|&s| (s as f32 - 32768.0) / 32768.0).collect();
+                                    data.iter().map(|&s| (s as f32 - 128.0) / 128.0).collect();
                                 handle_f32(&converted);
                             },
                             err_fn,
@@ -789,7 +1000,9 @@ impl CaptureSession {
                         ),
                         other => {
                             if let Some(tx) = first_notify.take() {
-                                let _ = tx.send(Err(format!("Unsupported WASAPI sample format: {other:?}")));
+                                let _ = tx.send(Err(format!(
+                                    "Unsupported WASAPI sample format on '{current_dev_name}': {other:?}"
+                                )));
                             }
                             return;
                         }
@@ -903,7 +1116,19 @@ impl CaptureSession {
                         }
                         Err(e) => {
                             if let Some(tx) = first_notify.take() {
-                                let _ = tx.send(Err(format!("Failed to build WASAPI loopback stream: {e}")));
+                                let kind_label = if channel == SpeakerChannel::You {
+                                    "microphone input"
+                                } else {
+                                    "WASAPI loopback"
+                                };
+                                let hint = if channel == SpeakerChannel::You {
+                                    format!(
+                                        "Failed to build {kind_label} stream on '{current_dev_name}': {e}. Check Windows Settings → Privacy & security → Microphone."
+                                    )
+                                } else {
+                                    format!("Failed to build {kind_label} stream on '{current_dev_name}': {e}")
+                                };
+                                let _ = tx.send(Err(hint));
                                 return;
                             }
                             for _ in 0..80 {
@@ -981,32 +1206,49 @@ impl Drop for CaptureSession {
     }
 }
 
+fn normalize_requested_device_name(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("out:")
+        .or_else(|| trimmed.strip_prefix("in:"))
+    {
+        if let Some((_, name)) = rest.split_once(':') {
+            let n = name.trim();
+            if !n.is_empty() {
+                return n;
+            }
+        }
+    }
+    trimmed
+}
+
 fn select_device(
     host: &cpal::Host,
     channel: SpeakerChannel,
     requested: Option<&str>,
 ) -> Result<cpal::Device, AudioError> {
     if let Some(req) = requested.filter(|s| !s.trim().is_empty() && *s != "default") {
-        let needle = req.to_lowercase();
-        match channel {
-            SpeakerChannel::Them => {
-                if let Ok(devs) = host.output_devices() {
-                    for d in devs {
-                        if d.name().map(|n| n.to_lowercase().contains(&needle)).unwrap_or(false) {
-                            return Ok(d);
-                        }
-                    }
+        let clean = normalize_requested_device_name(req);
+        let needle = clean.to_lowercase();
+        let list: Vec<cpal::Device> = match channel {
+            SpeakerChannel::Them => host.output_devices().map(|d| d.collect()).unwrap_or_default(),
+            SpeakerChannel::You => host.input_devices().map(|d| d.collect()).unwrap_or_default(),
+        };
+        // Prefer exact case-insensitive name match before substring fallback.
+        let mut partial_match = None;
+        for d in list {
+            if let Ok(name) = d.name() {
+                let low = name.to_lowercase();
+                if low == needle {
+                    return Ok(d);
+                }
+                if partial_match.is_none() && low.contains(&needle) {
+                    partial_match = Some(d);
                 }
             }
-            SpeakerChannel::You => {
-                if let Ok(devs) = host.input_devices() {
-                    for d in devs {
-                        if d.name().map(|n| n.to_lowercase().contains(&needle)).unwrap_or(false) {
-                            return Ok(d);
-                        }
-                    }
-                }
-            }
+        }
+        if let Some(d) = partial_match {
+            return Ok(d);
         }
     }
     match channel {
@@ -1247,5 +1489,51 @@ mod tests {
         for d in &devs {
             assert!(!d.name.is_empty());
         }
+    }
+
+    #[test]
+    fn resampler_attenuates_stopband_aliasing_44100_to_16k() {
+        let src_rate = 44_100u32;
+        let sine: Vec<f32> = (0..src_rate)
+            .map(|i| (2.0 * std::f32::consts::PI * 11_000.0 * i as f32 / src_rate as f32).sin())
+            .collect();
+        let down = downmix_and_resample_16k(&sine, 1, src_rate);
+        let (orig_rms, _) = compute_rms_peak(&sine);
+        let (alias_rms, _) = compute_rms_peak(&down[100..down.len() - 100]);
+        assert!(
+            alias_rms / orig_rms < 0.02,
+            "excessive 11kHz aliasing on 44.1k->16k: {:.2}%",
+            (alias_rms / orig_rms) * 100.0
+        );
+    }
+
+    #[test]
+    fn normalize_mic_segment_boosts_quiet_voice_and_ignores_silence() {
+        // Silence/hiss below peak threshold must stay untouched.
+        let mut hiss = vec![0.003f32; 1600];
+        normalize_mic_segment(&mut hiss);
+        assert!((hiss[0] - 0.003).abs() < 1e-6);
+
+        // Quiet laptop voice (RMS ~0.014, peak ~0.020) gets boosted cleanly without clipping.
+        let mut quiet: Vec<f32> = (0..1600)
+            .map(|i| 0.020 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        normalize_mic_segment(&mut quiet);
+        let (rms, peak) = compute_rms_peak(&quiet);
+        assert!(rms > 0.06, "expected quiet mic boost, got rms={rms}");
+        assert!(peak <= 0.91, "expected peak headroom, got peak={peak}");
+    }
+
+    #[test]
+    fn normalize_requested_device_name_strips_id_prefix() {
+        assert_eq!(
+            normalize_requested_device_name("in:0:Microphone Array (Intel SST)"),
+            "Microphone Array (Intel SST)"
+        );
+        assert_eq!(
+            normalize_requested_device_name("out:1:Speakers (Realtek)"),
+            "Speakers (Realtek)"
+        );
+        assert_eq!(normalize_requested_device_name("Headphones"), "Headphones");
     }
 }
