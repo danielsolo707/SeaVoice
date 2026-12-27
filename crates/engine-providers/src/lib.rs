@@ -34,5 +34,5 @@ pub use schema::{canonical_provider_alias, resolve_url_templates, ApiCompat, Api
 pub use secret::{is_sensitive_header, key_hint, redact_and_truncate, redact_text, redact_url, Secret};
 pub use signers::{attribution_headers, detect_google_adc_path, sign_aws_sigv4, AwsCredentials};
 pub use variants::{apply_variant_openai_chat, pick_default_variant, pick_variant_for_policy, resolve_variants};
-pub use vault::{detect_env_key, detected_env_names, AccountSummary, AccountUpsertReq, AuthKind, CustomModelDef, CustomProviderDef, DefaultModelsByRole, OAuthTokenData, ResolvedCredential, SanitizedExport, VaultV2};
+pub use vault::{detect_env_key, detected_env_names, read_connected_provider_ids_readonly, AccountSummary, AccountUpsertReq, AuthKind, CustomModelDef, CustomProviderDef, DefaultModelsByRole, OAuthTokenData, ResolvedCredential, SanitizedExport, VaultV2};
 pub use verify::{discover_remote_models, is_ssrf_blocked_url, verify_provider_connection, VerifyReport};

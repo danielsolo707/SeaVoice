@@ -1,20 +1,16 @@
-//! Read-only MCP (Model Context Protocol) JSON-RPC 2.0 handler.
-//! Zero API keys or secrets are ever returned by any tool.
+//! Daemon MCP integration:
+//! - Backward-compatible re-exports delegating to `engine-mcp`
+//! - Opt-in localhost-only Streamable HTTP MCP endpoint (`/mcp`) with live subtitle snapshots
+//! - Authenticated Desktop Settings helpers (`/api/mcp/info`, `/api/mcp/http-toggle`, `/api/mcp/self-check`)
 
 use super::*;
-
-fn range_since_ts(range: &str) -> f64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0);
-    match range {
-        "today" => (now - 86_400.0).max(0.0),
-        "7d" => (now - 7.0 * 86_400.0).max(0.0),
-        "30d" => (now - 30.0 * 86_400.0).max(0.0),
-        _ => 0.0,
-    }
-}
+use axum::body::Bytes;
+use engine_mcp::{
+    handle_single_request, run_self_check, run_stdio, LiveLineSnapshot, LiveSnapshot, McpContext,
+    McpServer, ERR_INVALID_REQUEST, ERR_PARSE, LATEST_PROTOCOL_VERSION, MAX_RPC_LINE_BYTES,
+    SUPPORTED_PROTOCOL_VERSIONS,
+};
+use std::collections::HashSet;
 
 pub fn handle_mcp_request(store: &SeaVoiceStore, req: &Value) -> Value {
     handle_mcp_request_with_providers(store, None, None, req)
@@ -26,166 +22,23 @@ pub fn handle_mcp_request_with_providers(
     vault_v2: Option<&engine_providers::VaultV2>,
     req: &Value,
 ) -> Value {
-    let id = req.get("id").cloned().unwrap_or(Value::Null);
-    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    match method {
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "serverInfo": { "name": "seavoice", "version": env!("CARGO_PKG_VERSION") },
-                "capabilities": { "tools": {} }
-            }
-        }),
-        "tools/list" => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "tools": [
-                    { "name": "list_sessions", "description": "List recorded SeaVoice sessions and meetings", "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer" } } } },
-                    { "name": "search_transcripts", "description": "BM25 full-text search across original & translated transcripts", "inputSchema": { "type": "object", "required": ["query"], "properties": { "query": { "type": "string" }, "limit": { "type": "integer" } } } },
-                    { "name": "get_transcript", "description": "Get full Markdown transcript with chapters & You/Them turns", "inputSchema": { "type": "object", "required": ["session_id"], "properties": { "session_id": { "type": "integer" } } } },
-                    { "name": "list_providers", "description": "List available cloud & voice providers (metadata only, zero secrets)", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "modality": { "type": "string" }, "limit": { "type": "integer" } } } },
-                    { "name": "search_models", "description": "Search the embedded models.dev v2 catalog (zero secrets)", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "type": { "type": "string" }, "free": { "type": "boolean" }, "limit": { "type": "integer" } } } },
-                    { "name": "get_usage_summary", "description": "Read token/audio/cost summary for SeaVoice cloud usage", "inputSchema": { "type": "object", "properties": { "range": { "type": "string", "enum": ["today", "7d", "30d", "all"] }, "session_id": { "type": "integer" } } } }
-                ]
-            }
-        }),
-        "tools/call" => {
-            let params = req.get("params").cloned().unwrap_or(json!({}));
-            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or(json!({}));
-            let text = match name {
-                "list_sessions" => {
-                    let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-                    serde_json::to_string_pretty(&store.list_sessions(lim).unwrap_or_default())
-                        .unwrap_or_default()
-                }
-                "search_transcripts" => {
-                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    let lim = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-                    serde_json::to_string_pretty(&store.search_bm25(q, lim).unwrap_or_default())
-                        .unwrap_or_default()
-                }
-                "get_transcript" => {
-                    let sid = args.get("session_id").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let entries = store.get_entries(sid).unwrap_or_default();
-                    let chapters = store.get_chapters(sid).unwrap_or_default();
-                    render_markdown(&format!("Session #{sid}"), &entries, &chapters)
-                }
-                "list_providers" => {
-                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    let mod_f = args
-                        .get("modality")
-                        .and_then(|v| v.as_str())
-                        .and_then(engine_providers::ModelType::from_filter);
-                    let lim = args
-                        .get("limit")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(50)
-                        .min(200) as usize;
-                    if let Some(cat) = catalog {
-                        let connected: std::collections::HashSet<String> = vault_v2
-                            .map(|v| {
-                                v.list_accounts(None)
-                                    .into_iter()
-                                    .map(|a| a.provider_id)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let list: Vec<Value> = cat
-                            .list_providers(q, mod_f, false)
-                            .into_iter()
-                            .filter(|p| {
-                                !engine_providers::is_local_provider_id(&p.id) && !p.is_local
-                            })
-                            .take(lim)
-                            .map(|p| {
-                                json!({
-                                    "id": p.id,
-                                    "name": p.name,
-                                    "model_count": p.model_count,
-                                    "model_types": p.model_types,
-                                    "connected": connected.contains(&p.id),
-                                    "has_free_models": p.has_free_models,
-                                })
-                            })
-                            .collect();
-                        serde_json::to_string_pretty(&list).unwrap_or_default()
-                    } else {
-                        "{\"error\":\"catalog_unavailable\"}".into()
-                    }
-                }
-                "search_models" => {
-                    let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    let mod_f = args
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .and_then(engine_providers::ModelType::from_filter);
-                    let free = args.get("free").and_then(|v| v.as_bool()).unwrap_or(false);
-                    let lim = args
-                        .get("limit")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(25)
-                        .min(100) as usize;
-                    if let Some(cat) = catalog {
-                        let (total, hits) = cat.search_models_filtered(
-                            None,
-                            q,
-                            mod_f,
-                            free,
-                            false,
-                            false,
-                            lim,
-                            0,
-                            &|_, p| !engine_providers::is_local_provider_id(&p.id) && !p.is_local,
-                        );
-                        let compact: Vec<Value> = hits
-                            .into_iter()
-                            .map(|m| {
-                                json!({
-                                    "ref": format!("{}/{}", m.provider_id, m.id),
-                                    "name": m.name,
-                                    "type": m.model_type,
-                                    "context": m.limit.context,
-                                    "cost_input": m.cost.input,
-                                    "cost_output": m.cost.output,
-                                    "status": m.status,
-                                })
-                            })
-                            .collect();
-                        serde_json::to_string_pretty(&json!({ "total": total, "models": compact }))
-                            .unwrap_or_default()
-                    } else {
-                        "{\"error\":\"catalog_unavailable\"}".into()
-                    }
-                }
-                "get_usage_summary" => {
-                    let range = args
-                        .get("range")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("today");
-                    let sid = args.get("session_id").and_then(|v| v.as_i64());
-                    let summary = store
-                        .usage_summary(range_since_ts(range), sid)
-                        .unwrap_or_default();
-                    serde_json::to_string_pretty(&summary).unwrap_or_default()
-                }
-                other => format!("Unknown tool: {other}"),
-            };
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "content": [{ "type": "text", "text": text }] }
-            })
-        }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32601, "message": format!("Method not found: {method}") }
-        }),
-    }
+    let connected: HashSet<String> = vault_v2
+        .map(|v| {
+            v.list_accounts(None)
+                .into_iter()
+                .map(|a| engine_providers::canonical_provider_alias(&a.provider_id))
+                .collect()
+        })
+        .unwrap_or_default();
+    let ctx = McpContext {
+        store: Some(store),
+        catalog,
+        connected_providers: &connected,
+        models_root: None,
+        live_snapshot: None,
+        privacy_mode: false,
+    };
+    handle_single_request(&ctx, req)
 }
 
 pub fn run_mcp_stdio(store: &SeaVoiceStore) -> std::io::Result<()> {
@@ -197,21 +50,366 @@ pub fn run_mcp_stdio_with_providers(
     catalog: Option<&engine_providers::CatalogStore>,
     vault_v2: Option<&engine_providers::VaultV2>,
 ) -> std::io::Result<()> {
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(&line) {
-            if val.get("id").is_none() {
-                continue;
+    let connected: HashSet<String> = vault_v2
+        .map(|v| {
+            v.list_accounts(None)
+                .into_iter()
+                .map(|a| engine_providers::canonical_provider_alias(&a.provider_id))
+                .collect()
+        })
+        .unwrap_or_default();
+    let ctx = McpContext {
+        store: Some(store),
+        catalog,
+        connected_providers: &connected,
+        models_root: None,
+        live_snapshot: None,
+        privacy_mode: false,
+    };
+    run_stdio(&ctx)
+}
+
+fn capture_live_snapshot(st: &DaemonState) -> LiveSnapshot {
+    let (listening, paused, capture_mode, active_session_id) = {
+        let cap = st.capture.lock();
+        let active = cap.loopback.is_some() || cap.mic.is_some() || {
+            #[cfg(windows)]
+            {
+                cap.process_loopback.is_some()
             }
-            let resp = handle_mcp_request_with_providers(store, catalog, vault_v2, &val);
-            writeln!(stdout, "{resp}")?;
-            stdout.flush()?;
+            #[cfg(not(windows))]
+            {
+                false
+            }
+        };
+        (
+            active,
+            cap.paused,
+            cap.capture_mode.clone(),
+            cap.active_session_id,
+        )
+    };
+    let (source_lang, target_lang) = {
+        let cfg = st.pipeline_cfg.lock();
+        (cfg.asr_language.clone(), cfg.target_language.clone())
+    };
+    let recent_lines: Vec<LiveLineSnapshot> = st
+        .recent
+        .lock()
+        .iter()
+        .map(|l| LiveLineSnapshot {
+            id: l.id,
+            speaker: l.speaker.clone(),
+            original: l.original.clone(),
+            translation: l.translation.clone(),
+            lang: l.lang.clone(),
+            partial: l.partial,
+        })
+        .collect();
+    LiveSnapshot {
+        listening,
+        paused,
+        capture_mode,
+        active_session_id,
+        source_lang,
+        target_lang,
+        recent_lines,
+    }
+}
+
+fn resolve_cli_executable_path() -> String {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in ["seavoice-cli.exe", "seavoice.exe", "seavoice-cli", "seavoice"] {
+                let p = dir.join(candidate);
+                if p.is_file() {
+                    return p.to_string_lossy().into_owned();
+                }
+            }
         }
     }
-    Ok(())
+    "seavoice-cli.exe".into()
+}
+
+/// Opt-in localhost-only Streamable HTTP MCP endpoint (`POST /mcp`).
+/// Strictly requires daemon Bearer/header auth + loopback Host/Origin + `mcp_http_enabled == true`.
+pub(crate) async fn api_mcp_http_post(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !host_allowed(
+        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+        false,
+    ) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "ok": false, "error": "MCP HTTP endpoint is strictly localhost-only" })),
+        )
+            .into_response();
+    }
+
+    let (enabled, privacy_mode) = {
+        let cfg = st.pipeline_cfg.lock();
+        (cfg.mcp_http_enabled, cfg.privacy_mode)
+    };
+    if !enabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "ok": false,
+                "error": "Local Streamable HTTP MCP is disabled. Enable it in Settings -> System & Integrations or start the daemon with --enable-http-mcp."
+            })),
+        )
+            .into_response();
+    }
+
+    if let Some(raw_ver) = headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = raw_ver.trim();
+        if !trimmed.is_empty() && !SUPPORTED_PROTOCOL_VERSIONS.contains(&trimmed) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(engine_mcp::protocol::rpc_error(
+                    Value::Null,
+                    ERR_INVALID_REQUEST,
+                    format!(
+                        "Unsupported MCP-Protocol-Version '{trimmed}'. Supported: {}",
+                        SUPPORTED_PROTOCOL_VERSIONS.join(", ")
+                    ),
+                    None,
+                )),
+            )
+                .into_response();
+        }
+    }
+
+    if body.len() > MAX_RPC_LINE_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(engine_mcp::protocol::rpc_error(
+                Value::Null,
+                ERR_PARSE,
+                format!("Request body exceeds maximum size of {MAX_RPC_LINE_BYTES} bytes"),
+                None,
+            )),
+        )
+            .into_response();
+    }
+
+    let req: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(engine_mcp::protocol::rpc_error(
+                    Value::Null,
+                    ERR_PARSE,
+                    format!("Parse error: {e}"),
+                    None,
+                )),
+            )
+                .into_response();
+        }
+    };
+
+    let live_snapshot = capture_live_snapshot(&st);
+    let connected: HashSet<String> = engine_providers::read_connected_provider_ids_readonly(&st.data_dir);
+    let models_root = st.models.root().to_path_buf();
+
+    let mut server = McpServer::new();
+    let resp_opt = {
+        let store = st.store.lock();
+        let ctx = McpContext {
+            store: Some(&store),
+            catalog: Some(st.catalog.as_ref()),
+            connected_providers: &connected,
+            models_root: Some(models_root.as_path()),
+            live_snapshot: Some(live_snapshot),
+            privacy_mode,
+        };
+        server.handle_request(&ctx, &req)
+    };
+
+    let negotiated = server.protocol_version;
+    match resp_opt {
+        None => {
+            let mut resp = StatusCode::ACCEPTED.into_response();
+            resp.headers_mut().insert(
+                HeaderName::from_static("mcp-protocol-version"),
+                HeaderValue::from_static(negotiated),
+            );
+            resp
+        }
+        Some(val) => {
+            let mut resp = (StatusCode::OK, Json(val)).into_response();
+            resp.headers_mut().insert(
+                HeaderName::from_static("mcp-protocol-version"),
+                HeaderValue::from_static(negotiated),
+            );
+            resp
+        }
+    }
+}
+
+pub(crate) async fn api_mcp_http_get() -> impl IntoResponse {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, "POST, DELETE")],
+        Json(json!({
+            "ok": false,
+            "error": "Stateless Streamable HTTP MCP accepts POST JSON-RPC requests on /mcp"
+        })),
+    )
+}
+
+pub(crate) async fn api_mcp_http_delete() -> impl IntoResponse {
+    Json(json!({ "ok": true, "stateless": true }))
+}
+
+/// Authenticated Desktop UI metadata endpoint (`GET /api/mcp/info`).
+/// Never returns raw daemon tokens or vault secrets.
+pub(crate) async fn api_mcp_info(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !host_allowed(
+        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+        false,
+    ) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let port = *st.port.lock();
+    let http_enabled = st.pipeline_cfg.lock().mcp_http_enabled;
+    let cli_path = resolve_cli_executable_path();
+    let http_url = format!("http://127.0.0.1:{port}/mcp");
+    let tools = engine_mcp::tools::tool_definitions();
+    let resources = engine_mcp::resources::resource_definitions();
+    let templates = engine_mcp::resources::resource_template_definitions();
+    let prompts = engine_mcp::prompts::prompt_definitions();
+
+    let stdio_entry = json!({
+        "command": cli_path,
+        "args": ["mcp"]
+    });
+    let claude_desktop_config = json!({
+        "mcpServers": {
+            "seavoice": stdio_entry
+        }
+    });
+    let vscode_config = json!({
+        "servers": {
+            "seavoice": {
+                "type": "stdio",
+                "command": cli_path,
+                "args": ["mcp"]
+            }
+        }
+    });
+    let http_config = json!({
+        "mcpServers": {
+            "seavoice-live": {
+                "url": http_url,
+                "headers": {
+                    "Authorization": "Bearer <PASTE_TOKEN_FROM_LOCALAPPDATA_SEAVOICE_DAEMON_TOKEN_TXT>"
+                }
+            }
+        }
+    });
+
+    Json(json!({
+        "ok": true,
+        "read_only": true,
+        "protocol_version": LATEST_PROTOCOL_VERSION,
+        "supported_protocol_versions": SUPPORTED_PROTOCOL_VERSIONS,
+        "server_version": env!("CARGO_PKG_VERSION"),
+        "cli_path": cli_path,
+        "http_enabled": http_enabled,
+        "http_url": http_url,
+        "tool_count": tools.len(),
+        "resource_count": resources.len(),
+        "resource_template_count": templates.len(),
+        "prompt_count": prompts.len(),
+        "tools": tools.iter().map(|t| json!({
+            "name": t.name,
+            "title": t.title,
+            "description": t.description,
+            "annotations": t.annotations,
+        })).collect::<Vec<_>>(),
+        "configs": {
+            "claude_desktop": serde_json::to_string_pretty(&claude_desktop_config).unwrap_or_default(),
+            "cursor": serde_json::to_string_pretty(&claude_desktop_config).unwrap_or_default(),
+            "vscode": serde_json::to_string_pretty(&vscode_config).unwrap_or_default(),
+            "http_streamable": serde_json::to_string_pretty(&http_config).unwrap_or_default(),
+        }
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub(crate) struct McpHttpToggleReq {
+    pub enabled: bool,
+}
+
+/// Authenticated Desktop UI toggle for opt-in Streamable HTTP `/mcp`.
+pub(crate) async fn api_mcp_http_toggle(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+    Json(req): Json<McpHttpToggleReq>,
+) -> impl IntoResponse {
+    if !host_allowed(
+        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+        false,
+    ) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    {
+        let mut cfg = st.pipeline_cfg.lock();
+        cfg.mcp_http_enabled = req.enabled;
+    }
+    save_persisted_settings(&st);
+    st.log_event(
+        "info",
+        "mcp",
+        if req.enabled {
+            "Local Streamable HTTP MCP (/mcp) enabled (localhost + Bearer token required)"
+        } else {
+            "Local Streamable HTTP MCP (/mcp) disabled"
+        },
+        None,
+        None,
+    );
+    Json(json!({ "ok": true, "http_enabled": req.enabled })).into_response()
+}
+
+/// Authenticated Desktop UI live MCP protocol & annotation self-check (`POST /api/mcp/self-check`).
+pub(crate) async fn api_mcp_self_check(
+    State(st): State<Arc<DaemonState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !host_allowed(
+        headers.get(header::HOST).and_then(|v| v.to_str().ok()),
+        false,
+    ) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let live_snapshot = capture_live_snapshot(&st);
+    let privacy_mode = st.pipeline_cfg.lock().privacy_mode;
+    let connected = engine_providers::read_connected_provider_ids_readonly(&st.data_dir);
+    let models_root = st.models.root().to_path_buf();
+    let report = {
+        let store = st.store.lock();
+        let ctx = McpContext {
+            store: Some(&store),
+            catalog: Some(st.catalog.as_ref()),
+            connected_providers: &connected,
+            models_root: Some(models_root.as_path()),
+            live_snapshot: Some(live_snapshot),
+            privacy_mode,
+        };
+        run_self_check(&ctx)
+    };
+    Json(report).into_response()
 }

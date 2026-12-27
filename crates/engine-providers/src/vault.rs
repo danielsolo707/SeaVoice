@@ -1313,6 +1313,33 @@ pub fn detected_env_names(env_keys: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Strictly read-only metadata peek for least-privilege consumers (such as the read-only MCP server).
+/// Parses ONLY public `provider_id` identifiers from `vault.v2.json` without ever invoking DPAPI,
+/// touching encrypted key blobs, reading environment variables, or migrating legacy files.
+pub fn read_connected_provider_ids_readonly(data_dir: &Path) -> std::collections::HashSet<String> {
+    #[derive(Deserialize)]
+    struct PublicAccountRef {
+        provider_id: String,
+    }
+    #[derive(Deserialize)]
+    struct PublicVaultV2Ref {
+        #[serde(default)]
+        accounts: Vec<PublicAccountRef>,
+    }
+    let path = data_dir.join("vault.v2.json");
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return std::collections::HashSet::new();
+    };
+    let Ok(parsed) = serde_json::from_str::<PublicVaultV2Ref>(&raw) else {
+        return std::collections::HashSet::new();
+    };
+    parsed
+        .accounts
+        .into_iter()
+        .map(|a| canonical_provider_alias(&a.provider_id))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

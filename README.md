@@ -13,8 +13,10 @@
 [![UI: Sea Glass](https://img.shields.io/badge/Design-Sea%20Glass%20UI%20(10%2F10%20Audit)-76d7c4.svg?style=flat-square)](https://github.com/danielsolo707/sea-glass-ui)
 [![Platform: Windows 11](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-4b7ec4.svg?style=flat-square)](#quick-start)
 [![Python Required](https://img.shields.io/badge/Python%20Required-Zero-2ea87e.svg?style=flat-square)](#pure-rust-speech-engine)
+[![MCP Server](https://img.shields.io/badge/MCP-2025--11--25%20Read--Only-5b7cfa.svg?style=flat-square)](docs/MCP.md)
+[![M8ven Score](https://m8ven.ai/badge/mcp/danielsolo707-seavoice-7na4js?v=65a50051f36d57448f9b1434f83f9747)](https://m8ven.ai/mcp/danielsolo707-seavoice-7na4js?s=readme)
 
-[Highlights](#-why-seavoice) · [Pure-Rust Speech Engine](#-pure-rust-speech-engine) · [Movie Glass Overlay](#-movie-glass-overlay--live-pipeline) · [Architecture](#-architecture) · [Quick Start](#-quick-start) · [Bundled Runtimes & Vulkan GPU](#-bundled-runtimes--vulkan-gpu-fallback)
+[Highlights](#-why-seavoice) · [Pure-Rust Speech Engine](#-pure-rust-speech-engine) · [Movie Glass Overlay](#-movie-glass-overlay--live-pipeline) · [MCP Server](#-built-in-cli--mcp-server) · [Architecture](#-architecture) · [Quick Start](#-quick-start) · [Security](SECURITY.md)
 
 </div>
 
@@ -37,7 +39,7 @@ Most live subtitle apps either force you into slow Python/Electron bundles eatin
 
 **SeaVoice focuses 100% on Live Translate** with a pure-Rust engine (`crates/engine-transcribe`) and a calm, tactile **Sea Glass UI**:
 
-| Capability | SeaVoice (`v0.3.3` Zero-Prerequisite Release) | Typical Electron / Python Tools |
+| Capability | SeaVoice (`v0.3.4` Zero-Prerequisite Release) | Typical Electron / Python Tools |
 |---|---|---|
 | **Speech Recognition Engine** | **In-process Rust `transcribe.cpp` (Discrete Vulkan GPU → CPU auto-fallback) + bundled `Silero VAD v6.2`** *(zero Python!)* | External Python / PyTorch subprocess |
 | **Audio Capture** | **System Loopback, Per-App CoreAudio Capture, Laptop/USB Microphone Only, or System + Mic** · polyphase anti-aliasing resampler · quiet mic normalization | Fragile system-only capture or crashes |
@@ -207,15 +209,35 @@ bun run eval:golden --bin target/debug/seavoice.exe
 
 ## 🤖 Built-in CLI & MCP Server
 
+SeaVoice ships a **strictly read-only Model Context Protocol (MCP) server** (`crates/engine-mcp`, `#![forbid(unsafe_code)]`, MCP `2025-11-25` with backward negotiation to `2024-11-05`) featuring **10 fully annotated read-only tools** (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`, `outputSchema` + `structuredContent`), **8 resources/templates**, **5 prompt-injection-guarded prompts**, SQLite `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`, zero Vault/DPAPI access, secret redaction, and an opt-in localhost-only **Streamable HTTP (`/mcp`)** mode.
+
 ```powershell
+# Portable release binary is `seavoice-cli.exe` (source build produces `seavoice.exe`)
 seavoice serve --addr 127.0.0.1:8787              # Headless daemon + OBS Source + REST/SSE API
-seavoice serve --addr 0.0.0.0:8787 --allow-lan    # Enable LAN Mobile QR Companion
-seavoice mcp                                      # Read-only stdio MCP server for local transcripts
+seavoice serve --addr 127.0.0.1:8787 --enable-http-mcp  # Enable opt-in localhost Streamable HTTP /mcp
+seavoice serve --addr 0.0.0.0:8787 --allow-lan    # Enable LAN Mobile QR Companion (/mcp stays localhost-only)
+seavoice mcp                                      # Strict read-only stdio MCP server
+seavoice mcp --self-check                         # Run MCP protocol, annotation & schema compliance self-check
 seavoice search "keyword"                         # BM25 FTS5 full-text search
 seavoice catalog providers --modality chat        # Browse embedded models.dev v2 catalog
 seavoice auth list                                # List DPAPI Vault v2 accounts (redacted hints only)
 seavoice usage --range today                      # Cloud token, audio & estimated USD usage summary
 ```
+
+**Claude Desktop / Cursor / Antigravity config** (or 1-click copy inside **Settings → System & Integrations → AI Agent MCP Server**):
+
+```json
+{
+  "mcpServers": {
+    "seavoice": {
+      "command": "C:\\Path\\To\\SeaVoice\\seavoice-cli.exe",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+See [docs/MCP.md](docs/MCP.md) for the complete tools/resources/prompts reference, [server.json](server.json) for the MCP Registry manifest, and [SECURITY.md](SECURITY.md) for the security & disclosure policy.
 
 ---
 

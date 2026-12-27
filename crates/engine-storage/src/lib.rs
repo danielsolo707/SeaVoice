@@ -1,7 +1,7 @@
 //! SQLite WAL + FTS5 BM25 storage engine for SeaVoice.
 //! Powers: Transcript History, Dual-Channel Meetings, Auto-Chapters, Dubbing Projects, and MCP Search.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
@@ -96,6 +96,25 @@ fn le_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
 pub struct SearchHit {
     pub entry: TranscriptEntry,
     pub rank: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaginatedSessions {
+    pub total: usize,
+    pub items: Vec<SessionSummary>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaginatedEntries {
+    pub total: usize,
+    pub items: Vec<TranscriptEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FilteredSearchResults {
+    pub total_returned: usize,
+    pub has_more: bool,
+    pub hits: Vec<SearchHit>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,13 +236,44 @@ impl SeaVoiceStore {
             let _ = std::fs::create_dir_all(parent);
         }
         let conn = Connection::open(path)?;
+        let _ = conn.execute_batch(
+            "PRAGMA busy_timeout = 3000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
+        );
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
     }
 
+    /// Strictly read-only SQLite connection (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`).
+    /// Never runs DDL migrations, never creates files, and sets `busy_timeout` so concurrent
+    /// desktop writes in WAL mode never cause spurious `SQLITE_BUSY` failures.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch(
+            "PRAGMA query_only = ON;
+             PRAGMA busy_timeout = 3000;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -8000;",
+        )?;
+        Ok(Self { conn })
+    }
+
+    /// Open `path` strictly read-only if it exists on disk; returns `Ok(None)` when absent.
+    pub fn open_read_only_if_exists(path: impl AsRef<Path>) -> Result<Option<Self>, StorageError> {
+        if !path.as_ref().is_file() {
+            return Ok(None);
+        }
+        Self::open_read_only(path).map(Some)
+    }
+
     pub fn open_in_memory() -> Result<Self, StorageError> {
         let conn = Connection::open_in_memory()?;
+        let _ = conn.execute_batch("PRAGMA busy_timeout = 3000; PRAGMA temp_store = MEMORY;");
         let store = Self { conn };
         store.migrate()?;
         Ok(store)
@@ -254,6 +304,7 @@ impl SeaVoiceStore {
                  translation_norm TEXT NOT NULL DEFAULT ''
              );
              CREATE INDEX IF NOT EXISTS idx_entries_session ON entries(session_id, ts);
+             CREATE INDEX IF NOT EXISTS idx_sessions_mode_started ON sessions(mode, started DESC);
              CREATE TABLE IF NOT EXISTS chapters (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -343,6 +394,9 @@ impl SeaVoiceStore {
             self.conn
                 .execute_batch("ALTER TABLE entries ADD COLUMN speaker_id INTEGER;")?;
         }
+        let _ = self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_entries_session_speaker ON entries(session_id, speaker_id, ts);",
+        );
         let mut upgraded_fts = false;
         if !has_norm {
             self.conn.execute_batch(
@@ -859,6 +913,82 @@ impl SeaVoiceStore {
     }
 
     pub fn list_sessions(&self, limit: usize) -> Result<Vec<SessionSummary>, StorageError> {
+        Ok(self.list_sessions_paginated(limit, 0, None)?.items)
+    }
+
+    pub fn list_sessions_paginated(
+        &self,
+        limit: usize,
+        offset: usize,
+        mode_filter: Option<&str>,
+    ) -> Result<PaginatedSessions, StorageError> {
+        let mode_clean = mode_filter.map(str::trim).filter(|s| !s.is_empty());
+        let total: i64 = if let Some(mode) = mode_clean {
+            self.conn.query_row(
+                "SELECT COUNT(*) FROM sessions WHERE mode = ?1",
+                params![mode],
+                |r| r.get(0),
+            )?
+        } else {
+            self.conn
+                .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))?
+        };
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SessionSummary> {
+            let dur: f64 = r.get(8)?;
+            Ok(SessionSummary {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                mode: r.get(2)?,
+                started: r.get(3)?,
+                ended: r.get(4)?,
+                entry_count: r.get(5)?,
+                speaker_count: r.get(6)?,
+                voice_data_bytes: r.get(7)?,
+                duration_sec: dur.max(0.0),
+            })
+        };
+        let items = if let Some(mode) = mode_clean {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.id, s.title, s.mode, s.started, s.ended,
+                        COUNT(e.id) AS cnt,
+                        (SELECT COUNT(*) FROM session_speakers sp WHERE sp.session_id = s.id AND sp.merged_into IS NULL) AS spk_cnt,
+                        (SELECT COALESCE(SUM(LENGTH(p.embedding)), 0) FROM session_speaker_prototypes p WHERE p.session_id = s.id) AS voice_bytes,
+                        COALESCE(MAX(e.ts + e.dur) - MIN(e.ts), COALESCE(s.ended - s.started, 0.0)) AS dur_sec
+                 FROM sessions s
+                 LEFT JOIN entries e ON e.session_id = s.id
+                 WHERE s.mode = ?1
+                 GROUP BY s.id
+                 ORDER BY s.started DESC
+                 LIMIT ?2 OFFSET ?3",
+            )?;
+            stmt.query_map(params![mode, limit as i64, offset as i64], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT s.id, s.title, s.mode, s.started, s.ended,
+                        COUNT(e.id) AS cnt,
+                        (SELECT COUNT(*) FROM session_speakers sp WHERE sp.session_id = s.id AND sp.merged_into IS NULL) AS spk_cnt,
+                        (SELECT COALESCE(SUM(LENGTH(p.embedding)), 0) FROM session_speaker_prototypes p WHERE p.session_id = s.id) AS voice_bytes,
+                        COALESCE(MAX(e.ts + e.dur) - MIN(e.ts), COALESCE(s.ended - s.started, 0.0)) AS dur_sec
+                 FROM sessions s
+                 LEFT JOIN entries e ON e.session_id = s.id
+                 GROUP BY s.id
+                 ORDER BY s.started DESC
+                 LIMIT ?1 OFFSET ?2",
+            )?;
+            stmt.query_map(params![limit as i64, offset as i64], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        Ok(PaginatedSessions {
+            total: total.max(0) as usize,
+            items,
+        })
+    }
+
+    pub fn get_session_summary(
+        &self,
+        session_id: i64,
+    ) -> Result<Option<SessionSummary>, StorageError> {
         let mut stmt = self.conn.prepare(
             "SELECT s.id, s.title, s.mode, s.started, s.ended,
                     COUNT(e.id) AS cnt,
@@ -867,11 +997,10 @@ impl SeaVoiceStore {
                     COALESCE(MAX(e.ts + e.dur) - MIN(e.ts), COALESCE(s.ended - s.started, 0.0)) AS dur_sec
              FROM sessions s
              LEFT JOIN entries e ON e.session_id = s.id
-             GROUP BY s.id
-             ORDER BY s.started DESC
-             LIMIT ?1",
+             WHERE s.id = ?1
+             GROUP BY s.id",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |r| {
+        let mut rows = stmt.query_map(params![session_id], |r| {
             let dur: f64 = r.get(8)?;
             Ok(SessionSummary {
                 id: r.get(0)?,
@@ -885,7 +1014,70 @@ impl SeaVoiceStore {
                 duration_sec: dur.max(0.0),
             })
         })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_entries_paginated(
+        &self,
+        session_id: i64,
+        offset: usize,
+        limit: usize,
+        speaker_id: Option<i64>,
+        lang: Option<&str>,
+    ) -> Result<PaginatedEntries, StorageError> {
+        let lang_clean = lang
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let spk_label = speaker_id.map(|id| format!("spk:{id}"));
+        let total: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM entries
+             WHERE session_id = ?1
+               AND (?2 IS NULL OR speaker_id = ?2 OR speaker = ?3)
+               AND (?4 IS NULL OR LOWER(lang) = ?4)",
+            params![session_id, speaker_id, spk_label, lang_clean],
+            |r| r.get(0),
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, session_id, ts, dur, speaker, speaker_id, lang, original, translation
+             FROM entries
+             WHERE session_id = ?1
+               AND (?2 IS NULL OR speaker_id = ?2 OR speaker = ?3)
+               AND (?4 IS NULL OR LOWER(lang) = ?4)
+             ORDER BY ts ASC, id ASC
+             LIMIT ?5 OFFSET ?6",
+        )?;
+        let items = stmt
+            .query_map(
+                params![
+                    session_id,
+                    speaker_id,
+                    spk_label,
+                    lang_clean,
+                    limit as i64,
+                    offset as i64
+                ],
+                |r| {
+                    Ok(TranscriptEntry {
+                        id: r.get(0)?,
+                        session_id: r.get(1)?,
+                        ts: r.get(2)?,
+                        dur: r.get(3)?,
+                        speaker: r.get(4)?,
+                        speaker_id: r.get(5)?,
+                        lang: r.get(6)?,
+                        original: r.get(7)?,
+                        translation: r.get(8)?,
+                    })
+                },
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(PaginatedEntries {
+            total: total.max(0) as usize,
+            items,
+        })
     }
 
     pub fn get_entries(&self, session_id: i64) -> Result<Vec<TranscriptEntry>, StorageError> {
@@ -1041,6 +1233,158 @@ impl SeaVoiceStore {
             return Ok(hits);
         }
         run_fts("entries_fts_trigram")
+    }
+
+    /// Scalable paginated & filtered full-text search (supports `session_id`, `speaker_id`, `lang`).
+    /// Queries `limit + 1` rows to compute `has_more` without a second full-index count scan.
+    pub fn search_bm25_filtered(
+        &self,
+        query: &str,
+        limit: usize,
+        offset: usize,
+        session_id: Option<i64>,
+        speaker_id: Option<i64>,
+        lang: Option<&str>,
+    ) -> Result<FilteredSearchResults, StorageError> {
+        let norm = normalize_search_text(query);
+        let trimmed = norm.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(FilteredSearchResults {
+                total_returned: 0,
+                has_more: false,
+                hits: Vec::new(),
+            });
+        }
+        let safe_q = trimmed
+            .split_whitespace()
+            .map(|w| format!("\"{}\"", w.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let lang_clean = lang
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let spk_label = speaker_id.map(|id| format!("spk:{id}"));
+        let fetch_limit = (limit.saturating_add(1)) as i64;
+        let offset_i64 = offset as i64;
+
+        let run_fts = |table: &str| -> Result<Vec<SearchHit>, StorageError> {
+            let sql = format!(
+                "SELECT e.id, e.session_id, e.ts, e.dur, e.speaker, e.speaker_id, e.lang, e.original, e.translation,
+                        bm25({table}) AS rank
+                 FROM {table}
+                 JOIN entries e ON e.id = {table}.rowid
+                 WHERE {table} MATCH ?1
+                   AND (?2 IS NULL OR e.session_id = ?2)
+                   AND (?3 IS NULL OR e.speaker_id = ?3 OR e.speaker = ?4)
+                   AND (?5 IS NULL OR LOWER(e.lang) = ?5)
+                 ORDER BY rank ASC, e.ts DESC
+                 LIMIT ?6 OFFSET ?7"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                params![
+                    safe_q,
+                    session_id,
+                    speaker_id,
+                    spk_label,
+                    lang_clean,
+                    fetch_limit,
+                    offset_i64
+                ],
+                |r| {
+                    Ok(SearchHit {
+                        entry: TranscriptEntry {
+                            id: r.get(0)?,
+                            session_id: r.get(1)?,
+                            ts: r.get(2)?,
+                            dur: r.get(3)?,
+                            speaker: r.get(4)?,
+                            speaker_id: r.get(5)?,
+                            lang: r.get(6)?,
+                            original: r.get(7)?,
+                            translation: r.get(8)?,
+                        },
+                        rank: r.get(9)?,
+                    })
+                },
+            )?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        };
+
+        let finish = |mut hits: Vec<SearchHit>| -> FilteredSearchResults {
+            let has_more = hits.len() > limit;
+            if has_more {
+                hits.truncate(limit);
+            }
+            let total_returned = hits.len();
+            FilteredSearchResults {
+                total_returned,
+                has_more,
+                hits,
+            }
+        };
+
+        let is_cjk = contains_cjk(trimmed);
+        let char_len = trimmed.chars().count();
+        if is_cjk {
+            if char_len >= 3 {
+                let hits = run_fts("entries_fts_trigram")?;
+                if !hits.is_empty() {
+                    return Ok(finish(hits));
+                }
+            }
+            let escaped = trimmed
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped}%");
+            let mut stmt = self.conn.prepare(
+                "SELECT id, session_id, ts, dur, speaker, speaker_id, lang, original, translation
+                 FROM entries
+                 WHERE (original_norm LIKE ?1 ESCAPE '\\' OR translation_norm LIKE ?1 ESCAPE '\\')
+                   AND (?2 IS NULL OR session_id = ?2)
+                   AND (?3 IS NULL OR speaker_id = ?3 OR speaker = ?4)
+                   AND (?5 IS NULL OR LOWER(lang) = ?5)
+                 ORDER BY ts DESC
+                 LIMIT ?6 OFFSET ?7",
+            )?;
+            let hits = stmt
+                .query_map(
+                    params![
+                        pattern,
+                        session_id,
+                        speaker_id,
+                        spk_label,
+                        lang_clean,
+                        fetch_limit,
+                        offset_i64
+                    ],
+                    |r| {
+                        Ok(SearchHit {
+                            entry: TranscriptEntry {
+                                id: r.get(0)?,
+                                session_id: r.get(1)?,
+                                ts: r.get(2)?,
+                                dur: r.get(3)?,
+                                speaker: r.get(4)?,
+                                speaker_id: r.get(5)?,
+                                lang: r.get(6)?,
+                                original: r.get(7)?,
+                                translation: r.get(8)?,
+                            },
+                            rank: 0.0,
+                        })
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(finish(hits));
+        }
+
+        let hits = run_fts("entries_fts")?;
+        if !hits.is_empty() || char_len < 3 {
+            return Ok(finish(hits));
+        }
+        Ok(finish(run_fts("entries_fts_trigram")?))
     }
 
     pub fn save_dub_project(&self, project_id: &str, title: &str, updated_at: f64, payload_json: &str) -> Result<(), StorageError> {
@@ -1416,7 +1760,67 @@ pub fn render_ass_opts(
     out
 }
 
+fn format_vtt_ts(seconds: f64) -> String {
+    let ms = (seconds.max(0.0) * 1000.0).round() as u64;
+    let h = ms / 3_600_000;
+    let m = (ms % 3_600_000) / 60_000;
+    let s = (ms % 60_000) / 1_000;
+    let rem = ms % 1_000;
+    format!("{h:02}:{m:02}:{s:02}.{rem:03}")
+}
+
+pub fn render_vtt_opts(entries: &[TranscriptEntry], include_speakers: bool) -> String {
+    let mut out = String::from("WEBVTT\n\n");
+    let Some(first) = entries.first() else {
+        return out;
+    };
+    let origin = first.ts;
+    for (i, e) in entries.iter().enumerate() {
+        let start = (e.ts - origin).max(0.0);
+        let mut end = start + e.dur.max(1.2);
+        if let Some(next) = entries.get(i + 1) {
+            let next_start = (next.ts - origin).max(start);
+            if next_start > start + 0.35 && end > next_start - 0.05 {
+                end = next_start - 0.05;
+            }
+        }
+        let prefix = if include_speakers {
+            speaker_display_prefix(e).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "{} --> {}\n",
+            format_vtt_ts(start),
+            format_vtt_ts(end)
+        ));
+        if !e.translation.is_empty() {
+            out.push_str(&prefix);
+            out.push_str(&e.translation);
+            out.push('\n');
+        }
+        if !e.original.is_empty() {
+            if e.translation.is_empty() {
+                out.push_str(&prefix);
+            }
+            out.push_str(&e.original);
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out
+}
+
 pub fn render_markdown(title: &str, entries: &[TranscriptEntry], chapters: &[MeetingChapter]) -> String {
+    render_markdown_opts(title, entries, chapters, false)
+}
+
+pub fn render_markdown_opts(
+    title: &str,
+    entries: &[TranscriptEntry],
+    chapters: &[MeetingChapter],
+    include_timestamps: bool,
+) -> String {
     let mut out = format!("# {}\n\n", if title.is_empty() { "SeaVoice Session" } else { title });
     if !chapters.is_empty() {
         out.push_str("## Chapters\n\n");
@@ -1426,6 +1830,7 @@ pub fn render_markdown(title: &str, entries: &[TranscriptEntry], chapters: &[Mee
         out.push('\n');
     }
     out.push_str("## Transcript\n\n");
+    let origin = entries.first().map(|e| e.ts).unwrap_or(0.0);
     for e in entries {
         let who = if e.speaker == "you" {
             "You".to_string()
@@ -1434,7 +1839,17 @@ pub fn render_markdown(title: &str, entries: &[TranscriptEntry], chapters: &[Mee
         } else {
             "Them".to_string()
         };
-        out.push_str(&format!("- **{who}** (`{}`): {}\n", e.lang, e.original));
+        if include_timestamps {
+            let rel = (e.ts - origin).max(0.0) as u64;
+            let mins = rel / 60;
+            let secs = rel % 60;
+            out.push_str(&format!(
+                "- `[{mins:02}:{secs:02}]` **{who}** (`{}`): {}\n",
+                e.lang, e.original
+            ));
+        } else {
+            out.push_str(&format!("- **{who}** (`{}`): {}\n", e.lang, e.original));
+        }
         if !e.translation.is_empty() {
             out.push_str(&format!("  > {}\n", e.translation));
         }

@@ -791,3 +791,176 @@ async fn external_catalog_excludes_local_providers_and_oauth_presets_are_builtin
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn http_mcp_opt_in_localhost_auth_and_live_status() {
+    let (base, tok, st, srv) = spawn_daemon("http_mcp").await;
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. /mcp and /api/mcp/info MUST reject unauthenticated requests (401)
+    assert_eq!(
+        c.post(format!("{base}/mcp"))
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        c.get(format!("{base}/api/mcp/info"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 2. Disabled by default -> authenticated POST /mcp returns 403
+    let disabled = c
+        .post(format!("{base}/mcp"))
+        .header(DAEMON_TOKEN_HEADER, &tok)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disabled.status(), StatusCode::FORBIDDEN);
+
+    // 3. /api/mcp/info never exposes raw daemon token; /api/mcp/self-check passes
+    let info: Value = c
+        .get(format!("{base}/api/mcp/info"))
+        .header(DAEMON_TOKEN_HEADER, &tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["ok"], true);
+    assert_eq!(info["http_enabled"], false);
+    assert_eq!(info["tool_count"], 10);
+    assert!(!info.to_string().contains(&tok), "daemon token must not appear in /api/mcp/info");
+
+    let chk: Value = c
+        .post(format!("{base}/api/mcp/self-check"))
+        .header(DAEMON_TOKEN_HEADER, &tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(chk["ok"], true);
+    assert_eq!(chk["tool_count"], 10);
+
+    // 4. Enable opt-in Streamable HTTP /mcp via authenticated toggle
+    let tog: Value = c
+        .post(format!("{base}/api/mcp/http-toggle"))
+        .header(DAEMON_TOKEN_HEADER, &tok)
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tog["ok"], true);
+    assert_eq!(tog["http_enabled"], true);
+
+    // 5. Evil Origin must still be blocked (403)
+    let bad_origin = c
+        .post(format!("{base}/mcp"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Origin", "https://evil.example")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+    // 6. Publish a live cue and query get_live_status + initialize + notifications/initialized over HTTP /mcp
+    st.record_and_broadcast(engine_daemon::LiveSubtitleLine {
+        id: 42,
+        speaker: "spk:1".into(),
+        original: "Testing live HTTP MCP".into(),
+        translation: "تست زنده MCP روی HTTP".into(),
+        lang: "en".into(),
+        partial: false,
+    });
+
+    let init_resp = c
+        .post(format!("{base}/mcp"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("MCP-Protocol-Version", "2025-11-25")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    assert_eq!(
+        init_resp
+            .headers()
+            .get("mcp-protocol-version")
+            .and_then(|v| v.to_str().ok()),
+        Some("2025-11-25")
+    );
+
+    let notif = c
+        .post(format!("{base}/mcp"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .json(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(notif.status(), StatusCode::ACCEPTED);
+
+    let live: Value = c
+        .post(format!("{base}/mcp"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "get_live_status", "arguments": { "limit": 5 } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(live["result"]["isError"], false);
+    assert_eq!(live["result"]["structuredContent"]["live_connected"], true);
+    assert!(live["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Testing live HTTP MCP"));
+
+    // 7. Unsupported MCP-Protocol-Version header -> 400
+    let bad_ver = c
+        .post(format!("{base}/mcp"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("MCP-Protocol-Version", "1999-01-01")
+        .json(&json!({"jsonrpc":"2.0","id":3,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ver.status(), StatusCode::BAD_REQUEST);
+
+    // 8. GET /mcp -> 405 Method Not Allowed
+    let get_mcp = c
+        .get(format!("{base}/mcp"))
+        .header("Authorization", format!("Bearer {tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_mcp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    srv.abort();
+}

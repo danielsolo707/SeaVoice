@@ -21,6 +21,8 @@ import {
   type AudioDevice,
   type BenchmarkReport,
   type DiagnosticEvent,
+  type McpInfoResponse,
+  type McpSelfCheckReport,
   type MemorySnapshot,
   type OverlayPrefs,
   type PipelineConfig,
@@ -122,6 +124,10 @@ export function SettingsModal(props: Props) {
   const [qrUrl, setQrUrl] = createSignal("http://127.0.0.1:8787/")
   const [qrSvg, setQrSvg] = createSignal("")
   const [ankiStatus, setAnkiStatus] = createSignal("")
+  const [mcpInfo, setMcpInfo] = createSignal<McpInfoResponse | null>(null)
+  const [mcpCheck, setMcpCheck] = createSignal<McpSelfCheckReport | null>(null)
+  const [mcpCheckBusy, setMcpCheckBusy] = createSignal(false)
+  const [mcpHttpBusy, setMcpHttpBusy] = createSignal(false)
   const [diagEvents, setDiagEvents] = createSignal<DiagnosticEvent[]>([])
   const [diagErrorCount, setDiagErrorCount] = createSignal(0)
   const [watchdogInfo, setWatchdogInfo] = createSignal<{
@@ -168,7 +174,7 @@ export function SettingsModal(props: Props) {
     { tab: "appearance", title: props.t("set_interface_lang"), keywords: "language farsi persian chinese english rtl زبان فارسی انگلیسی چینی 语言 中文" },
     { tab: "appearance", title: props.t("set_sound_title"), keywords: "sound foley audio click صدا کلیک صوتی 声音 音效" },
     { tab: "sessions", title: props.t("set_tab_sessions"), keywords: "history sessions delete rename export srt vtt ass speaker merge voice data prune تاریخچه جلسه گوینده ادغام خروجی 历史 会话 说话人 导出" },
-    { tab: "system", title: props.t("set_tab_system"), keywords: "hotkey shortcut pause lock hide clear movie ram vram memory leak restart worker diagnostics logs obs qr anki autostart میانبر حافظه ریستارت 快捷键 内存 重启 诊断" },
+    { tab: "system", title: props.t("set_tab_system"), keywords: "hotkey shortcut pause lock hide clear movie ram vram memory leak restart worker diagnostics logs obs qr anki autostart mcp claude cursor vscode agent stdio http protocol میانبر حافظه ریستارت ایجنت ام سی پی 快捷键 内存 重启 诊断 代理" },
     { tab: "about", title: props.t("set_tab_about"), keywords: "about version creator daniel danielsolo707 license github vulkan credits درباره نسخه سازنده گیت هاب 关于 版本 作者 许可" },
   ]
 
@@ -242,7 +248,7 @@ export function SettingsModal(props: Props) {
   }
 
   const loadAll = async () => {
-    const [ov, dev, pipe, auto, qr, wStat, logs, mem, wd, provs, usg] = await Promise.all([
+    const [ov, dev, pipe, auto, qr, wStat, logs, mem, wd, provs, usg, mcp] = await Promise.all([
       daemon.overlayPrefsGet(),
       daemon.devices(),
       daemon.pipelineGet(),
@@ -254,7 +260,9 @@ export function SettingsModal(props: Props) {
       daemon.systemWatchdog(),
       daemon.catalogProviders({ connected: true, limit: 200 }),
       daemon.usageSummary({ range: "today" }),
+      daemon.mcpInfo(),
     ])
+    if (mcp?.ok) setMcpInfo(mcp)
     if (provs?.ok) {
       setConnectedIds(new Set(provs.providers.map((p) => p.id)))
     }
@@ -2205,6 +2213,152 @@ export function SettingsModal(props: Props) {
                 </div>
                 <Show when={ankiStatus()}>
                   <p class="sv-muted sv-mono">{ankiStatus()}</p>
+                </Show>
+              </div>
+
+              {/* AI Agent MCP Server (Stdio + Opt-In Local Streamable HTTP) */}
+              <div class={`${glassClass("gray", { still: true })} sv-item-card`}>
+                <div class="sv-row sv-space">
+                  <div class="sv-row" style={{ gap: "8px", "flex-wrap": "wrap" }}>
+                    <strong>{props.t("sys_mcp_title")}</strong>
+                    <span class={`${glassClass("mint", { still: true })} sv-badge`}>
+                      {props.t("sys_mcp_badge_ro")}
+                    </span>
+                    <Show when={mcpInfo()}>
+                      {(info) => (
+                        <span class="sv-mini-tag is-green" dir="ltr">
+                          MCP {info().protocol_version}
+                        </span>
+                      )}
+                    </Show>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={mcpCheckBusy()}
+                    class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                    onClick={async () => {
+                      setMcpCheckBusy(true)
+                      try {
+                        const r = await daemon.mcpSelfCheck()
+                        if (r.ok && r.data) {
+                          setMcpCheck(r.data)
+                          props.onToast(
+                            r.data.ok
+                              ? `${props.t("sys_mcp_check_pass")} (${r.data.tool_count} tools)`
+                              : props.t("sys_mcp_check_fail"),
+                          )
+                        } else {
+                          props.onToast(props.t("sys_mcp_check_fail"))
+                        }
+                      } finally {
+                        setMcpCheckBusy(false)
+                      }
+                    }}
+                  >
+                    {mcpCheckBusy() ? props.t("sys_mcp_testing") : props.t("sys_mcp_test")}
+                  </button>
+                </div>
+
+                <p class="sv-muted">{props.t("sys_mcp_desc")}</p>
+
+                <Show when={mcpInfo()}>
+                  {(info) => (
+                    <>
+                      <p class="sv-muted sv-mono" dir="ltr" style={{ "font-size": "11.5px" }}>
+                        {info().tool_count} tools · {info().resource_count} resources · {info().resource_template_count} templates · {info().prompt_count} prompts
+                      </p>
+
+                      <div class="sv-row" style={{ gap: "6px", "flex-wrap": "wrap" }}>
+                        <input
+                          class="sv-input sv-mono"
+                          dir="ltr"
+                          style={{ flex: "1", "min-width": "200px", "text-align": "left" }}
+                          readOnly
+                          value={`${info().cli_path} mcp`}
+                        />
+                        <button
+                          type="button"
+                          class={`${glassClass("teal", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={() => void copyText(info().configs.claude_desktop, "Claude / Cursor MCP JSON")}
+                        >
+                          {props.t("sys_mcp_copy_claude")}
+                        </button>
+                        <button
+                          type="button"
+                          class={`${glassClass("white", { button: true, ripple: true })} g-btn g-btn--sm`}
+                          onClick={() => void copyText(info().configs.vscode, "VS Code MCP JSON")}
+                        >
+                          {props.t("sys_mcp_copy_vscode")}
+                        </button>
+                      </div>
+
+                      <div class="sv-settings-row" style={{ "margin-top": "8px", padding: "6px 0 0" }}>
+                        <div>
+                          <strong style={{ "font-size": "12.5px" }}>{props.t("sys_mcp_http_title")}</strong>
+                          <p class="sv-muted" style={{ "font-size": "11.5px" }}>{props.t("sys_mcp_http_desc")}</p>
+                        </div>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-label={props.t("sys_mcp_http_title")}
+                          aria-checked={info().http_enabled}
+                          disabled={mcpHttpBusy()}
+                          class={`${glassClass(info().http_enabled ? "mint" : "gray", { button: true })} g-switch`}
+                          onClick={async () => {
+                            const next = !info().http_enabled
+                            setMcpHttpBusy(true)
+                            try {
+                              const r = await daemon.mcpHttpToggle(next)
+                              if (r.ok) {
+                                const fresh = await daemon.mcpInfo()
+                                if (fresh?.ok) setMcpInfo(fresh)
+                                props.onToast(
+                                  `Streamable HTTP MCP (/mcp): ${next ? "Enabled (localhost only)" : "Disabled"}`,
+                                )
+                              }
+                            } finally {
+                              setMcpHttpBusy(false)
+                            }
+                          }}
+                        >
+                          <span class="g-switch__thumb" />
+                        </button>
+                      </div>
+
+                      <Show when={info().http_enabled}>
+                        <div class="sv-row" style={{ gap: "6px", "margin-top": "6px" }}>
+                          <input
+                            class="sv-input sv-mono"
+                            dir="ltr"
+                            style={{ flex: "1", "text-align": "left" }}
+                            readOnly
+                            value={info().http_url}
+                          />
+                          <button
+                            type="button"
+                            class={`${glassClass("mint", { button: true, ripple: true })} g-btn g-btn--sm`}
+                            onClick={() => void copyText(info().configs.http_streamable, "Streamable HTTP MCP JSON")}
+                          >
+                            {props.t("sys_mcp_copy_http")}
+                          </button>
+                        </div>
+                      </Show>
+                    </>
+                  )}
+                </Show>
+
+                <Show when={mcpCheck()}>
+                  {(chk) => (
+                    <p
+                      class={`sv-mono ${chk().ok ? "sv-muted" : ""}`}
+                      dir="ltr"
+                      style={{ "font-size": "11px", "margin-top": "6px" }}
+                    >
+                      {chk().ok ? "✓" : "✗"} {chk().ok ? props.t("sys_mcp_check_pass") : props.t("sys_mcp_check_fail")} ·{" "}
+                      {chk().checks.filter(([, ok]) => ok).length}/{chk().checks.length} checks ·{" "}
+                      DB: {chk().database_connected ? "ready" : "empty"} · Live: {chk().live_attached ? "attached" : "offline"}
+                    </p>
+                  )}
                 </Show>
               </div>
 

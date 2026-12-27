@@ -71,7 +71,6 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, VecDeque},
     convert::Infallible,
-    io::{BufRead, Write},
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -1236,6 +1235,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             header::AUTHORIZATION,
             header::RANGE,
             HeaderName::from_static(DAEMON_TOKEN_HEADER),
+            HeaderName::from_static("mcp-protocol-version"),
         ]);
 
     Router::new()
@@ -1404,6 +1404,18 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/live/summarize", post(api_live_summarize))
         .route("/api/audio/apps", get(api_audio_apps))
         .route("/api/sessions/{id}/entries", get(api_session_entries))
+        .route(
+            "/mcp",
+            post(api_mcp_http_post)
+                .get(api_mcp_http_get)
+                .delete(api_mcp_http_delete)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    engine_mcp::MAX_RPC_LINE_BYTES,
+                )),
+        )
+        .route("/api/mcp/info", get(api_mcp_info))
+        .route("/api/mcp/http-toggle", post(api_mcp_http_toggle))
+        .route("/api/mcp/self-check", post(api_mcp_self_check))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             daemon_guard,
@@ -1821,7 +1833,14 @@ mod tests {
             &store,
             &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
         );
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 10);
+        for t in tools {
+            assert_eq!(t["annotations"]["readOnlyHint"].as_bool(), Some(true));
+            assert_eq!(t["annotations"]["destructiveHint"].as_bool(), Some(false));
+            assert_eq!(t["annotations"]["idempotentHint"].as_bool(), Some(true));
+            assert_eq!(t["annotations"]["openWorldHint"].as_bool(), Some(false));
+        }
 
         let search = handle_mcp_request(
             &store,
@@ -1829,6 +1848,14 @@ mod tests {
         );
         let body = search["result"]["content"][0]["text"].as_str().unwrap();
         assert!(body.contains("تست سیستم MCP"));
+
+        let tr = handle_mcp_request(
+            &store,
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_transcript","arguments":{"session_id":sid}}}),
+        );
+        let tr_body = tr["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(tr_body.contains("# Architecture Review"));
+        assert!(tr_body.contains("تست سیستم MCP"));
     }
 
     #[test]

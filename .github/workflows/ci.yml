@@ -103,6 +103,9 @@ jobs:
       - name: Provider engine tests
         run: cargo test -p engine-providers
 
+      - name: MCP compliance, annotation & security tests
+        run: cargo test -p engine-mcp
+
       - name: Rust unit & integration tests
         run: cargo test --workspace --exclude seavoice-desktop
 
@@ -132,6 +135,9 @@ jobs:
 
       - name: Build CLI daemon binary
         run: cargo build -p seavoice-cli
+
+      - name: MCP CLI self-check
+        run: .\target\debug\seavoice.exe mcp --self-check
 
       - name: Run headless Golden Eval suite
         run: bun run eval:golden --bin target/debug/seavoice.exe

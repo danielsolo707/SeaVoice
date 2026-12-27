@@ -424,6 +424,9 @@ pub struct PipelineConfig {
     pub request_timeout_ms: Option<u64>,
     #[serde(default)]
     pub proxy_url: Option<String>,
+    /// Opt-in localhost-only Streamable HTTP MCP endpoint (`/mcp`). Default OFF.
+    #[serde(default)]
+    pub mcp_http_enabled: bool,
 }
 
 impl Default for PipelineConfig {
@@ -464,6 +467,7 @@ impl Default for PipelineConfig {
             budget_action: "warn".into(),
             request_timeout_ms: None,
             proxy_url: None,
+            mcp_http_enabled: false,
         }
     }
 }

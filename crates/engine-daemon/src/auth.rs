@@ -208,6 +208,9 @@ fn is_sensitive_read_path(path: &str) -> bool {
             | "/api/stream"
             | "/api/providers/events"
             | "/api/models/progress"
+            | "/mcp"
+            | "/api/mcp/info"
+            | "/api/mcp/self-check"
     ) || path.starts_with("/api/sessions/")
         || path.starts_with("/api/catalog/providers/")
         || path.starts_with("/api/oauth/status/")
@@ -271,6 +274,27 @@ pub(crate) async fn daemon_guard(
             .into_response();
     }
     let path = req.uri().path();
+    // Local Streamable HTTP MCP (`/mcp`) and MCP management APIs are strictly loopback-only,
+    // even when the daemon runs with `--allow-lan` for mobile QR companions.
+    if path == "/mcp" || path.starts_with("/api/mcp/") {
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+        if !host_allowed(host, false) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({ "ok": false, "error": "MCP endpoints are strictly localhost-only" })),
+            )
+                .into_response();
+        }
+        if let Some(origin) = origin {
+            if !origin_allowed(origin, false) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "ok": false, "error": "MCP endpoint rejected non-loopback Origin" })),
+                )
+                    .into_response();
+            }
+        }
+    }
     if is_sensitive_read_path(path) && !has_daemon_token {
         return (
             StatusCode::UNAUTHORIZED,

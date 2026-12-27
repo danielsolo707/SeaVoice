@@ -226,6 +226,58 @@ export interface PipelineConfig {
   budget_action?: "warn" | "fallback-local" | "pause-cloud" | string
   request_timeout_ms?: number | null
   proxy_url?: string | null
+  mcp_http_enabled?: boolean
+}
+
+export interface McpToolSummary {
+  name: string
+  title: string
+  description: string
+  annotations: {
+    title: string
+    readOnlyHint: boolean
+    destructiveHint: boolean
+    idempotentHint: boolean
+    openWorldHint: boolean
+  }
+}
+
+export interface McpInfoResponse {
+  ok: boolean
+  read_only: boolean
+  protocol_version: string
+  supported_protocol_versions: string[]
+  server_version: string
+  cli_path: string
+  http_enabled: boolean
+  http_url: string
+  tool_count: number
+  resource_count: number
+  resource_template_count: number
+  prompt_count: number
+  tools: McpToolSummary[]
+  configs: {
+    claude_desktop: string
+    cursor: string
+    vscode: string
+    http_streamable: string
+  }
+}
+
+export interface McpSelfCheckReport {
+  ok: boolean
+  protocol_version: string
+  server_version: string
+  read_only: boolean
+  tool_count: number
+  resource_count: number
+  resource_template_count: number
+  prompt_count: number
+  database_connected: boolean
+  catalog_loaded: boolean
+  live_attached: boolean
+  checks: Array<[string, boolean]>
+  issues: string[]
 }
 
 export interface CatalogMeta {
@@ -1139,6 +1191,10 @@ export const daemon = {
     postJson<{ ok: boolean; version?: number; error?: string }>("/api/anki/test", { url }),
   ankiAdd: (req: { original: string; translation: string; deck?: string; model?: string; url?: string }) =>
     postJson<{ ok: boolean; note_id?: number; error?: string }>("/api/anki/add", req),
+  mcpInfo: () => getJson<McpInfoResponse>("/api/mcp/info"),
+  mcpHttpToggle: (enabled: boolean) =>
+    postJson<{ ok: boolean; http_enabled?: boolean; error?: string }>("/api/mcp/http-toggle", { enabled }),
+  mcpSelfCheck: () => postJson<McpSelfCheckReport>("/api/mcp/self-check", {}),
   pipelineGet: () => getJson<PipelineConfig>("/api/pipeline/config"),
   pipelineSet: (cfg: PipelineConfig) => postJson<{ ok: boolean; config?: PipelineConfig; error?: string }>("/api/pipeline/config", cfg),
   modelsCatalog: () =>

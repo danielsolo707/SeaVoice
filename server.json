@@ -1,0 +1,37 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.danielsolo707/seavoice",
+  "title": "SeaVoice MCP Server",
+  "description": "Strict read-only Model Context Protocol server for SeaVoice local transcripts, BM25/CJK/RTL search, per-session diarized speakers, local/cloud model catalogs, and usage telemetry.",
+  "version": "0.3.4",
+  "websiteUrl": "https://github.com/danielsolo707/SeaVoice",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/danielsolo707/SeaVoice.git",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/danielsolo707/SeaVoice/releases/download/v0.3.4/SeaVoice-v0.3.4-win64.zip",
+      "version": "0.3.4",
+      "transport": {
+        "type": "stdio",
+        "command": "seavoice-cli.exe",
+        "args": [
+          "mcp"
+        ],
+        "env": []
+      }
+    }
+  ],
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "ai.m8ven": {
+        "listing": "https://m8ven.ai/mcp/danielsolo707-seavoice-7na4js",
+        "badge": "https://m8ven.ai/badge/mcp/danielsolo707-seavoice-7na4js?v=65a50051f36d57448f9b1434f83f9747",
+        "verifiedAt": "2026-12-27"
+      }
+    }
+  }
+}

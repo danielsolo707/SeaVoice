@@ -1,9 +1,12 @@
 //! Unified SeaVoice CLI (`seavoice serve`, `mcp`, `history`, `search`, `models`, `auth`, `catalog`, `usage`).
 
 use clap::{Parser, Subcommand};
-use engine_daemon::{run_mcp_stdio_with_providers, serve, DaemonState};
+use engine_daemon::{serve, DaemonState};
 use engine_local_models::LocalModelStore;
-use engine_providers::{AccountUpsertReq, CatalogStore, ModelType, VaultV2};
+use engine_mcp::{read_privacy_mode_readonly, run_self_check, run_stdio, McpContext};
+use engine_providers::{
+    read_connected_provider_ids_readonly, AccountUpsertReq, CatalogStore, ModelType, VaultV2,
+};
 use engine_storage::{render_markdown, render_srt, SeaVoiceStore};
 use std::io::Read;
 use std::net::SocketAddr;
@@ -83,9 +86,16 @@ enum Commands {
         addr: SocketAddr,
         #[arg(long)]
         allow_lan: bool,
+        /// Enable the opt-in localhost-only Streamable HTTP MCP endpoint (/mcp)
+        #[arg(long)]
+        enable_http_mcp: bool,
     },
-    /// Start the read-only Model Context Protocol (MCP) server over stdio
-    Mcp,
+    /// Start the strict read-only Model Context Protocol (MCP) server over stdio
+    Mcp {
+        /// Run an in-process MCP protocol, annotation, and schema self-check and exit
+        #[arg(long)]
+        self_check: bool,
+    },
     /// List recorded sessions or export one as SRT / Markdown
     History {
         #[arg(long, default_value_t = 20)]
@@ -156,16 +166,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db_path = data_dir.join("seavoice.db");
 
     match cli.command {
-        Commands::Serve { addr, allow_lan } => {
+        Commands::Serve {
+            addr,
+            allow_lan,
+            enable_http_mcp,
+        } => {
             let state = DaemonState::new(Some(db_path), allow_lan)?;
+            if enable_http_mcp {
+                state.pipeline_cfg.lock().mcp_http_enabled = true;
+            }
             eprintln!("SeaVoice daemon listening on http://{addr}/");
             serve(addr, state).await?;
         }
-        Commands::Mcp => {
-            let store = SeaVoiceStore::open(&db_path)?;
+        Commands::Mcp { self_check } => {
+            // Strict least-privilege read-only startup:
+            // - Opens SQLite read-only (never creates/migrates files or contends on WAL writes)
+            // - Never opens VaultV2 or invokes DPAPI; peeks only public provider_ids
+            let store = SeaVoiceStore::open_read_only_if_exists(&db_path)?;
             let catalog = CatalogStore::open(&data_dir, None);
-            let vault_v2 = VaultV2::open(&data_dir);
-            run_mcp_stdio_with_providers(&store, Some(&catalog), Some(&vault_v2))?;
+            let connected = read_connected_provider_ids_readonly(&data_dir);
+            let models_root = data_dir.join("models");
+            let privacy_mode = read_privacy_mode_readonly(&data_dir);
+            let ctx = McpContext {
+                store: store.as_ref(),
+                catalog: Some(&catalog),
+                connected_providers: &connected,
+                models_root: Some(models_root.as_path()),
+                live_snapshot: None,
+                privacy_mode,
+            };
+            if self_check {
+                let report = run_self_check(&ctx);
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                if !report.ok {
+                    std::process::exit(1);
+                }
+            } else {
+                run_stdio(&ctx)?;
+            }
         }
         Commands::History { limit, session, format } => {
             let store = SeaVoiceStore::open(&db_path)?;

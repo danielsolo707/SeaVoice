@@ -39,8 +39,9 @@ SeaVoice/
 │   ├── engine-storage/             # SQLite WAL + FTS5 BM25, SRT/VTT/JSONL/TXT exporters, token/audio/cost usage ledger
 │   ├── engine-local-models/        # Shared download progress event & local model manifest/catalog structs
 │   ├── engine-native-win/          # Pure WinRT/COM/Win32: CoreAudio per-app sessions, DPAPI, GGUF picker, hotkeys, dialogs
-│   └── engine-daemon/              # Axum HTTP/SSE daemon, /api/stream mux, streaming pipeline, provider API,
-│                                   # watchdog recovery, Vulkan SDK installer, OBS Source, MCP stdio
+│   ├── engine-mcp/                 # Strict read-only MCP 2025-11-25 server core (`#![forbid(unsafe_code)]`, 10 tools, resources, prompts)
+│   └── engine-daemon/              # Axum HTTP/SSE daemon, /api/stream mux, opt-in localhost Streamable HTTP /mcp, streaming pipeline,
+│                                   # provider API, watchdog recovery, OBS Source
 ├── packages/
 │   ├── protocol/                   # Shared Zod & TypeScript schemas
 │   ├── ai/                         # TypeScript multi-provider AI client package (OpenCode-inspired dialects & redaction;
@@ -103,6 +104,7 @@ All routes enforce `host_allowed()` DNS-rebinding protection (localhost-only by 
 | `GET /api/usage/summary` · `GET /api/usage/events` | Token/audio/cost usage ledger summary, budget status & recent events |
 | `POST /api/translate` · `POST /api/translate/batch` · `POST /api/translate/benchmark` | Multi-provider guarded translation (leak/echo retry + fallback + cache), concurrent batch endpoint & latency benchmark |
 | `POST /api/anki/test` · `POST /api/anki/add` | Direct AnkiConnect v6 card creation |
+| `POST /mcp` · `GET /api/mcp/info` · `POST /api/mcp/http-toggle` · `POST /api/mcp/self-check` | Opt-in localhost-only Streamable HTTP MCP endpoint (`mcp_http_enabled`, Bearer token required) & Desktop MCP diagnostics/config helpers |
 
 ## 3. UI Layering & Security Guarantees
 

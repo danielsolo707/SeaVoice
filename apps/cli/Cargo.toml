@@ -19,6 +19,7 @@ cuda = ["engine-daemon/cuda"]
 clap.workspace = true
 engine-daemon.workspace = true
 engine-local-models.workspace = true
+engine-mcp.workspace = true
 engine-providers.workspace = true
 engine-storage.workspace = true
 reqwest.workspace = true

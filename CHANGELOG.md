@@ -2,6 +2,24 @@
 
 All notable changes to **SeaVoice** are documented in this file.
 
+## [0.3.4] - 2026-12-27 — Production MCP 2025-11-25 Overhaul (`crates/engine-mcp`), Scalable Read-Only SQLite, Streamable HTTP `/mcp`, Desktop MCP UI & Security Policy
+
+### Dedicated Read-Only MCP Crate (`crates/engine-mcp`) & Protocol Modernization
+- **New least-privilege crate `crates/engine-mcp` (`#![forbid(unsafe_code)]`)**: isolated the entire Model Context Protocol core with zero outbound network (`reqwest`/`axum`/`tokio`) and zero Win32/DPAPI dependencies.
+- **Full MCP `2025-11-25` spec compliance**: negotiates `2025-11-25`, `2025-06-18`, `2025-03-26`, and `2024-11-05`; implements `ping`, `notifications/initialized`, `notifications/cancelled`, `logging/setLevel`, `server/discover`, strict JSON-RPC 2.0 error codes (`-32700`/`-32600`/`-32601`/`-32602`), and `isError: true` structured tool errors.
+- **10 fully annotated Read-Only tools (`outputSchema` + `structuredContent`)**: every tool declares all four explicit boolean hints (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`) and `additionalProperties: false` — covering `list_sessions`, `get_session_details`, `get_transcript` (`markdown`/`srt`/`vtt`/`ass`/`json` with real title, timestamps, speaker/lang filters & ~60 KiB byte budget), `search_transcripts` (filtered BM25 + CJK trigram + Persian ZWNJ), `get_session_speakers` (zero voiceprint vectors), `list_local_models` (sanitized filenames only), `list_providers`, `search_models`, `get_usage_summary`, and `get_live_status`.
+- **Resources, Templates & Prompt-Injection-Guarded Prompts**: added 4 concrete resources + 4 URI templates (`seavoice://sessions`, `seavoice://sessions/{id}/transcript`, `seavoice://sessions/{id}/export/{format}`, `seavoice://models/local`, `seavoice://usage/{range}`, `seavoice://live/recent`) and 5 built-in prompts (`summarize_session`, `extract_action_items`, `analyze_speakers`, `review_translations`, `study_vocabulary`) framing recorded speech inside `<untrusted_transcript>` boundaries with `engine_core::redact_secrets()`.
+
+### Storage Scalability, Zero-DPAPI Metadata Peek & Opt-In Streamable HTTP (`/mcp`)
+- **True read-only SQLite + concurrency & index scaling (`engine-storage`)**: added `SeaVoiceStore::open_read_only` / `open_read_only_if_exists` (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` + `PRAGMA busy_timeout = 3000`), compound indexes (`idx_entries_session_speaker`, `idx_sessions_mode_started`), SQL `LIMIT/OFFSET` pagination (`list_sessions_paginated`, `get_entries_paginated`, `search_bm25_filtered`), and shared `render_vtt_opts` / `render_markdown_opts`.
+- **Zero Vault/DPAPI surface in MCP (`engine-providers`, `apps/cli`)**: added `read_connected_provider_ids_readonly()` so `seavoice mcp` never opens `VaultV2` or invokes DPAPI; added `seavoice mcp --self-check` and bounded 1 MiB stdio frame reading.
+- **Opt-In localhost-only Streamable HTTP (`/mcp`)**: added `POST /mcp` (disabled by default via `mcp_http_enabled: false`, strictly loopback even with `--allow-lan`, enforcing Bearer/`X-SeaVoice-Token`, `Host`, `Origin`, `MCP-Protocol-Version`, and live subtitle snapshots) plus `--enable-http-mcp` CLI flag and authenticated `/api/mcp/info`, `/api/mcp/http-toggle`, `/api/mcp/self-check` helpers.
+
+### Desktop Settings MCP UI, Ecosystem Registry, Docs & Verification Gates
+- **Settings → System & Integrations MCP Card (`SettingsModal.tsx`, `daemon.ts`, `i18n/index.ts`)**: added 1-click JSON config copy for Claude Desktop / Cursor / VS Code / HTTP, live Self-Check button, and Streamable HTTP opt-in switch (100% EN / FA RTL / ZH parity, 10/10 Sea Glass audit).
+- **Ecosystem & Trust Documentation**: added Official MCP Registry manifest (`server.json` with `ai.m8ven` verification metadata and release-script version check), `SECURITY.md`, `docs/MCP.md`, updated `README.md` with M8ven Verified Publisher badge, and refreshed `Cargo.toml` workspace metadata.
+- **100% Tool Test Coverage & CI / Golden Eval Gates**: added `crates/engine-mcp/tests/mcp_suite.rs` (10/10 tools, all resources/prompts, 1,500-line pagination, 60 KiB cap, 1 MiB frame limit, read-only SQLite immutability), daemon HTTP `/mcp` E2E tests in `providers_e2e.rs`, real spawned `seavoice mcp` stdio + HTTP `/mcp` checks in `scripts/eval-golden.ts`, and dedicated MCP compliance steps in `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
+
 ## [0.3.3] - 2026-12-26 — Built-in GGUF Vulkan Loading, Per-App Crash & Mic Fixes, Diarization Overhaul, ComfyUI-Style Model Download Manager & Settings/About Redesign
 
 ### Direct Local Models (`local-gguf` / `llama-server`) & Discrete Vulkan GPU Selection

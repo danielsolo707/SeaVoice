@@ -44,8 +44,9 @@ jobs:
           $cargoVer = $Matches[1].Trim()
           $pkgVer = (Get-Content -Raw "package.json" | ConvertFrom-Json).version.Trim()
           $tauriVer = (Get-Content -Raw "apps/desktop/src-tauri/tauri.conf.json" | ConvertFrom-Json).version.Trim()
-          if ($cargoVer -ne $pkgVer -or $cargoVer -ne $tauriVer) {
-            throw "Manifest version mismatch: Cargo.toml=$cargoVer, package.json=$pkgVer, tauri.conf.json=$tauriVer"
+          $serverVer = (Get-Content -Raw "server.json" | ConvertFrom-Json).version.Trim()
+          if ($cargoVer -ne $pkgVer -or $cargoVer -ne $tauriVer -or $cargoVer -ne $serverVer) {
+            throw "Manifest version mismatch: Cargo.toml=$cargoVer, package.json=$pkgVer, tauri.conf.json=$tauriVer, server.json=$serverVer"
           }
           $tag = ""
           if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
@@ -250,6 +251,7 @@ jobs:
           }
           Write-Host "Archive checksum: $sumsTail"
           & "dist-release\SeaVoice-v$ver-win64\seavoice-cli.exe" --version
+          & "dist-release\SeaVoice-v$ver-win64\seavoice-cli.exe" mcp --self-check
 
       - name: Upload release assets artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

@@ -3,7 +3,7 @@
   Package SeaVoice optimized Windows x64 portable release bundle (desktop + CLI).
 #>
 param(
-  [string]$Version = "0.3.3",
+  [string]$Version = "0.3.4",
   [ValidateSet("vulkan", "cpu")]
   [string]$Backend = "vulkan",
   [string]$RuntimeDir = "",
@@ -75,6 +75,9 @@ Assert-VersionMatch "package.json version" $packageJson.version $Version
 
 $tauriConf = Read-JsonFile (Join-Path $Root "apps\desktop\src-tauri\tauri.conf.json")
 Assert-VersionMatch "apps/desktop/src-tauri/tauri.conf.json version" $tauriConf.version $Version
+
+$serverJson = Read-JsonFile (Join-Path $Root "server.json")
+Assert-VersionMatch "server.json version" $serverJson.version $Version
 
 $DesktopExe = Join-Path $Root "target\release\seavoice-desktop.exe"
 $CliExe = Join-Path $Root "target\release\seavoice.exe"
@@ -339,7 +342,7 @@ start "" "%~dp0SeaVoice.exe"
 3. **Cloud Providers (341 providers / 11,957 models)**: Open **Compute & Models -> Cloud APIs** to browse the embedded models.dev v2 catalog, connect with API keys or OAuth 2.0 presets, manage multiple accounts in the Windows DPAPI Vault v2, and configure usage budgets / Privacy Mode.
 4. **Local Models (Zero Prerequisites)**: Vulkan GPU acceleration, `llama-server` (direct local LLM runner without LM Studio), Silero VAD v6.2, and speaker separation (`ONNX Runtime DirectML` + `WeSpeaker ResNet34-LM`) are **pre-bundled** inside this release (`runtime/`). Open **Compute & Models** only to download optional speech/translation models.
 5. **OBS Studio Subtitles**: Add `http://127.0.0.1:8787/` as a Browser Source in OBS, or scan the QR code from your phone on LAN.
-6. **AI Agent MCP Integration**: Configure `seavoice-cli.exe mcp` in Claude Desktop, Cursor, or Antigravity for read-only BM25 transcript search.
+6. **AI Agent MCP Integration**: Run `seavoice-cli.exe mcp --self-check` or copy the ready-made `seavoice-cli.exe mcp` JSON config from **Settings -> System & Integrations -> AI Agent MCP Server** into Claude Desktop, Cursor, VS Code, or Antigravity for strict read-only transcript search, speaker analytics, and exports.
 "@ | Set-Content -Encoding UTF8 (Join-Path $BundleDir "README-QUICKSTART.md")
 
 Compress-Archive -Path $BundleDir -DestinationPath $ZipPath -CompressionLevel Optimal

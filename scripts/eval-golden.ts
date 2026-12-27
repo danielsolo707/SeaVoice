@@ -76,6 +76,23 @@ function checkObsHtmlJs() {
   } else {
     record("PASS", "static", "OBS_HTML forwards room token to state/events");
   }
+
+  const serverJsonPath = path.join(ROOT, "server.json");
+  if (fs.existsSync(serverJsonPath)) {
+    try {
+      const sj = JSON.parse(fs.readFileSync(serverJsonPath, "utf8")) as Record<string, unknown>;
+      const valid =
+        typeof sj.name === "string" &&
+        typeof sj.version === "string" &&
+        Array.isArray(sj.packages) &&
+        sj.packages.length > 0;
+      record(valid ? "PASS" : "FAIL", "static", "server.json MCP registry manifest valid");
+    } catch (e) {
+      record("FAIL", "static", "server.json parses cleanly", String(e));
+    }
+  } else {
+    record("FAIL", "static", "server.json exists at repo root", "missing server.json");
+  }
 }
 
 function tokenizeWords(s: string): string[] {
@@ -728,6 +745,99 @@ async function runLiveSuite() {
       "250 mixed concurrent HTTP requests",
       `failed=${failed}/250 aliveAfter=${aliveAfter} ms=${stormMs}${errDetail}`
     );
+
+    // 9. Real Spawned Stdio MCP (`seavoice mcp --self-check` + JSON-RPC stdio + Streamable HTTP /mcp security)
+    const selfChk = spawnSync(BIN_PATH, ["--data-dir", tmpDir, "mcp", "--self-check"], {
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    let selfChkOk = false;
+    try {
+      const parsed = JSON.parse(selfChk.stdout || "{}") as { ok?: boolean; tool_count?: number; read_only?: boolean };
+      selfChkOk = selfChk.status === 0 && parsed.ok === true && parsed.tool_count === 10 && parsed.read_only === true;
+    } catch {}
+    record(
+      selfChkOk ? "PASS" : "FAIL",
+      "mcp",
+      "CLI `seavoice mcp --self-check` passes with 10 annotated read-only tools",
+      `exit=${selfChk.status}`
+    );
+
+    const stdioInput = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25" } }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "search_transcripts", arguments: { query: "resilient", limit: 5 } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 5, method: "resources/read", params: { uri: "seavoice://sessions" } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 6, method: "prompts/list" }),
+    ].join("\n") + "\n";
+    const mcpRun = spawnSync(BIN_PATH, ["--data-dir", tmpDir, "mcp"], {
+      input: stdioInput,
+      encoding: "utf8",
+      timeout: 10_000,
+    });
+    let stdioOk = false;
+    let stdioDetail = `exit=${mcpRun.status}`;
+    try {
+      const outLines = (mcpRun.stdout || "")
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      // 6 responses (notification produces no line)
+      const toolsArr = (outLines[2]?.result as { tools?: Array<{ annotations?: Record<string, unknown> }> })?.tools ?? [];
+      const allHints =
+        toolsArr.length === 10 &&
+        toolsArr.every(
+          (t) =>
+            t.annotations?.readOnlyHint === true &&
+            t.annotations?.destructiveHint === false &&
+            t.annotations?.idempotentHint === true &&
+            t.annotations?.openWorldHint === false
+        );
+      const searchHits = (outLines[3]?.result as { structuredContent?: { returned?: number } })?.structuredContent?.returned ?? 0;
+      const promptsArr = (outLines[5]?.result as { prompts?: unknown[] })?.prompts ?? [];
+      stdioOk = mcpRun.status === 0 && outLines.length === 6 && allHints && searchHits >= 1 && promptsArr.length === 5;
+      stdioDetail = `lines=${outLines.length} tools=${toolsArr.length} allHints=${allHints} hits=${searchHits} prompts=${promptsArr.length}`;
+    } catch (e) {
+      stdioDetail = String(e);
+    }
+    record(stdioOk ? "PASS" : "FAIL", "mcp", "real spawned `seavoice mcp` stdio E2E (zero stdout noise)", stdioDetail);
+
+    // Streamable HTTP /mcp: disabled by default -> 403, then toggle on -> works with Bearer auth
+    const mcpOff = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: authJson,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    record(mcpOff.status === 403 ? "PASS" : "FAIL", "mcp", "HTTP /mcp disabled by default -> 403", `status=${mcpOff.status}`);
+
+    const mcpNoAuth = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    record(mcpNoAuth.status === 401 ? "PASS" : "FAIL", "mcp", "HTTP /mcp without token -> 401", `status=${mcpNoAuth.status}`);
+
+    await fetch(`${base}/api/mcp/http-toggle`, {
+      method: "POST",
+      headers: authJson,
+      body: JSON.stringify({ enabled: true }),
+    });
+    const mcpLive = await fetch(`${base}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${daemonToken}`, "Content-Type": "application/json", "MCP-Protocol-Version": "2025-11-25" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "get_live_status", arguments: { limit: 3 } } }),
+    });
+    const mcpLiveJson = (await mcpLive.json()) as { result?: { structuredContent?: { live_connected?: boolean } } };
+    record(
+      mcpLive.status === 200 && mcpLiveJson.result?.structuredContent?.live_connected === true ? "PASS" : "FAIL",
+      "mcp",
+      "HTTP /mcp opt-in live daemon query with Bearer token",
+      `status=${mcpLive.status}`
+    );
+
     metrics.mock_total_calls = mockCalls;
     void stderr;
   } finally {

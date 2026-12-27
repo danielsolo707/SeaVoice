@@ -9,17 +9,18 @@ members = [
     "crates/engine-native-win",
     "crates/engine-providers",
     "crates/engine-transcribe",
+    "crates/engine-mcp",
     "crates/engine-daemon",
     "apps/cli",
     "apps/desktop/src-tauri",
 ]
 
 [workspace.package]
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/danielsolo707/SeaVoice"
-description = "Real-Time Translation, Dictation, Meetings, Screen OCR, and Video Dubbing & Lip-Sync Studio"
+description = "Pure-Rust Real-Time Live Subtitle Translation Studio with Bundled Vulkan ASR, Local/Cloud LLMs, Per-Session Speaker Separation, Movie Glass Overlay, and Read-Only MCP Server"
 
 [workspace.dependencies]
 engine-core = { path = "crates/engine-core" }
@@ -30,6 +31,7 @@ engine-local-models = { path = "crates/engine-local-models" }
 engine-native-win = { path = "crates/engine-native-win" }
 engine-providers = { path = "crates/engine-providers" }
 engine-transcribe = { path = "crates/engine-transcribe" }
+engine-mcp = { path = "crates/engine-mcp" }
 engine-daemon = { path = "crates/engine-daemon" }
 
 axum = { version = "0.8", features = ["ws", "macros"] }
